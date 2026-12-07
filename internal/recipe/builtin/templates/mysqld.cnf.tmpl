@@ -1,0 +1,8 @@
+# Managed by ZeroPanel Recipe Engine
+[mysqld]
+bind-address = {{.bind}}
+port = {{.port}}
+character-set-server = utf8mb4
+max_connections = {{.max_connections}}
+innodb_buffer_pool_size = {{.innodb_buffer_pool_size}}
+skip-name-resolve

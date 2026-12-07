@@ -1,0 +1,203 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.1.0 or v0.2.0-beta.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Sign & Publish GitHub Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        shell: bash
+        run: |
+          RAW_TAG="${{ inputs.tag || github.ref_name }}"
+          if [[ "$RAW_TAG" != v* ]]; then
+            RAW_TAG="v${RAW_TAG}"
+          fi
+          VERSION="${RAW_TAG#v}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          BUILT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          IS_PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          MANIFEST_URL="${{ vars.ZP_MANIFEST_URL }}"
+          if [[ -z "$MANIFEST_URL" ]]; then
+            MANIFEST_URL="https://github.com/${{ github.repository }}/releases/latest/download/manifest.json"
+          fi
+
+          {
+            echo "tag=${RAW_TAG}"
+            echo "version=${VERSION}"
+            echo "commit=${COMMIT}"
+            echo "built=${BUILT}"
+            echo "prerelease=${IS_PRERELEASE}"
+            echo "manifest_url=${MANIFEST_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+
+      - name: Build embedded Web UI
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
+
+      - name: Run Go test suite before packaging
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Cross-compile static binaries (linux/amd64 & linux/arm64)
+        env:
+          MINISIGN_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+        shell: bash
+        run: |
+          mkdir -p dist
+          LDFLAGS="-s -w"
+          LDFLAGS+=" -X github.com/NotPeppa/ZeroPanel/internal/version.Version=${{ steps.meta.outputs.version }}"
+          LDFLAGS+=" -X github.com/NotPeppa/ZeroPanel/internal/version.Commit=${{ steps.meta.outputs.commit }}"
+          LDFLAGS+=" -X github.com/NotPeppa/ZeroPanel/internal/version.BuildTime=${{ steps.meta.outputs.built }}"
+          LDFLAGS+=" -X github.com/NotPeppa/ZeroPanel/internal/version.DefaultUpdateManifestURL=${{ steps.meta.outputs.manifest_url }}"
+          if [[ -n "${MINISIGN_PUBKEY}" ]]; then
+            LDFLAGS+=" -X github.com/NotPeppa/ZeroPanel/internal/version.ReleaseMinisignPubKey=${MINISIGN_PUBKEY}"
+          fi
+
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/zp-linux-amd64 ./cmd/zp
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "${LDFLAGS}" -o dist/zp-linux-arm64 ./cmd/zp
+
+          make check-size
+          cp scripts/install.sh dist/install.sh
+          chmod 0755 dist/zp-linux-amd64 dist/zp-linux-arm64 dist/install.sh
+
+          # Generate SHA256SUMS with bare filenames matching scripts/install.sh awk column $2
+          (cd dist && sha256sum zp-linux-amd64 zp-linux-arm64 > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Optional Minisign signing (when MINISIGN_SECRET_KEY secret is configured)
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        shell: bash
+        run: |
+          if [[ -z "${MINISIGN_SECRET_KEY}" ]]; then
+            echo "MINISIGN_SECRET_KEY not set; skipping .minisig generation (configure repository secret MINISIGN_SECRET_KEY + variable MINISIGN_PUBLIC_KEY to enable signed in-panel zp update)."
+            exit 0
+          fi
+          sudo apt-get update && sudo apt-get install -y minisign
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "${MINISIGN_SECRET_KEY}" > "$KEY_FILE"
+          chmod 0600 "$KEY_FILE"
+
+          for bin in dist/zp-linux-amd64 dist/zp-linux-arm64; do
+            if [[ -n "${MINISIGN_PASSWORD}" ]]; then
+              printf '%s\n' "${MINISIGN_PASSWORD}" | minisign -S -s "$KEY_FILE" -m "$bin" -t "ZeroPanel ${{ steps.meta.outputs.tag }}"
+            else
+              minisign -S -W -s "$KEY_FILE" -m "$bin" -t "ZeroPanel ${{ steps.meta.outputs.tag }}"
+            fi
+          done
+
+      - name: Generate update manifest.json
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VER: ${{ steps.meta.outputs.version }}
+          PUBLISHED_AT: ${{ steps.meta.outputs.built }}
+          IS_PRE: ${{ steps.meta.outputs.prerelease }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          ver = os.environ["VER"]
+          pub_at = os.environ["PUBLISHED_AT"]
+          is_pre = os.environ["IS_PRE"] == "true"
+          dl_base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def build_asset(arch: str) -> dict:
+              bin_name = f"zp-linux-{arch}"
+              bin_path = pathlib.Path("dist") / bin_name
+              sha256_hex = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+              sig_path = pathlib.Path("dist") / f"{bin_name}.minisig"
+              minisig_val = sig_path.read_text().strip() if sig_path.exists() else ""
+              return {
+                  "url": f"{dl_base}/{bin_name}",
+                  "sha256": sha256_hex,
+                  "minisig": minisig_val,
+              }
+
+          channel_obj = {
+              "version": ver,
+              "published_at": pub_at,
+              "notes": f"ZeroPanel {tag}",
+              "assets": {
+                  "linux-amd64": build_asset("amd64"),
+                  "linux-arm64": build_asset("arm64"),
+              },
+          }
+
+          manifest = {
+              "stable": {} if is_pre else channel_obj,
+              "beta": channel_obj,
+          }
+          out_path = pathlib.Path("dist/manifest.json")
+          out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(out_path.read_text())
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ZeroPanel ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: false
+          files: |
+            dist/zp-linux-amd64
+            dist/zp-linux-arm64
+            dist/SHA256SUMS
+            dist/install.sh
+            dist/manifest.json
+            dist/*.minisig

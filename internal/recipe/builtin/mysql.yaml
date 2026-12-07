@@ -1,0 +1,77 @@
+id: mysql
+name: MySQL Server
+version: "8.0"
+category: database
+description: Oracle 官方社区版 MySQL 关系型数据库（支持 8.4 LTS / 8.0 / 5.7 版本选择）
+unsupported_notice: 当前系统官方软件源未提供 Oracle MySQL 软件包（Alpine 建议安装协议兼容且更轻量的 MariaDB）
+params:
+  - key: db_version
+    label: 数据库版本
+    default: "8.0"
+    immutable: true
+    description: 首次安装时选择 MySQL 版本；5.7 适用于旧版 SQL 模式兼容场景，8.4 为最新 LTS 版本
+    options:
+      - { value: "8.4", label: "MySQL 8.4 LTS (最新长期支持版)" }
+      - { value: "8.0", label: "MySQL 8.0 (主流生产标准版)" }
+      - { value: "5.7", label: "MySQL 5.7 (传统老项目兼容版)" }
+      - { value: "distro", label: "系统自带默认版 (免外部仓库 · 兼容 L1 模式)" }
+  - key: bind
+    label: 监听地址
+    default: "127.0.0.1"
+  - key: port
+    label: 监听端口
+    default: "3306"
+  - key: root_password
+    label: Root 管理密码
+    generate: random(24)
+    secret: true
+  - key: max_connections
+    label: 最大连接数
+    default: "150"
+  - key: innodb_buffer_pool_size
+    label: InnoDB 缓冲池大小
+    default: "256M"
+sources:
+  - when: { family: rhel, version: ">=8", params: { db_version: distro } }
+    type: pkg
+    packages: [mysql-server, mysql]
+    service: mysqld
+    config_path: /etc/my.cnf.d/99-zeropanel-mysql.cnf
+    data_dir: /var/lib/mysql
+  - when: { family: rhel, version: ">=8", params: { db_version: "!=distro" } }
+    type: pkg
+    repos: [mysql-official]
+    packages: [mysql-community-server, mysql-community-client]
+    service: mysqld
+    config_path: /etc/my.cnf.d/99-zeropanel-mysql.cnf
+    data_dir: /var/lib/mysql
+  - when: { distro: ubuntu, params: { db_version: distro } }
+    type: pkg
+    packages: [mysql-server, mysql-client]
+    service: mysql
+    config_path: /etc/mysql/mysql.conf.d/99-zeropanel.cnf
+    data_dir: /var/lib/mysql
+  - when: { distro: debian, params: { db_version: distro } }
+    type: pkg
+    packages: [default-mysql-server, default-mysql-client]
+    service: mariadb
+    config_path: /etc/mysql/conf.d/99-zeropanel.cnf
+    data_dir: /var/lib/mysql
+  - when: { family: debian, params: { db_version: "!=distro" } }
+    type: pkg
+    repos: [mysql-official]
+    packages: [mysql-community-server, mysql-community-client]
+    service: mysql
+    config_path: /etc/mysql/mysql.conf.d/99-zeropanel.cnf
+    data_dir: /var/lib/mysql
+config:
+  template: mysqld.cnf.tmpl
+  mode: "0644"
+selinux:
+  ports:
+    - { port: "{{.port}}", type: mysqld_port_t }
+health:
+  tcp: "{{.bind}}:{{.port}}"
+  timeout: 40s
+uninstall:
+  keep_data_by_default: true

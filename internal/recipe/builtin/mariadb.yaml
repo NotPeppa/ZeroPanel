@@ -1,0 +1,77 @@
+id: mariadb
+name: MariaDB
+version: "10.11"
+category: database
+description: 轻量级开源关系型数据库（100% 兼容 MySQL 协议，支持 11.4 / 10.11 / 10.6 LTS 版本选择）
+params:
+  - key: db_version
+    label: 数据库版本
+    default: "10.11"
+    immutable: true
+    description: 首次安装时选择 MariaDB LTS 大版本；安装后锁定大版本以保护 /var/lib/mysql 表空间
+    options:
+      - { value: "11.4", label: "MariaDB 11.4 LTS (最新长期支持版)" }
+      - { value: "10.11", label: "MariaDB 10.11 LTS (主流推荐长期支持版)" }
+      - { value: "10.6", label: "MariaDB 10.6 LTS (经典兼容长期支持版)" }
+      - { value: "distro", label: "系统自带默认版 (免外部仓库 · 兼容 L1 模式)" }
+  - key: bind
+    label: 监听地址
+    default: "127.0.0.1"
+  - key: port
+    label: 监听端口
+    default: "3306"
+  - key: root_password
+    label: Root 管理密码
+    generate: random(24)
+    secret: true
+  - key: max_connections
+    label: 最大连接数
+    default: "150"
+  - key: innodb_buffer_pool_size
+    label: InnoDB 缓冲池大小
+    default: "128M"
+sources:
+  - when: { distro: alpine }
+    type: pkg
+    packages: [mariadb, mariadb-client]
+    service: mariadb
+    config_path: /etc/my.cnf.d/99-zeropanel.cnf
+    data_dir: /var/lib/mysql
+    init_cmd: [mariadb-install-db, "--user=mysql", "--datadir=/var/lib/mysql"]
+  - when: { family: rhel, version: ">=8", params: { db_version: distro } }
+    type: pkg
+    packages: [mariadb-server, mariadb]
+    service: mariadb
+    config_path: /etc/my.cnf.d/99-zeropanel.cnf
+    data_dir: /var/lib/mysql
+  - when: { family: rhel, version: ">=8", params: { db_version: "!=distro" } }
+    type: pkg
+    repos: [mariadb-official]
+    packages: [mariadb-server, mariadb]
+    service: mariadb
+    config_path: /etc/my.cnf.d/99-zeropanel.cnf
+    data_dir: /var/lib/mysql
+  - when: { family: debian, params: { db_version: distro } }
+    type: pkg
+    packages: [mariadb-server, mariadb-client]
+    service: mariadb
+    config_path: /etc/mysql/mariadb.conf.d/99-zeropanel.cnf
+    data_dir: /var/lib/mysql
+  - when: { family: debian, params: { db_version: "!=distro" } }
+    type: pkg
+    repos: [mariadb-official]
+    packages: [mariadb-server, mariadb-client]
+    service: mariadb
+    config_path: /etc/mysql/mariadb.conf.d/99-zeropanel.cnf
+    data_dir: /var/lib/mysql
+config:
+  template: mariadb.cnf.tmpl
+  mode: "0644"
+selinux:
+  ports:
+    - { port: "{{.port}}", type: mysqld_port_t }
+health:
+  tcp: "{{.bind}}:{{.port}}"
+  timeout: 30s
+uninstall:
+  keep_data_by_default: true

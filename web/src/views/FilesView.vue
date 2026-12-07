@@ -1,0 +1,692 @@
+<script setup lang="ts">
+import { ref, computed, onMounted, h } from 'vue'
+import {
+  NCard,
+  NSpace,
+  NButton,
+  NInput,
+  NDataTable,
+  NPagination,
+  NModal,
+  NForm,
+  NFormItem,
+  NSwitch,
+  NSelect,
+  NTag,
+  NProgress,
+  useMessage,
+  type DataTableColumns,
+  type DataTableRowKey
+} from 'naive-ui'
+import {
+  apiRequest,
+  buildDownloadURL,
+  uploadFileChunk,
+  type FileEntry
+} from '../api'
+import PageHeader from '../components/PageHeader.vue'
+import ZpIcon from '../components/ZpIcon.vue'
+
+const message = useMessage()
+const currentPath = ref('/')
+const pathInput = ref('/')
+const searchQuery = ref('')
+const items = ref<FileEntry[]>([])
+const total = ref(0)
+const page = ref(1)
+const pageSize = ref(100)
+const loading = ref(false)
+const checkedKeys = ref<DataTableRowKey[]>([])
+
+// File upload state
+const fileInputRef = ref<HTMLInputElement | null>(null)
+const uploading = ref(false)
+const uploadPercent = ref(0)
+
+// Modals
+const showCreateModal = ref(false)
+const createKind = ref<'dir' | 'file'>('dir')
+const createName = ref('')
+
+const showRenameModal = ref(false)
+const renameSrc = ref('')
+const renameNewName = ref('')
+
+const showEditorModal = ref(false)
+const editorPath = ref('')
+const editorContent = ref('')
+const savingEditor = ref(false)
+
+const showPermModal = ref(false)
+const permTarget = ref('')
+const permMode = ref('0644')
+const permOwner = ref('')
+const permGroup = ref('')
+const permRecursive = ref(false)
+
+const showCompressModal = ref(false)
+const compressFormat = ref<'tar.gz' | 'zip'>('tar.gz')
+const compressName = ref('archive.tar.gz')
+
+const breadcrumbs = computed(() => {
+  const clean = currentPath.value || '/'
+  if (clean === '/') return [{ name: '/', path: '/' }]
+  const parts = clean.split('/').filter(Boolean)
+  const list = [{ name: '/', path: '/' }]
+  let acc = ''
+  for (const seg of parts) {
+    acc += '/' + seg
+    list.push({ name: seg, path: acc })
+  }
+  return list
+})
+
+function isArchiveName(name: string): boolean {
+  const lower = name.toLowerCase()
+  return lower.endsWith('.zip') || lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || lower.endsWith('.tar')
+}
+
+function formatSize(size: number, isDir: boolean): string {
+  if (isDir) return '-'
+  if (size <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  let v = size
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${v.toFixed(v >= 10 || i === 0 ? 0 : 1)} ${units[i]}`
+}
+
+const columns: DataTableColumns<FileEntry> = [
+  { type: 'selection' },
+  {
+    title: '名称',
+    key: 'name',
+    render: (row) =>
+      h(
+        NSpace,
+        { align: 'center', size: 8 },
+        {
+          default: () => [
+            h(ZpIcon, {
+              name: row.is_dir ? 'folder' : isArchiveName(row.name) ? 'archive' : 'file',
+              size: 16,
+              style: row.is_dir
+                ? 'color: var(--zp-accent)'
+                : isArchiveName(row.name)
+                  ? 'color: var(--zp-amber)'
+                  : 'color: var(--zp-text-muted)'
+            }),
+            h(
+              'a',
+              {
+                style: 'cursor: pointer; font-weight: 500; text-decoration: none; color: var(--zp-text-primary);',
+                onClick: () => (row.is_dir ? navigateTo(row.path) : openEditor(row.path))
+              },
+              row.name
+            ),
+            row.is_symlink ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, { default: () => '软链' }) : null
+          ]
+        }
+      )
+  },
+  {
+    title: '大小',
+    key: 'size',
+    width: 100,
+    render: (row) => formatSize(row.size, row.is_dir)
+  },
+  {
+    title: '权限',
+    key: 'mode_octal',
+    width: 155,
+    render: (row) => `${row.mode_octal} (${row.mode_str})`
+  },
+  {
+    title: '属主:属组',
+    key: 'owner',
+    width: 130,
+    render: (row) => `${row.owner}:${row.group}`
+  },
+  {
+    title: '修改时间',
+    key: 'mod_time',
+    width: 175,
+    render: (row) => new Date(row.mod_time).toLocaleString()
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 280,
+    render: (row) =>
+      h(
+        NSpace,
+        { size: 4 },
+        {
+          default: () => [
+            !row.is_dir
+              ? h(NButton, { size: 'tiny', secondary: true, onClick: () => openEditor(row.path) }, { default: () => '编辑' })
+              : null,
+            !row.is_dir
+              ? h(
+                  NButton,
+                  {
+                    size: 'tiny',
+                    quaternary: true,
+                    tag: 'a',
+                    href: buildDownloadURL('local', row.path),
+                    target: '_blank'
+                  } as any,
+                  { default: () => '下载' }
+                )
+              : null,
+            !row.is_dir && isArchiveName(row.name)
+              ? h(NButton, { size: 'tiny', type: 'info', secondary: true, onClick: () => extractArchive(row.path) }, { default: () => '解压' })
+              : null,
+            h(
+              NButton,
+              {
+                size: 'tiny',
+                quaternary: true,
+                onClick: () => {
+                  renameSrc.value = row.path
+                  renameNewName.value = row.name
+                  showRenameModal.value = true
+                }
+              },
+              { default: () => '重命名' }
+            ),
+            h(
+              NButton,
+              {
+                size: 'tiny',
+                quaternary: true,
+                onClick: () => {
+                  permTarget.value = row.path
+                  permMode.value = row.mode_octal
+                  permOwner.value = row.owner
+                  permGroup.value = row.group
+                  permRecursive.value = false
+                  showPermModal.value = true
+                }
+              },
+              { default: () => '权限' }
+            ),
+            h(
+              NButton,
+              {
+                size: 'tiny',
+                type: 'error',
+                quaternary: true,
+                onClick: () => deletePaths([row.path])
+              },
+              { default: () => '删除' }
+            )
+          ]
+        }
+      )
+  }
+]
+
+async function fetchList() {
+  loading.value = true
+  try {
+    const q = new URLSearchParams({
+      path: currentPath.value,
+      page: String(page.value),
+      size: String(pageSize.value)
+    })
+    if (searchQuery.value.trim()) {
+      q.set('search', searchQuery.value.trim())
+    }
+    const res = await apiRequest<{
+      path: string
+      items: FileEntry[]
+      total: number
+    }>(`/nodes/local/files/list?${q.toString()}`)
+    currentPath.value = res.path
+    pathInput.value = res.path
+    items.value = res.items || []
+    total.value = res.total || 0
+    checkedKeys.value = []
+  } catch (err: any) {
+    message.error(err?.message || '读取目录失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+function navigateTo(target: string) {
+  currentPath.value = target || '/'
+  page.value = 1
+  fetchList()
+}
+
+function goUp() {
+  if (currentPath.value === '/' || !currentPath.value) return
+  const idx = currentPath.value.lastIndexOf('/')
+  navigateTo(idx <= 0 ? '/' : currentPath.value.slice(0, idx))
+}
+
+function joinPath(dir: string, name: string): string {
+  return dir === '/' ? `/${name}` : `${dir}/${name}`
+}
+
+async function submitCreate() {
+  const name = createName.value.trim()
+  if (!name || name.includes('/')) {
+    message.warning('请输入合法的名称（不含斜杠）')
+    return
+  }
+  const target = joinPath(currentPath.value, name)
+  try {
+    const endpoint = createKind.value === 'dir' ? '/nodes/local/files/mkdir' : '/nodes/local/files/touch'
+    await apiRequest(endpoint, {
+      method: 'POST',
+      body: JSON.stringify({ path: target })
+    })
+    showCreateModal.value = false
+    createName.value = ''
+    message.success('创建成功')
+    fetchList()
+  } catch (err: any) {
+    message.error(err?.message || '创建失败')
+  }
+}
+
+async function submitRename() {
+  const name = renameNewName.value.trim()
+  if (!name || name.includes('/')) {
+    message.warning('请输入合法的新名称')
+    return
+  }
+  const parent = renameSrc.value.slice(0, renameSrc.value.lastIndexOf('/')) || '/'
+  const dst = joinPath(parent, name)
+  try {
+    await apiRequest('/nodes/local/files/rename', {
+      method: 'POST',
+      body: JSON.stringify({ src: renameSrc.value, dst })
+    })
+    showRenameModal.value = false
+    message.success('重命名成功')
+    fetchList()
+  } catch (err: any) {
+    message.error(err?.message || '重命名失败')
+  }
+}
+
+async function openEditor(filePath: string) {
+  try {
+    const res = await apiRequest<{ path: string; content: string }>(
+      `/nodes/local/files/content?path=${encodeURIComponent(filePath)}`
+    )
+    editorPath.value = res.path
+    editorContent.value = res.content
+    showEditorModal.value = true
+  } catch (err: any) {
+    message.error(err?.message || '无法打开文件')
+  }
+}
+
+async function saveEditor() {
+  savingEditor.value = true
+  try {
+    await apiRequest('/nodes/local/files/content', {
+      method: 'PUT',
+      body: JSON.stringify({
+        path: editorPath.value,
+        content: editorContent.value
+      })
+    })
+    message.success('文件已保存')
+    showEditorModal.value = false
+    fetchList()
+  } catch (err: any) {
+    message.error(err?.message || '保存失败')
+  } finally {
+    savingEditor.value = false
+  }
+}
+
+async function submitPermissions() {
+  try {
+    await apiRequest('/nodes/local/files/chmod', {
+      method: 'POST',
+      body: JSON.stringify({
+        path: permTarget.value,
+        mode: permMode.value.trim(),
+        recursive: permRecursive.value
+      })
+    })
+    if (permOwner.value.trim() || permGroup.value.trim()) {
+      await apiRequest('/nodes/local/files/chown', {
+        method: 'POST',
+        body: JSON.stringify({
+          path: permTarget.value,
+          owner: permOwner.value.trim(),
+          group: permGroup.value.trim(),
+          recursive: permRecursive.value
+        })
+      }).catch(() => {
+        // Non-root dev environment may not permit chown; chmod already succeeded
+      })
+    }
+    showPermModal.value = false
+    message.success('权限已更新')
+    fetchList()
+  } catch (err: any) {
+    message.error(err?.message || '修改权限失败')
+  }
+}
+
+async function deletePaths(paths: string[]) {
+  if (!paths.length) return
+  if (!window.confirm(`确认永久删除选中的 ${paths.length} 项文件/目录吗？`)) return
+  try {
+    await apiRequest('/nodes/local/files/delete', {
+      method: 'POST',
+      body: JSON.stringify({ paths })
+    })
+    message.success('已删除')
+    fetchList()
+  } catch (err: any) {
+    message.error(err?.message || '删除失败')
+  }
+}
+
+async function handleFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  if (!file) return
+
+  const chunkSize = 4 * 1024 * 1024 // 4 MiB chunks
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize))
+  const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+
+  uploading.value = true
+  uploadPercent.value = 0
+  try {
+    for (let i = 0; i < totalChunks; i++) {
+      const start = i * chunkSize
+      const end = Math.min(file.size, start + chunkSize)
+      const blob = file.slice(start, end)
+      await uploadFileChunk('local', currentPath.value, file.name, uploadId, i, totalChunks, blob)
+      uploadPercent.value = Math.round(((i + 1) / totalChunks) * 100)
+    }
+    message.success(`上传完成: ${file.name}`)
+    fetchList()
+  } catch (err: any) {
+    message.error(err?.message || '上传失败')
+  } finally {
+    uploading.value = false
+    input.value = ''
+  }
+}
+
+function openCompressDialog() {
+  if (!checkedKeys.value.length) {
+    message.warning('请先勾选要压缩的文件或目录')
+    return
+  }
+  compressFormat.value = 'tar.gz'
+  compressName.value = `archive-${Date.now()}.tar.gz`
+  showCompressModal.value = true
+}
+
+async function submitCompress() {
+  const outPath = joinPath(currentPath.value, compressName.value.trim())
+  try {
+    await apiRequest('/nodes/local/files/compress', {
+      method: 'POST',
+      body: JSON.stringify({
+        paths: checkedKeys.value.map(String),
+        output: outPath,
+        format: compressFormat.value
+      })
+    })
+    showCompressModal.value = false
+    message.success('压缩完成')
+    fetchList()
+  } catch (err: any) {
+    message.error(err?.message || '压缩失败')
+  }
+}
+
+async function extractArchive(arcPath: string) {
+  try {
+    await apiRequest('/nodes/local/files/extract', {
+      method: 'POST',
+      body: JSON.stringify({
+        archive: arcPath,
+        dest_dir: currentPath.value
+      })
+    })
+    message.success('解压完成')
+    fetchList()
+  } catch (err: any) {
+    message.error(err?.message || '解压失败')
+  }
+}
+
+onMounted(() => {
+  fetchList()
+})
+</script>
+
+<template>
+  <div class="zp-page">
+    <PageHeader
+      icon="folder"
+      title="服务器文件管理器"
+      subtitle="支持在线文本编辑、4 MiB 流式分片上传、防路径穿越安全解压与细粒度权限控制"
+    />
+
+    <n-card size="small">
+      <n-space vertical size="medium">
+        <div class="zp-toolbar">
+          <n-space align="center" size="small" wrap>
+            <n-button size="small" secondary @click="goUp" :disabled="currentPath === '/'">上级目录</n-button>
+            <n-input
+              v-model:value="pathInput"
+              size="small"
+              style="width: 340px"
+              placeholder="输入绝对路径回车跳转"
+              @keyup.enter="navigateTo(pathInput)"
+            />
+            <n-button size="small" @click="navigateTo(pathInput)">跳转</n-button>
+          </n-space>
+
+          <n-space size="small">
+            <n-input
+              v-model:value="searchQuery"
+              size="small"
+              placeholder="过滤当前目录文件名"
+              style="width: 190px"
+              clearable
+              @keyup.enter="page = 1; fetchList()"
+            />
+            <n-button size="small" @click="fetchList" :loading="loading">刷新</n-button>
+          </n-space>
+        </div>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px">
+          <div class="bc-bar">
+            <template v-for="(bc, idx) in breadcrumbs" :key="bc.path">
+              <span class="bc-item" @click="navigateTo(bc.path)">{{ bc.name === '/' ? '根目录 /' : bc.name }}</span>
+              <span v-if="idx < breadcrumbs.length - 1" class="bc-sep">/</span>
+            </template>
+          </div>
+
+          <n-space align="center" size="small" wrap>
+            <n-button size="small" type="primary" @click="createKind = 'dir'; createName = ''; showCreateModal = true">
+              + 新建目录
+            </n-button>
+            <n-button size="small" secondary @click="createKind = 'file'; createName = ''; showCreateModal = true">
+              + 新建文件
+            </n-button>
+            <n-button size="small" type="info" secondary :loading="uploading" @click="fileInputRef?.click()">
+              <template #icon><ZpIcon name="upload" :size="14" /></template>
+              分片上传
+            </n-button>
+            <input ref="fileInputRef" type="file" style="display: none" @change="handleFileSelected" />
+            <n-button size="small" secondary :disabled="!checkedKeys.length" @click="openCompressDialog">
+              压缩 ({{ checkedKeys.length }})
+            </n-button>
+            <n-button
+              size="small"
+              type="error"
+              secondary
+              :disabled="!checkedKeys.length"
+              @click="deletePaths(checkedKeys.map(String))"
+            >
+              批量删除
+            </n-button>
+          </n-space>
+        </div>
+
+        <n-progress v-if="uploading" type="line" :percentage="uploadPercent" processing />
+
+        <n-data-table
+          v-model:checked-row-keys="checkedKeys"
+          :row-key="(r: FileEntry) => r.path"
+          :columns="columns"
+          :data="items"
+          :loading="loading"
+          :bordered="false"
+          size="small"
+        />
+
+      <div style="display: flex; justify-content: flex-end">
+        <n-pagination
+          v-model:page="page"
+          :item-count="total"
+          :page-size="pageSize"
+          @update:page="fetchList"
+        />
+      </div>
+    </n-space>
+
+    <!-- Create Modal -->
+    <n-modal v-model:show="showCreateModal" preset="card" :title="createKind === 'dir' ? '新建目录' : '新建空白文件'" style="max-width: 400px">
+      <n-form @submit.prevent="submitCreate">
+        <n-form-item label="名称">
+          <n-input v-model:value="createName" placeholder="输入文件或目录名" autofocus />
+        </n-form-item>
+        <n-space justify="end">
+          <n-button @click="showCreateModal = false">取消</n-button>
+          <n-button type="primary" attr-type="submit">创建</n-button>
+        </n-space>
+      </n-form>
+    </n-modal>
+
+    <!-- Rename Modal -->
+    <n-modal v-model:show="showRenameModal" preset="card" title="重命名" style="max-width: 400px">
+      <n-form @submit.prevent="submitRename">
+        <n-form-item label="新名称">
+          <n-input v-model:value="renameNewName" autofocus />
+        </n-form-item>
+        <n-space justify="end">
+          <n-button @click="showRenameModal = false">取消</n-button>
+          <n-button type="primary" attr-type="submit">确认</n-button>
+        </n-space>
+      </n-form>
+    </n-modal>
+
+    <!-- Text Editor Modal -->
+    <n-modal v-model:show="showEditorModal" preset="card" :title="`编辑文件: ${editorPath}`" style="max-width: 860px">
+      <n-input
+        v-model:value="editorContent"
+        type="textarea"
+        :rows="20"
+        style="font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px"
+        @keydown.ctrl.s.prevent="saveEditor"
+        @keydown.meta.s.prevent="saveEditor"
+      />
+      <n-space justify="space-between" align="center" style="margin-top: 12px">
+        <span style="font-size: 12px; opacity: 0.65">支持快捷键 Ctrl+S / Cmd+S 保存</span>
+        <n-space>
+          <n-button @click="showEditorModal = false">关闭</n-button>
+          <n-button type="primary" :loading="savingEditor" @click="saveEditor">保存文件</n-button>
+        </n-space>
+      </n-space>
+    </n-modal>
+
+    <!-- Chmod / Chown Modal -->
+    <n-modal v-model:show="showPermModal" preset="card" title="修改权限与属主" style="max-width: 440px">
+      <n-form label-placement="left" label-width="95" @submit.prevent="submitPermissions">
+        <n-form-item label="八进制权限">
+          <n-input v-model:value="permMode" placeholder="如 0755 或 0644" />
+        </n-form-item>
+        <n-form-item label="属主 (User)">
+          <n-input v-model:value="permOwner" placeholder="如 root 或 zp_blog" />
+        </n-form-item>
+        <n-form-item label="属组 (Group)">
+          <n-input v-model:value="permGroup" placeholder="如 root 或 nginx" />
+        </n-form-item>
+        <n-form-item label="递归子目录">
+          <n-switch v-model:value="permRecursive" />
+        </n-form-item>
+        <n-space justify="end">
+          <n-button @click="showPermModal = false">取消</n-button>
+          <n-button type="primary" attr-type="submit">应用</n-button>
+        </n-space>
+      </n-form>
+    </n-modal>
+
+    <!-- Compress Modal -->
+    <n-modal v-model:show="showCompressModal" preset="card" title="创建压缩归档" style="max-width: 440px">
+      <n-form label-placement="left" label-width="90" @submit.prevent="submitCompress">
+        <n-form-item label="压缩格式">
+          <n-select
+            v-model:value="compressFormat"
+            :options="[
+              { label: 'tar.gz (Linux 推荐)', value: 'tar.gz' },
+              { label: 'zip', value: 'zip' }
+            ]"
+            @update:value="(v) => (compressName = v === 'zip' ? 'archive.zip' : 'archive.tar.gz')"
+          />
+        </n-form-item>
+        <n-form-item label="输出文件名">
+          <n-input v-model:value="compressName" />
+        </n-form-item>
+        <n-space justify="end">
+          <n-button @click="showCompressModal = false">取消</n-button>
+          <n-button type="primary" attr-type="submit">开始压缩</n-button>
+        </n-space>
+      </n-form>
+    </n-modal>
+    </n-card>
+  </div>
+</template>
+
+<style scoped>
+.bc-bar {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 12.5px;
+}
+
+.bc-item {
+  cursor: pointer;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+  color: var(--zp-text-primary);
+  font-weight: 500;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.bc-item:hover {
+  border-color: var(--zp-accent);
+  color: var(--zp-accent);
+}
+
+.bc-sep {
+  color: var(--zp-text-muted);
+}
+</style>

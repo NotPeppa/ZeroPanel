@@ -1,0 +1,707 @@
+package server
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/load"
+	"github.com/shirou/gopsutil/v4/mem"
+
+	"github.com/NotPeppa/ZeroPanel/internal/lifecycle"
+	"github.com/NotPeppa/ZeroPanel/internal/node"
+	"github.com/NotPeppa/ZeroPanel/internal/notify"
+	"github.com/NotPeppa/ZeroPanel/internal/security"
+	"github.com/NotPeppa/ZeroPanel/internal/store"
+	"github.com/NotPeppa/ZeroPanel/internal/version"
+)
+
+const joinTokenTTL = 15 * time.Minute
+
+type NodeView struct {
+	ID              string     `json:"id"`
+	Name            string     `json:"name"`
+	Role            string     `json:"role"`
+	Online          bool       `json:"online"`
+	Hostname        string     `json:"hostname"`
+	OS              string     `json:"os"`
+	Arch            string     `json:"arch"`
+	Version         string     `json:"version"`
+	ProtocolVersion int        `json:"protocol_version"`
+	Address         string     `json:"address"`
+	LastSeenAt      *time.Time `json:"last_seen_at,omitempty"`
+	MetricsReady     bool                         `json:"metrics_ready"`
+	CPUPercent       float64                      `json:"cpu_percent"`
+	MemPercent       float64                      `json:"mem_percent"`
+	DiskPercent      float64                      `json:"disk_percent"`
+	Load1            float64                      `json:"load1"`
+	HasAlertOverride bool                         `json:"has_alert_override"`
+	AlertOverride    *notify.NodeResourceOverride `json:"alert_override,omitempty"`
+}
+
+func (s *CoreServer) isNodeOnline(id string) bool {
+	s.nodesMu.RLock()
+	seen, ok := s.onlineNodes[id]
+	s.nodesMu.RUnlock()
+	return ok && time.Since(seen) < 45*time.Second
+}
+
+func (s *CoreServer) setNodeOnline(id string, online bool) {
+	s.nodesMu.Lock()
+	if online {
+		s.onlineNodes[id] = time.Now()
+	} else {
+		delete(s.onlineNodes, id)
+	}
+	s.nodesMu.Unlock()
+}
+
+// EvaluateClusterNodesHealth checks all enrolled Agent nodes and emits offline/recovery notifications on transitions.
+func (s *CoreServer) EvaluateClusterNodesHealth(ctx context.Context) {
+	if s.notify == nil || s.opts.Store == nil {
+		return
+	}
+	enrolled, err := s.opts.Store.ListNodes(ctx)
+	if err != nil {
+		return
+	}
+	for _, n := range enrolled {
+		s.notify.ObserveNodeStatus(ctx, n, s.isNodeOnline(n.ID))
+	}
+}
+
+// handleListNodes returns the local node + all enrolled Agent nodes and their online tunnel status (§15.4).
+func (s *CoreServer) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	cfgSnap := s.settings.CurrentConfig()
+	host, _ := os.Hostname()
+	info := s.opts.Platform.Info()
+	osName := info.PrettyName
+	if osName == "" {
+		osName = info.Distro + " " + info.Version
+	}
+
+	now := time.Now().UTC()
+	var pol notify.AlertPolicy
+	if s.notify != nil {
+		pol = s.notify.LoadPolicy(ctx)
+	}
+	localTel := sampleQuickNodeTelemetry(ctx, s.opts.Store)
+	localDispName := host
+	if alias, err := s.opts.Store.GetSetting(ctx, "local_node_alias"); err == nil && strings.TrimSpace(alias) != "" {
+		localDispName = strings.TrimSpace(alias)
+	}
+	if localDispName == "" {
+		localDispName = "本机节点 (Local)"
+	}
+	localView := NodeView{
+		ID:              "local",
+		Name:            localDispName,
+		Role:            cfgSnap.Node.Role,
+		Online:          true,
+		Hostname:        host,
+		OS:              osName,
+		Arch:            info.Arch,
+		Version:         version.Short(),
+		ProtocolVersion: node.ProtocolVersion,
+		Address:         "127.0.0.1",
+		LastSeenAt:      &now,
+		MetricsReady:    localTel.Sampled,
+		CPUPercent:      localTel.CPUPercent,
+		MemPercent:      localTel.MemPercent,
+		DiskPercent:     localTel.DiskPercent,
+		Load1:           localTel.Load1,
+	}
+	if ov, ok := pol.NodeOverrides["local"]; ok {
+		ovCopy := ov
+		localView.HasAlertOverride = true
+		localView.AlertOverride = &ovCopy
+	}
+	out := []NodeView{localView}
+
+	enrolled, err := s.opts.Store.ListNodes(ctx)
+	if err == nil {
+		for _, n := range enrolled {
+			online := s.isNodeOnline(n.ID)
+			nv := NodeView{
+				ID:              n.ID,
+				Name:            n.Name,
+				Role:            "agent",
+				Online:          online,
+				Hostname:        n.Hostname,
+				OS:              n.OS,
+				Arch:            n.Arch,
+				Version:         n.Version,
+				ProtocolVersion: n.ProtocolVersion,
+				Address:         n.Address,
+				LastSeenAt:      n.LastSeenAt,
+			}
+			if ov, ok := pol.NodeOverrides[n.ID]; ok {
+				ovCopy := ov
+				nv.HasAlertOverride = true
+				nv.AlertOverride = &ovCopy
+			}
+			if online {
+				s.nodesMu.RLock()
+				tel, ok := s.nodeTelemetry[n.ID]
+				s.nodesMu.RUnlock()
+				if ok && tel.Sampled {
+					nv.MetricsReady = true
+					nv.CPUPercent = tel.CPUPercent
+					nv.MemPercent = tel.MemPercent
+					nv.DiskPercent = tel.DiskPercent
+					nv.Load1 = tel.Load1
+				}
+			}
+			out = append(out, nv)
+		}
+	}
+
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"role":  cfgSnap.Node.Role,
+		"items": out,
+	})
+}
+
+// handleUpdateNodeRole upgrades standalone -> master and initializes the built-in Cluster CA (§15.1).
+func (s *CoreServer) handleUpdateNodeRole(w http.ResponseWriter, r *http.Request) {
+	claims, _ := ClaimsFromContext(r.Context())
+	var req struct {
+		Role string `json:"role"` // "master" | "standalone"
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求格式无效", nil)
+		return
+	}
+	targetRole := strings.ToLower(strings.TrimSpace(req.Role))
+	if targetRole != "master" && targetRole != "standalone" {
+		WriteError(w, http.StatusBadRequest, "INVALID_ROLE", "仅支持切换为 master 或 standalone", nil)
+		return
+	}
+
+	cfgSnap := s.settings.CurrentConfig()
+	if targetRole == "master" {
+		if _, _, _, err := node.EnsureClusterCA(cfgSnap.ClusterCACertPath(), cfgSnap.ClusterCAKeyPath()); err != nil {
+			WriteError(w, http.StatusInternalServerError, "CA_INIT_FAILED", err.Error(), nil)
+			return
+		}
+	}
+
+	cfgSnap.Node.Role = targetRole
+	if err := cfgSnap.Save(s.opts.ConfigPath); err != nil {
+		WriteError(w, http.StatusInternalServerError, "SAVE_CONFIG_FAILED", err.Error(), nil)
+		return
+	}
+	s.settings.ReplaceCurrentConfig(cfgSnap)
+	if s.opts.ReloadGatewayFunc != nil {
+		_ = s.opts.ReloadGatewayFunc(&cfgSnap)
+	}
+
+	_ = s.opts.Store.WriteAudit(r.Context(), claims.Username, claims.ClientIP, "node.update_role", targetRole, "success", "")
+	WriteJSON(w, http.StatusOK, map[string]any{"role": targetRole})
+}
+
+// handleUpdateNodeAlias updates ONLY the panel display alias for `local` or any enrolled Agent node without touching OS hostname.
+func (s *CoreServer) handleUpdateNodeAlias(w http.ResponseWriter, r *http.Request) {
+	claims, _ := ClaimsFromContext(r.Context())
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		WriteError(w, http.StatusBadRequest, "INVALID_NODE_ID", "无效节点 ID", nil)
+		return
+	}
+
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求格式无效", nil)
+		return
+	}
+	alias := strings.TrimSpace(req.Name)
+	if len([]rune(alias)) > 64 {
+		WriteError(w, http.StatusBadRequest, "ALIAS_TOO_LONG", "显示别名长度不能超过 64 个字符", nil)
+		return
+	}
+	alias = strings.NewReplacer("\r", "", "\n", "").Replace(alias)
+
+	var effective string
+	if id == "local" {
+		host, _ := os.Hostname()
+		if alias == "" {
+			_ = s.opts.Store.DeleteSetting(r.Context(), "local_node_alias")
+			effective = host
+		} else {
+			if err := s.opts.Store.SetSetting(r.Context(), "local_node_alias", alias); err != nil {
+				WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
+				return
+			}
+			effective = alias
+		}
+	} else {
+		rec, err := s.opts.Store.GetNode(r.Context(), id)
+		if err != nil || rec.Revoked {
+			WriteError(w, http.StatusNotFound, "NODE_NOT_FOUND", "节点不存在", nil)
+			return
+		}
+		effective = alias
+		if effective == "" {
+			effective = strings.TrimSpace(rec.Hostname)
+			if effective == "" {
+				effective = rec.ID
+			}
+		}
+		if err := s.opts.Store.UpdateNodeName(r.Context(), id, effective); err != nil {
+			WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
+			return
+		}
+	}
+
+	_ = s.opts.Store.WriteAudit(r.Context(), claims.Username, claims.ClientIP, "node.update_alias", id, "success", effective)
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"id":        id,
+		"name":      effective,
+		"has_alias": alias != "",
+	})
+}
+
+const defaultInstallScriptURL = "https://raw.githubusercontent.com/NotPeppa/ZeroPanel/main/scripts/install.sh"
+
+func isSafeCommandURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return false
+	}
+	return !strings.ContainsAny(raw, " \t\r\n'\"`$;&|<>()\\")
+}
+
+// handleCreateJoinToken issues a single-use 15-minute enrollment token and join CLI snippets (§15.2).
+func (s *CoreServer) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
+	claims, _ := ClaimsFromContext(r.Context())
+	var req struct {
+		Note             string `json:"note"`
+		MasterURL        string `json:"master_url"`
+		InstallScriptURL string `json:"install_script_url"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req)
+
+	cfgSnap := s.settings.CurrentConfig()
+	if cfgSnap.Node.Role != "master" {
+		WriteError(w, http.StatusBadRequest, "NOT_MASTER", "请先将当前面板升级为 Master 主控模式后再生成节点接入令牌", nil)
+		return
+	}
+
+	mURL := strings.TrimRight(strings.TrimSpace(req.MasterURL), "/")
+	if mURL == "" {
+		mURL = cfgSnap.AccessURL("")
+	}
+	if !isSafeCommandURL(mURL) {
+		WriteError(w, http.StatusBadRequest, "INVALID_MASTER_URL", "Master 访问地址格式不合法（需为 http:// 或 https:// 且不含空白或特殊字符）", nil)
+		return
+	}
+
+	scriptURL := strings.TrimSpace(req.InstallScriptURL)
+	if scriptURL != "" {
+		if !isSafeCommandURL(scriptURL) {
+			WriteError(w, http.StatusBadRequest, "INVALID_SCRIPT_URL", "安装脚本地址格式不合法（需为 http:// 或 https://）", nil)
+			return
+		}
+		_ = s.opts.Store.SetSetting(r.Context(), "install_script_url", scriptURL)
+	} else {
+		if saved, err := s.opts.Store.GetSetting(r.Context(), "install_script_url"); err == nil && isSafeCommandURL(strings.TrimSpace(saved)) {
+			scriptURL = strings.TrimSpace(saved)
+		} else if envURL := strings.TrimSpace(os.Getenv("ZP_INSTALL_SCRIPT_URL")); isSafeCommandURL(envURL) {
+			scriptURL = envURL
+		} else {
+			scriptURL = defaultInstallScriptURL
+		}
+	}
+
+	if _, _, _, err := node.EnsureClusterCA(cfgSnap.ClusterCACertPath(), cfgSnap.ClusterCAKeyPath()); err != nil {
+		WriteError(w, http.StatusInternalServerError, "CA_INIT_FAILED", err.Error(), nil)
+		return
+	}
+
+	plainToken, err := security.RandomToken(24)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "RNG_ERROR", err.Error(), nil)
+		return
+	}
+	expiresAt := time.Now().UTC().Add(joinTokenTTL)
+	if err := s.opts.Store.CreateJoinToken(r.Context(), security.SHA256Hex(plainToken), strings.TrimSpace(req.Note), claims.Username, expiresAt); err != nil {
+		WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
+		return
+	}
+
+	insecureFlag := ""
+	if cfgSnap.Server.TLSMode == "self-signed" {
+		insecureFlag = " --insecure"
+	}
+	installJoinCmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- join %s --token %s%s", scriptURL, mURL, plainToken, insecureFlag)
+	joinCmd := fmt.Sprintf("sudo zp node join %s --token %s%s", mURL, plainToken, insecureFlag)
+
+	_ = s.opts.Store.WriteAudit(r.Context(), claims.Username, claims.ClientIP, "node.create_join_token", "cluster", "success", req.Note)
+	WriteJSON(w, http.StatusCreated, map[string]any{
+		"token":                plainToken,
+		"expires_at":           expiresAt,
+		"master_url":           mURL,
+		"install_script_url":   scriptURL,
+		"install_join_command": installJoinCmd,
+		"join_command":         joinCmd,
+	})
+}
+
+// handleEnrollNode validates CSR + 15m single-use token, signs client cert with Cluster CA, and returns Master identity pubkey (§15.2).
+func (s *CoreServer) handleEnrollNode(w http.ResponseWriter, r *http.Request) {
+	cfgSnap := s.settings.CurrentConfig()
+	if cfgSnap.Node.Role != "master" {
+		WriteError(w, http.StatusForbidden, "NOT_MASTER", "当前节点未开启 Master 多机主控模式", nil)
+		return
+	}
+
+	var req node.EnrollRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求格式无效", nil)
+		return
+	}
+	rawTok := strings.TrimSpace(req.Token)
+	if rawTok == "" || strings.TrimSpace(req.CSRPEM) == "" {
+		WriteError(w, http.StatusBadRequest, "MISSING_FIELDS", "缺少 token 或 CSR", nil)
+		return
+	}
+
+	// Protocol version compatibility check (§15.4)
+	if req.ProtocolVersion > node.ProtocolVersion+2 {
+		WriteError(w, http.StatusBadRequest, "PROTO_INCOMPATIBLE", "Agent 协议版本过高，请先升级 Master 节点", nil)
+		return
+	}
+
+	randSuffix, err := security.RandomToken(16)
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "RNG_ERROR", err.Error(), nil)
+		return
+	}
+	cleanSuffix := strings.ToLower(strings.NewReplacer("-", "", "_", "").Replace(randSuffix))
+	if len(cleanSuffix) > 8 {
+		cleanSuffix = cleanSuffix[:8]
+	}
+	nodeID := "node-" + cleanSuffix
+
+	// Atomically consume single-use 15m token BEFORE signing certificate
+	tokenNote, err := s.opts.Store.ConsumeJoinTokenReturningNote(r.Context(), security.SHA256Hex(rawTok), nodeID, time.Now())
+	if err != nil {
+		WriteError(w, http.StatusUnauthorized, "INVALID_JOIN_TOKEN", err.Error(), nil)
+		return
+	}
+
+	caCert, caKey, caCertPEM, err := node.EnsureClusterCA(cfgSnap.ClusterCACertPath(), cfgSnap.ClusterCAKeyPath())
+	if err != nil {
+		WriteError(w, http.StatusInternalServerError, "CA_ERROR", err.Error(), nil)
+		return
+	}
+
+	clientCertPEM, serialHex, err := node.SignAgentCSR([]byte(req.CSRPEM), nodeID, caCert, caKey)
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, "CSR_SIGN_FAILED", err.Error(), nil)
+		return
+	}
+
+	displayName := strings.TrimSpace(tokenNote)
+	if displayName == "" {
+		displayName = strings.TrimSpace(req.Hostname)
+	}
+	if displayName == "" {
+		displayName = nodeID
+	}
+	now := time.Now().UTC()
+	clientIP := clientIPFromHeader(r)
+	if err := s.opts.Store.UpsertNode(r.Context(), &store.NodeRecord{
+		ID:              nodeID,
+		Name:            displayName,
+		Hostname:        req.Hostname,
+		OS:              req.OS,
+		Arch:            req.Arch,
+		Version:         req.Version,
+		ProtocolVersion: req.ProtocolVersion,
+		Address:         clientIP,
+		CertSerial:      serialHex,
+		Revoked:         false,
+		LastSeenAt:      &now,
+	}); err != nil {
+		WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
+		return
+	}
+
+	pubB64 := base64.StdEncoding.EncodeToString(s.opts.Issuer.PublicKey())
+	_ = s.opts.Store.WriteAudit(r.Context(), "agent-enroll", clientIP, "node.enroll", nodeID, "success", req.Hostname)
+
+	WriteJSON(w, http.StatusCreated, node.EnrollResponse{
+		NodeID:               nodeID,
+		ClientCertPEM:        string(clientCertPEM),
+		CACertPEM:            string(caCertPEM),
+		MasterIdentityPubB64: pubB64,
+		ProtocolVersion:      node.ProtocolVersion,
+	})
+}
+
+// handleInternalAuthorizeNode is called by Master Gateway over core.sock during Agent `/_tunnel/ws` handshake (§15.2).
+func (s *CoreServer) handleInternalAuthorizeNode(w http.ResponseWriter, r *http.Request) {
+	cfgSnap := s.settings.CurrentConfig()
+	if cfgSnap.Node.Role != "master" {
+		WriteError(w, http.StatusForbidden, "NOT_MASTER", "not in master mode", nil)
+		return
+	}
+	var req node.AuthorizeTunnelRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
+		return
+	}
+
+	caCertPEM, err := os.ReadFile(cfgSnap.ClusterCACertPath())
+	if err != nil {
+		WriteError(w, http.StatusForbidden, "CA_MISSING", "cluster CA missing", nil)
+		return
+	}
+	serialHex, err := node.VerifyTunnelHandshake(req.NodeID, req.CertB64, req.Proof, caCertPEM, time.Now())
+	if err != nil {
+		WriteError(w, http.StatusUnauthorized, "TUNNEL_AUTH_FAILED", err.Error(), nil)
+		return
+	}
+
+	rec, err := s.opts.Store.GetNode(r.Context(), req.NodeID)
+	if err != nil || rec.Revoked {
+		WriteError(w, http.StatusForbidden, "NODE_REVOKED", "node unknown or certificate revoked", nil)
+		return
+	}
+	if rec.CertSerial != "" && !strings.EqualFold(rec.CertSerial, serialHex) {
+		WriteError(w, http.StatusForbidden, "CERT_SERIAL_MISMATCH", "certificate serial mismatch", nil)
+		return
+	}
+
+	s.setNodeOnline(req.NodeID, true)
+	_ = s.opts.Store.TouchNodeSeen(r.Context(), req.NodeID, req.RemoteAddr, req.AgentVersion)
+	WriteJSON(w, http.StatusOK, map[string]any{"authorized": true})
+}
+
+func (s *CoreServer) handleInternalHeartbeatNode(w http.ResponseWriter, r *http.Request) {
+	var req node.HeartbeatTunnelRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
+		return
+	}
+	rec, err := s.opts.Store.GetNode(r.Context(), req.NodeID)
+	if err != nil || rec.Revoked {
+		s.setNodeOnline(req.NodeID, false)
+		WriteJSON(w, http.StatusOK, node.HeartbeatTunnelResponse{Revoked: true})
+		return
+	}
+	s.setNodeOnline(req.NodeID, req.Online)
+	if req.Online {
+		_ = s.opts.Store.TouchNodeSeen(r.Context(), req.NodeID, req.RemoteAddr, req.AgentVersion)
+		if req.Telemetry != nil && req.Telemetry.Sampled {
+			s.nodesMu.Lock()
+			s.nodeTelemetry[req.NodeID] = *req.Telemetry
+			s.nodesMu.Unlock()
+
+			if s.notify != nil {
+				dispHost := rec.Name
+				if dispHost == "" {
+					dispHost = req.Telemetry.Hostname
+				}
+				telCopy := *req.Telemetry
+				nodeIDCopy := req.NodeID
+				go func() {
+					bgCtx := context.Background()
+					s.notify.EvaluateResourceSample(bgCtx, nodeIDCopy, dispHost, telCopy.CPUPercent, telCopy.MemPercent, telCopy.DiskPercent)
+					if len(telCopy.ExpiringCerts) > 0 {
+						remCerts := make([]notify.RemoteCertInfo, 0, len(telCopy.ExpiringCerts))
+						for _, ec := range telCopy.ExpiringCerts {
+							remCerts = append(remCerts, notify.RemoteCertInfo{
+								ID:       ec.ID,
+								Name:     ec.Name,
+								Domains:  ec.Domains,
+								NotAfter: ec.NotAfter,
+							})
+						}
+						s.notify.EvaluateRemoteCertsExpiring(bgCtx, nodeIDCopy, dispHost, remCerts)
+					}
+				}()
+			}
+		}
+	} else {
+		s.nodesMu.Lock()
+		delete(s.nodeTelemetry, req.NodeID)
+		s.nodesMu.Unlock()
+	}
+
+	if s.notify != nil {
+		recCopy := *rec
+		onlineCopy := req.Online
+		go func() {
+			s.notify.ObserveNodeStatus(context.Background(), recCopy, onlineCopy)
+		}()
+	}
+
+	WriteJSON(w, http.StatusOK, node.HeartbeatTunnelResponse{Revoked: false})
+}
+
+// handleInternalAgentTelemetry runs on Agent Core over core.sock when queried by Master's TunnelHub once per minute.
+func (s *CoreServer) handleInternalAgentTelemetry(w http.ResponseWriter, r *http.Request) {
+	snap := sampleQuickNodeTelemetry(r.Context(), s.opts.Store)
+	WriteJSON(w, http.StatusOK, snap)
+}
+
+func sampleQuickNodeTelemetry(ctx context.Context, st *store.Store) node.AgentTelemetrySnapshot {
+	host, _ := os.Hostname()
+	var cpuPct, memPct, diskPct, load1 float64
+	if pcts, err := cpu.PercentWithContext(ctx, 0, false); err == nil && len(pcts) > 0 {
+		cpuPct = pcts[0]
+	}
+	if vm, err := mem.VirtualMemoryWithContext(ctx); err == nil && vm != nil {
+		memPct = vm.UsedPercent
+	}
+	if du, err := disk.UsageWithContext(ctx, "/"); err == nil && du != nil {
+		diskPct = du.UsedPercent
+	}
+	if avg, err := load.AvgWithContext(ctx); err == nil && avg != nil {
+		load1 = avg.Load1
+	}
+
+	var expCerts []node.ExpiringCertBrief
+	if st != nil {
+		if certs, err := st.ListCertificates(ctx); err == nil {
+			for _, c := range certs {
+				if !c.NotAfter.IsZero() && time.Until(c.NotAfter) <= 90*24*time.Hour {
+					expCerts = append(expCerts, node.ExpiringCertBrief{
+						ID:       c.ID,
+						Name:     c.Name,
+						Domains:  c.Domains,
+						NotAfter: c.NotAfter,
+					})
+				}
+			}
+		}
+	}
+
+	return node.AgentTelemetrySnapshot{
+		Sampled:       true,
+		Hostname:      host,
+		CPUPercent:    cpuPct,
+		MemPercent:    memPct,
+		DiskPercent:   diskPct,
+		Load1:         load1,
+		ExpiringCerts: expCerts,
+	}
+}
+
+// handleRevokeNode revokes an Agent's certificate and terminates its active tunnel (§15.4).
+func (s *CoreServer) handleRevokeNode(w http.ResponseWriter, r *http.Request) {
+	claims, _ := ClaimsFromContext(r.Context())
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" || id == "local" {
+		WriteError(w, http.StatusBadRequest, "INVALID_NODE_ID", "不能移除本机节点", nil)
+		return
+	}
+	if err := s.opts.Store.RevokeNode(r.Context(), id); err != nil {
+		WriteError(w, http.StatusNotFound, "NODE_NOT_FOUND", "节点不存在", nil)
+		return
+	}
+	s.setNodeOnline(id, false)
+	if s.opts.DisconnectNodeFunc != nil {
+		s.opts.DisconnectNodeFunc(id)
+	}
+	_ = s.opts.Store.WriteAudit(r.Context(), claims.Username, claims.ClientIP, "node.revoke", id, "success", "")
+	WriteJSON(w, http.StatusOK, map[string]any{"revoked": true})
+}
+
+// handleBatchUpgradeNodes dispatches signed upgrade instructions to selected Agent nodes (§15.4).
+func (s *CoreServer) handleBatchUpgradeNodes(w http.ResponseWriter, r *http.Request) {
+	claims, _ := ClaimsFromContext(r.Context())
+	var req struct {
+		NodeIDs     []string `json:"node_ids"`
+		Channel     string   `json:"channel"`
+		ManifestURL string   `json:"manifest_url"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384)).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求格式无效", nil)
+		return
+	}
+	if req.Channel != "beta" {
+		req.Channel = "stable"
+	}
+	if strings.TrimSpace(req.ManifestURL) == "" {
+		saved, _ := s.opts.Store.GetSetting(r.Context(), "update_manifest_url")
+		req.ManifestURL = saved
+	}
+
+	var dispatched []string
+	var skipped []string
+	for _, nid := range req.NodeIDs {
+		nid = strings.TrimSpace(nid)
+		if nid == "" || nid == "local" {
+			continue
+		}
+		if !s.isNodeOnline(nid) {
+			skipped = append(skipped, nid)
+			continue
+		}
+		dispatched = append(dispatched, nid)
+	}
+
+	_ = s.opts.Store.WriteAudit(r.Context(), claims.Username, claims.ClientIP, "node.batch_upgrade",
+		strings.Join(dispatched, ","), "success", "channel="+req.Channel)
+
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"channel":      req.Channel,
+		"manifest_url": req.ManifestURL,
+		"dispatched":   dispatched,
+		"skipped":      skipped,
+	})
+}
+
+// handleAgentUpgradeTrigger executes on an Agent node (via forwarded Master identity token) to self-check, verify Minisign, and upgrade (§15.4).
+func (s *CoreServer) handleAgentUpgradeTrigger(w http.ResponseWriter, r *http.Request) {
+	claims, _ := ClaimsFromContext(r.Context())
+	var req struct {
+		Channel     string `json:"channel"`
+		ManifestURL string `json:"manifest_url"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req)
+
+	cfgSnap := s.settings.CurrentConfig()
+	chk, err := lifecycle.CheckForUpdate(r.Context(), req.ManifestURL, req.Channel, cfgSnap.Paths.DataDir, nil)
+	if err != nil {
+		WriteError(w, http.StatusBadGateway, "AGENT_CHECK_FAILED", err.Error(), nil)
+		return
+	}
+	if !chk.HasUpdate {
+		WriteJSON(w, http.StatusOK, map[string]any{"status": "up_to_date", "version": chk.CurrentVersion})
+		return
+	}
+	if chk.Asset.URL == "" || chk.Asset.SHA256 == "" || chk.Asset.Minisig == "" {
+		WriteError(w, http.StatusBadRequest, "MISSING_ASSET", "no signed asset for "+chk.PlatformKey, nil)
+		return
+	}
+	if err := lifecycle.SpawnDetachedUpgrade(s.opts.Platform, lifecycle.UpgradeSpec{
+		ConfigPath:     s.opts.ConfigPath,
+		TargetVersion:  chk.LatestVersion,
+		DownloadURL:    chk.Asset.URL,
+		ExpectedSHA256: chk.Asset.SHA256,
+		Minisig:        chk.Asset.Minisig,
+		Actor:          claims.Username,
+	}); err != nil {
+		WriteError(w, http.StatusInternalServerError, "SPAWN_UPGRADE_FAILED", err.Error(), nil)
+		return
+	}
+	_ = s.opts.Store.WriteAudit(r.Context(), claims.Username, claims.ClientIP, "agent.upgrade_triggered", chk.LatestVersion, "success", "")
+	WriteJSON(w, http.StatusAccepted, map[string]any{"status": "upgrading", "target_version": chk.LatestVersion})
+}

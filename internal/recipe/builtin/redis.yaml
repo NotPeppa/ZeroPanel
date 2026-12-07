@@ -1,0 +1,73 @@
+id: redis
+name: Redis
+version: "7.2"
+category: cache
+description: 高性能内存键值缓存与消息队列服务（支持 7.4 / 7.2 LTS / 6.2 版本选择）
+params:
+  - key: db_version
+    label: 安装版本
+    default: "7.2"
+    immutable: true
+    description: 首次安装时选择 Redis 版本；安装后锁定大版本以保持 RDB/AOF 持久化文件兼容
+    options:
+      - { value: "7.4", label: "Redis 7.4 (最新特性版 · 官方源)" }
+      - { value: "7.2", label: "Redis 7.2 LTS (主流稳定版 · 官方源)" }
+      - { value: "6.2", label: "Redis 6.2 (经典兼容版)" }
+      - { value: "distro", label: "系统自带默认版 (免外部仓库 · 兼容 L1 模式)" }
+  - key: bind
+    label: 监听地址
+    default: "127.0.0.1"
+  - key: port
+    label: 监听端口
+    default: "6379"
+  - key: password
+    label: 访问密码 (requirepass)
+    generate: random(24)
+    secret: true
+  - key: maxmemory
+    label: 最大内存上限
+    default: "256mb"
+sources:
+  - when: { distro: alpine }
+    type: pkg
+    packages: [redis]
+    service: redis
+    config_path: /etc/redis.conf
+    data_dir: /var/lib/redis
+  - when: { family: rhel, version: ">=8", params: { db_version: distro } }
+    type: pkg
+    packages: [redis]
+    service: redis
+    config_path: /etc/redis/redis.conf
+    data_dir: /var/lib/redis
+  - when: { family: rhel, version: ">=8", params: { db_version: "!=distro" } }
+    type: pkg
+    repos: [redis-official]
+    packages: [redis]
+    service: redis
+    config_path: /etc/redis/redis.conf
+    data_dir: /var/lib/redis
+  - when: { family: debian, params: { db_version: distro } }
+    type: pkg
+    packages: [redis-server]
+    service: redis-server
+    config_path: /etc/redis/redis.conf
+    data_dir: /var/lib/redis
+  - when: { family: debian, params: { db_version: "!=distro" } }
+    type: pkg
+    repos: [redis-official]
+    packages: [redis-server]
+    service: redis-server
+    config_path: /etc/redis/redis.conf
+    data_dir: /var/lib/redis
+config:
+  template: redis.conf.tmpl
+  mode: "0640"
+selinux:
+  ports:
+    - { port: "{{.port}}", type: redis_port_t }
+health:
+  tcp: "{{.bind}}:{{.port}}"
+  timeout: 30s
+uninstall:
+  keep_data_by_default: true

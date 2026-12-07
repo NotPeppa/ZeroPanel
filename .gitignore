@@ -1,0 +1,26 @@
+# Binaries
+/bin/
+/dist/
+/zp
+*.exe
+*.test
+*.out
+
+# Frontend
+/web/node_modules/
+/web/dist/
+/internal/webui/dist/
+/.pnpm-store/
+
+# Local dev / runtime data
+/.devdata/
+*.db
+*.db-shm
+*.db-wal
+*.key
+*.sock
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,2137 @@
+<script setup lang="ts">
+import { ref, computed, onMounted, onUnmounted, h, watch } from 'vue'
+import {
+  NLayout,
+  NLayoutSider,
+  NLayoutHeader,
+  NLayoutContent,
+  NMenu,
+  NCard,
+  NGrid,
+  NGi,
+  NProgress,
+  NTag,
+  NButton,
+  NSpace,
+  NDataTable,
+  NPagination,
+  NModal,
+  NForm,
+  NFormItem,
+  NInput,
+  NSelect,
+  NAlert,
+  NBadge,
+  NDrawer,
+  NDrawerContent,
+  useMessage,
+  type MenuOption,
+  type DataTableColumns
+} from 'naive-ui'
+import {
+  apiRequest,
+  buildWSURL,
+  getEntryBase,
+  setActiveNodeId,
+  type OverviewResponse,
+  type MetricPoint,
+  type AuditEntry,
+  type AuditListResponse,
+  type PendingStateView,
+  type ClusterNodeItem,
+  type NotificationMessageItem,
+  type PluginSummaryResponse,
+  type UserInfo
+} from '../api'
+import ZpIcon, { renderZpIcon } from '../components/ZpIcon.vue'
+import ZpLogo from '../components/ZpLogo.vue'
+import PageHeader from '../components/PageHeader.vue'
+import PluginStoreView from './PluginStoreView.vue'
+import Fail2banView from './Fail2banView.vue'
+import FTPView from './FTPView.vue'
+import SettingsView from './SettingsView.vue'
+import FilesView from './FilesView.vue'
+import TerminalView from './TerminalView.vue'
+import ProcessesView from './ProcessesView.vue'
+import ServicesView from './ServicesView.vue'
+import CronView from './CronView.vue'
+import FirewallView from './FirewallView.vue'
+import WebsitesView from './WebsitesView.vue'
+import PHPView from './PHPView.vue'
+import AppsDatabasesView from './AppsDatabasesView.vue'
+import DockerView from './DockerView.vue'
+import NodesView from './NodesView.vue'
+import NotificationsView from './NotificationsView.vue'
+
+type TabKey =
+  | 'overview'
+  | 'store'
+  | 'websites'
+  | 'php'
+  | 'databases'
+  | 'docker'
+  | 'ftp'
+  | 'files'
+  | 'terminal'
+  | 'processes'
+  | 'services'
+  | 'cron'
+  | 'firewall'
+  | 'fail2ban'
+  | 'nodes'
+  | 'notifications'
+  | 'settings'
+  | 'audit'
+
+const props = defineProps<{
+  user: UserInfo
+  dark: boolean
+  initialPending: PendingStateView
+}>()
+
+const emit = defineEmits<{
+  (e: 'toggle-theme'): void
+  (e: 'logged-out'): void
+  (e: 'totp-changed', enabled: boolean): void
+  (e: 'username-changed', username: string): void
+}>()
+
+const message = useMessage()
+const siderCollapsed = ref(false)
+const activeTab = ref<TabKey>('overview')
+const overview = ref<OverviewResponse | null>(null)
+const wsConnected = ref(false)
+const selectedNode = ref<string>('local')
+const clusterNodes = ref<ClusterNodeItem[]>([])
+const clusterRole = ref<string>('standalone')
+const pluginSummary = ref<PluginSummaryResponse>({
+  websites_ready: false,
+  nginx_installed: false,
+  caddy_installed: false,
+  php_installed: false,
+  php_installed_versions: [],
+  database_installed: false,
+  installed_apps: [],
+  docker_installed: false,
+  fail2ban_installed: false,
+  ftp_installed: false
+})
+
+async function refreshPluginSummary() {
+  try {
+    const res = await apiRequest<PluginSummaryResponse>('/nodes/local/plugins/summary')
+    pluginSummary.value = res
+    if (
+      (activeTab.value === 'websites' && !res.websites_ready) ||
+      (activeTab.value === 'php' && !res.php_installed) ||
+      (activeTab.value === 'databases' && !res.database_installed) ||
+      (activeTab.value === 'docker' && !res.docker_installed) ||
+      (activeTab.value === 'ftp' && !res.ftp_installed) ||
+      (activeTab.value === 'fail2ban' && !res.fail2ban_installed)
+    ) {
+      activeTab.value = 'store'
+    }
+  } catch {
+    // ignore transient error
+  }
+}
+
+function openModuleFromStore(tab: string) {
+  const next = tab as TabKey
+  activeTab.value = next
+  stopMonitorWS()
+}
+
+// 30-day Historical Metrics Chart state
+const historyRange = ref<'1h' | '6h' | '24h' | '7d' | '30d'>('1h')
+const historyPoints = ref<MetricPoint[]>([])
+const chartBoxRef = ref<HTMLElement | null>(null)
+const hoverIdx = ref<number | null>(null)
+
+const rangeOptions = [
+  { label: '最近 1 小时', value: '1h' },
+  { label: '最近 6 小时', value: '6h' },
+  { label: '最近 24 小时', value: '24h' },
+  { label: '最近 7 天', value: '7d' },
+  { label: '最近 30 天', value: '30d' }
+]
+
+const cpuChartPolyline = computed(() => buildSVGPolyline(historyPoints.value.map((p) => p.cpu_percent)))
+const memChartPolyline = computed(() => buildSVGPolyline(historyPoints.value.map((p) => p.mem_percent)))
+const cpuChartArea = computed(() => (cpuChartPolyline.value ? `0,112 ${cpuChartPolyline.value} 600,112` : ''))
+const memChartArea = computed(() => (memChartPolyline.value ? `0,112 ${memChartPolyline.value} 600,112` : ''))
+
+const hoveredPoint = computed<MetricPoint | null>(() => {
+  if (hoverIdx.value === null) return null
+  return historyPoints.value[hoverIdx.value] ?? null
+})
+
+const hoverRatioX = computed<number>(() => {
+  const n = historyPoints.value.length
+  if (hoverIdx.value === null || n === 0) return 0
+  return n === 1 ? 0.5 : hoverIdx.value / (n - 1)
+})
+
+function pctToChartTopPct(pct: number): number {
+  const clamped = Math.min(100, Math.max(0, Number(pct) || 0))
+  return ((112 - clamped * 1.02) / 120) * 100
+}
+
+function formatMetricTimestamp(ts: number, full = false): string {
+  if (!ts) return '-'
+  const ms = ts > 1e12 ? ts : ts * 1000
+  const d = new Date(ms)
+  const pad = (v: number) => String(v).padStart(2, '0')
+  const mmdd = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  if (full) {
+    return `${d.getFullYear()}-${mmdd} ${hhmm}`
+  }
+  if (historyRange.value === '7d' || historyRange.value === '30d') {
+    return `${mmdd} ${hhmm}`
+  }
+  const pts = historyPoints.value
+  if (pts.length >= 2) {
+    const first = new Date(pts[0].ts > 1e12 ? pts[0].ts : pts[0].ts * 1000)
+    const last = new Date(pts[pts.length - 1].ts > 1e12 ? pts[pts.length - 1].ts : pts[pts.length - 1].ts * 1000)
+    if (first.getDate() !== last.getDate() || first.getMonth() !== last.getMonth()) {
+      return `${mmdd} ${hhmm}`
+    }
+  }
+  return hhmm
+}
+
+const xAxisTicks = computed(() => {
+  const pts = historyPoints.value
+  const n = pts.length
+  if (n === 0) return []
+  if (n === 1) {
+    return [{ idx: 0, ratio: 0.5, label: formatMetricTimestamp(pts[0].ts, false) }]
+  }
+  const slots = Math.min(5, n)
+  const out: { idx: number; ratio: number; label: string }[] = []
+  const seenIdx = new Set<number>()
+  for (let i = 0; i < slots; i++) {
+    const idx = Math.round((i / (slots - 1)) * (n - 1))
+    if (seenIdx.has(idx)) continue
+    seenIdx.add(idx)
+    out.push({
+      idx,
+      ratio: idx / (n - 1),
+      label: formatMetricTimestamp(pts[idx].ts, false)
+    })
+  }
+  return out
+})
+
+function updateChartHoverByClientX(clientX: number) {
+  const el = chartBoxRef.value
+  const n = historyPoints.value.length
+  if (!el || n === 0) {
+    hoverIdx.value = null
+    return
+  }
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0) return
+  const rel = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
+  hoverIdx.value = n === 1 ? 0 : Math.round(rel * (n - 1))
+}
+
+function onChartMouseMove(ev: MouseEvent) {
+  updateChartHoverByClientX(ev.clientX)
+}
+
+function onChartTouchMove(ev: TouchEvent) {
+  if (ev.touches.length > 0) {
+    updateChartHoverByClientX(ev.touches[0].clientX)
+  }
+}
+
+function onChartLeave() {
+  hoverIdx.value = null
+}
+
+function buildSVGPolyline(values: number[]): string {
+  if (!values.length) return ''
+  if (values.length === 1) {
+    const y = 112 - Math.min(100, Math.max(0, values[0])) * 1.02
+    return `0,${y.toFixed(1)} 600,${y.toFixed(1)}`
+  }
+  return values
+    .map((val, idx) => {
+      const x = (idx / (values.length - 1)) * 600
+      const clamped = Math.min(100, Math.max(0, val))
+      const y = 112 - clamped * 1.02
+      return `${x.toFixed(1)},${y.toFixed(1)}`
+    })
+    .join(' ')
+}
+
+function metricStatusColor(pct: number): string {
+  if (pct >= 88) return 'var(--zp-rose)'
+  if (pct >= 72) return 'var(--zp-amber)'
+  return 'var(--zp-accent)'
+}
+
+// Pending 60s confirmation state
+const pendingState = ref<PendingStateView>(props.initialPending)
+const countdownSec = ref(props.initialPending.remaining_sec || 0)
+const confirmingPending = ref(false)
+
+watch(
+  () => props.initialPending,
+  (val) => {
+    pendingState.value = val
+    countdownSec.value = val.remaining_sec || 0
+  }
+)
+
+function onPendingUpdated(val: PendingStateView) {
+  pendingState.value = val
+  countdownSec.value = val.remaining_sec || 0
+}
+
+async function confirmPendingChange() {
+  confirmingPending.value = true
+  try {
+    await apiRequest('/settings/panel/confirm', {
+      method: 'POST',
+      body: JSON.stringify({ pending_id: pendingState.value.pending_id || '' })
+    })
+    pendingState.value = { active: false }
+    message.success('新配置已正式确认保留！')
+  } catch (err: any) {
+    message.error(err?.message || '确认失败')
+  } finally {
+    confirmingPending.value = false
+  }
+}
+
+async function rollbackPendingChange() {
+  confirmingPending.value = true
+  const curEntry = getEntryBase()
+  const curPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80))
+  try {
+    const res = await apiRequest<{ new_entry: string; new_port: number }>('/settings/panel/rollback', {
+      method: 'POST'
+    })
+    pendingState.value = { active: false }
+    message.info('已回滚至修改前的面板配置')
+    if (res.new_entry !== curEntry || res.new_port !== curPort) {
+      window.setTimeout(() => {
+        window.location.href = `${window.location.protocol}//${window.location.hostname}:${res.new_port}${res.new_entry}/`
+      }, 500)
+    }
+  } catch (err: any) {
+    message.error(err?.message || '回滚失败')
+  } finally {
+    confirmingPending.value = false
+  }
+}
+
+// Paginated Audit Logs
+const auditLogs = ref<AuditEntry[]>([])
+const auditTotal = ref(0)
+const auditPage = ref(1)
+const auditSize = ref(20)
+const auditActionFilter = ref('')
+const auditResultFilter = ref('')
+const loadingAudit = ref(false)
+
+// Settings target sub-tab jump state (used by top-bar admin button)
+const settingsSubTab = ref('panel')
+const settingsSubTabSeq = ref(0)
+
+// Top-bar Notification Bell & Drawer
+const unreadNotifyCount = ref(0)
+const showNotifyDrawer = ref(false)
+const drawerMessages = ref<NotificationMessageItem[]>([])
+const loadingDrawerMessages = ref(false)
+
+// Node Display Alias Modal (Top-bar click to rename without touching OS hostname)
+const showAliasModal = ref(false)
+const aliasInput = ref('')
+const savingAlias = ref(false)
+
+const activeNodeDisplayName = computed(() => {
+  if (selectedNode.value !== 'local') {
+    const found = clusterNodes.value.find((n) => n.id === selectedNode.value)
+    if (found?.name) return found.name
+  }
+  const localFound = clusterNodes.value.find((n) => n.id === 'local')
+  if (selectedNode.value === 'local' && overview.value?.display_name) {
+    return overview.value.display_name
+  }
+  if (selectedNode.value === 'local' && localFound?.name && localFound.name !== '本机节点 (Local)') {
+    return localFound.name
+  }
+  return overview.value?.hostname || '正在连接节点...'
+})
+
+const activeNodeRawHostname = computed(() => {
+  if (selectedNode.value !== 'local') {
+    const found = clusterNodes.value.find((n) => n.id === selectedNode.value)
+    return found?.hostname || overview.value?.hostname || ''
+  }
+  return overview.value?.hostname || ''
+})
+
+function openAliasModal() {
+  const curDisp = activeNodeDisplayName.value
+  const rawHost = activeNodeRawHostname.value
+  aliasInput.value = curDisp === rawHost || curDisp === '正在连接节点...' ? '' : curDisp
+  showAliasModal.value = true
+}
+
+async function submitNodeAlias(clearToDefault = false) {
+  const targetName = clearToDefault ? '' : aliasInput.value.trim()
+  savingAlias.value = true
+  try {
+    const res = await apiRequest<{ id: string; name: string; has_alias: boolean }>(
+      `/nodes/${encodeURIComponent(selectedNode.value)}/alias`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ name: targetName })
+      }
+    )
+    if (selectedNode.value === 'local' && overview.value) {
+      overview.value = { ...overview.value, display_name: res.name }
+    }
+    await refreshClusterNodes()
+    showAliasModal.value = false
+    message.success(clearToDefault ? '已恢复显示系统默认 Hostname' : `节点显示别名已更新为「${res.name}」`)
+  } catch (err: any) {
+    message.error(err?.message || '更新显示别名失败')
+  } finally {
+    savingAlias.value = false
+  }
+}
+
+async function refreshUnreadCount() {
+  try {
+    const res = await apiRequest<{ unread_count: number }>('/notify/unread-count')
+    unreadNotifyCount.value = res.unread_count || 0
+  } catch {
+    // ignore transient background error
+  }
+}
+
+async function openNotifyDrawer() {
+  showNotifyDrawer.value = true
+  loadingDrawerMessages.value = true
+  try {
+    const res = await apiRequest<{ items: NotificationMessageItem[]; unread_count: number }>(
+      '/notify/messages?page=1&size=15'
+    )
+    drawerMessages.value = res.items || []
+    unreadNotifyCount.value = res.unread_count || 0
+  } catch {
+    // ignore
+  } finally {
+    loadingDrawerMessages.value = false
+  }
+}
+
+async function markAllDrawerRead() {
+  try {
+    const res = await apiRequest<{ unread_count: number }>('/notify/messages/read', {
+      method: 'POST',
+      body: JSON.stringify({ all: true })
+    })
+    unreadNotifyCount.value = res.unread_count || 0
+    drawerMessages.value = drawerMessages.value.map((m) => ({ ...m, is_read: true }))
+  } catch (err: any) {
+    message.error(err?.message || '操作失败')
+  }
+}
+
+function goNotifyCenter() {
+  showNotifyDrawer.value = false
+  activeTab.value = 'notifications'
+  stopMonitorWS()
+}
+
+function goAccountSettings() {
+  settingsSubTab.value = 'account'
+  settingsSubTabSeq.value += 1
+  activeTab.value = 'settings'
+  stopMonitorWS()
+}
+
+let monitorWS: WebSocket | null = null
+let wsReconnectTimer: number | undefined
+let tickTimer: number | undefined
+
+const menuOptions = computed<MenuOption[]>(() => {
+  const ps = pluginSummary.value
+  const webChildren: MenuOption[] = []
+  if (ps.websites_ready) {
+    webChildren.push({ label: '网站与证书', key: 'websites', icon: renderZpIcon('globe', 17) })
+  }
+  if (ps.php_installed) {
+    webChildren.push({ label: 'PHP 运行时', key: 'php', icon: renderZpIcon('code', 17) })
+  }
+  if (ps.database_installed) {
+    webChildren.push({ label: '数据库管理', key: 'databases', icon: renderZpIcon('database', 17) })
+  }
+  if (ps.docker_installed) {
+    webChildren.push({ label: 'Docker 容器', key: 'docker', icon: renderZpIcon('box', 17) })
+  }
+  if (ps.ftp_installed) {
+    webChildren.push({ label: 'FTP 服务', key: 'ftp', icon: renderZpIcon('upload', 17) })
+  }
+
+  const secChildren: MenuOption[] = [
+    { label: '防火墙与软件源', key: 'firewall', icon: renderZpIcon('shield', 17) }
+  ]
+  if (ps.fail2ban_installed) {
+    secChildren.push({ label: 'Fail2ban 防爆破', key: 'fail2ban', icon: renderZpIcon('lock', 17) })
+  }
+  secChildren.push(
+    { label: '多机节点集群', key: 'nodes', icon: renderZpIcon('network', 17) },
+    { label: '通知与告警', key: 'notifications', icon: renderZpIcon('bell', 17) },
+    { label: '面板与安全设置', key: 'settings', icon: renderZpIcon('settings', 17) },
+    { label: '安全审计日志', key: 'audit', icon: renderZpIcon('audit', 17) }
+  )
+
+  const opsChildren: MenuOption[] = [
+    { label: '文件管理', key: 'files', icon: renderZpIcon('folder', 17) },
+    { label: '网页终端', key: 'terminal', icon: renderZpIcon('terminal', 17) },
+    { label: '进程与端口', key: 'processes', icon: renderZpIcon('activity', 17) },
+    { label: '系统服务', key: 'services', icon: renderZpIcon('layers', 17) },
+    { label: '计划任务', key: 'cron', icon: renderZpIcon('clock', 17) }
+  ]
+
+  if (siderCollapsed.value) {
+    return [
+      { label: '系统概览', key: 'overview', icon: renderZpIcon('dashboard', 17) },
+      { label: '插件商店', key: 'store', icon: renderZpIcon('store', 17) },
+      ...webChildren,
+      ...opsChildren,
+      ...secChildren
+    ]
+  }
+
+  const groups: MenuOption[] = [
+    {
+      type: 'group',
+      label: '监控与商店',
+      key: 'grp-core',
+      children: [
+        { label: '系统概览', key: 'overview', icon: renderZpIcon('dashboard', 17) },
+        { label: '插件商店', key: 'store', icon: renderZpIcon('store', 17) }
+      ]
+    }
+  ]
+  if (webChildren.length > 0) {
+    groups.push({
+      type: 'group',
+      label: '应用与建站',
+      key: 'grp-web',
+      children: webChildren
+    })
+  }
+  groups.push(
+    {
+      type: 'group',
+      label: '主机运维',
+      key: 'grp-ops',
+      children: opsChildren
+    },
+    {
+      type: 'group',
+      label: '安全与集群',
+      key: 'grp-sec',
+      children: secChildren
+    }
+  )
+  return groups
+})
+
+const resultFilterOptions = [
+  { label: '全部结果', value: '' },
+  { label: '仅成功 (success)', value: 'success' },
+  { label: '仅失败 (failed)', value: 'failed' }
+]
+
+const auditColumns: DataTableColumns<AuditEntry> = [
+  {
+    title: '时间',
+    key: 'created_at',
+    width: 185,
+    render: (row) => h('span', { class: 'zp-tabular' }, new Date(row.created_at).toLocaleString())
+  },
+  { title: '操作者', key: 'actor', width: 130 },
+  {
+    title: '来源 IP',
+    key: 'ip',
+    width: 140,
+    render: (row) => h('code', row.ip || '-')
+  },
+  {
+    title: '动作',
+    key: 'action',
+    width: 190,
+    render: (row) => h('strong', { style: 'font-size: 12.5px' }, row.action)
+  },
+  { title: '目标对象', key: 'target', width: 150, ellipsis: { tooltip: true } },
+  {
+    title: '结果',
+    key: 'result',
+    width: 95,
+    render: (row) =>
+      h(
+        NTag,
+        { size: 'small', bordered: false, type: row.result === 'success' ? 'success' : 'error' },
+        { default: () => row.result }
+      )
+  },
+  { title: '详情', key: 'detail', ellipsis: { tooltip: true } }
+]
+
+async function fetchHistory() {
+  try {
+    const res = await apiRequest<{ points: MetricPoint[] }>(
+      `/nodes/local/monitor/history?range=${historyRange.value}`
+    )
+    historyPoints.value = res.points || []
+    if (hoverIdx.value !== null && hoverIdx.value >= historyPoints.value.length) {
+      hoverIdx.value = null
+    }
+  } catch {
+    // ignore
+  }
+}
+
+// Subscribe to on-demand 5s WebSocket stream ONLY while Overview tab is active (§1.2 & §9).
+function startMonitorWS() {
+  stopMonitorWS()
+  const sock = new WebSocket(buildWSURL('/nodes/local/ws/monitor'))
+  monitorWS = sock
+
+  sock.onopen = () => {
+    wsConnected.value = true
+  }
+  sock.onmessage = (ev) => {
+    try {
+      const snap = JSON.parse(ev.data) as OverviewResponse
+      overview.value = snap
+    } catch {
+      // ignore malformed frame
+    }
+  }
+  sock.onclose = () => {
+    wsConnected.value = false
+    if (activeTab.value === 'overview') {
+      wsReconnectTimer = window.setTimeout(() => {
+        if (activeTab.value === 'overview') startMonitorWS()
+      }, 3000)
+    }
+  }
+}
+
+function stopMonitorWS() {
+  if (wsReconnectTimer) {
+    window.clearTimeout(wsReconnectTimer)
+    wsReconnectTimer = undefined
+  }
+  if (monitorWS) {
+    monitorWS.onclose = null
+    monitorWS.close()
+    monitorWS = null
+  }
+  wsConnected.value = false
+}
+
+async function fetchAudit() {
+  loadingAudit.value = true
+  try {
+    const q = new URLSearchParams({
+      page: String(auditPage.value),
+      size: String(auditSize.value)
+    })
+    if (auditActionFilter.value.trim()) {
+      q.set('action', auditActionFilter.value.trim())
+    }
+    if (auditResultFilter.value) {
+      q.set('result', auditResultFilter.value)
+    }
+    const res = await apiRequest<AuditListResponse>(`/audit?${q.toString()}`)
+    auditLogs.value = res.items || []
+    auditTotal.value = res.total || 0
+  } catch (err: any) {
+    message.error(err?.message || '加载审计日志失败')
+  } finally {
+    loadingAudit.value = false
+  }
+}
+
+function handleMenuSelect(key: string) {
+  const next = key as TabKey
+  if (next === 'settings') {
+    settingsSubTab.value = 'panel'
+    settingsSubTabSeq.value += 1
+  }
+  activeTab.value = next
+  if (next === 'overview') {
+    startMonitorWS()
+    fetchHistory()
+  } else {
+    stopMonitorWS()
+  }
+  if (next === 'audit') {
+    fetchAudit()
+  }
+}
+
+async function handleLogout() {
+  stopMonitorWS()
+  try {
+    await apiRequest('/auth/logout', { method: 'POST' })
+  } finally {
+    emit('logged-out')
+  }
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let i = 0
+  let v = bytes
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024
+    i++
+  }
+  return `${v.toFixed(v >= 10 || i === 0 ? 1 : 2)} ${units[i]}`
+}
+
+function formatRate(bps: number): string {
+  return `${formatBytes(bps)}/s`
+}
+
+function formatDuration(sec: number): string {
+  if (!sec || sec <= 0) return '0 分钟'
+  const days = Math.floor(sec / 86400)
+  const hours = Math.floor((sec % 86400) / 3600)
+  const mins = Math.floor((sec % 3600) / 60)
+  if (days > 0) return `${days} 天 ${hours} 小时`
+  if (hours > 0) return `${hours} 小时 ${mins} 分钟`
+  return `${Math.max(1, mins)} 分钟`
+}
+
+async function refreshClusterNodes() {
+  try {
+    const res = await apiRequest<{ role: string; items: ClusterNodeItem[] }>('/nodes')
+    clusterRole.value = res.role || 'standalone'
+    clusterNodes.value = res.items || []
+  } catch {
+    // ignore
+  }
+}
+
+function switchActiveNode(nodeId: string) {
+  selectedNode.value = nodeId || 'local'
+  setActiveNodeId(selectedNode.value)
+  refreshPluginSummary()
+  apiRequest<OverviewResponse>('/nodes/local/overview')
+    .then((snap) => {
+      overview.value = snap
+    })
+    .catch(() => {})
+  if (activeTab.value === 'overview') {
+    startMonitorWS()
+    fetchHistory()
+  }
+}
+
+function onNodesUpdated(list: ClusterNodeItem[], role: string) {
+  clusterNodes.value = list
+  clusterRole.value = role
+}
+
+function onSelectNodeFromView(nodeId: string) {
+  switchActiveNode(nodeId)
+  activeTab.value = 'overview'
+  startMonitorWS()
+  fetchHistory()
+}
+
+onMounted(() => {
+  refreshClusterNodes()
+  refreshUnreadCount()
+  refreshPluginSummary()
+  apiRequest<OverviewResponse>('/nodes/local/overview')
+    .then((snap) => {
+      overview.value = snap
+    })
+    .catch(() => {})
+  startMonitorWS()
+  fetchHistory()
+
+  let tickCounter = 0
+  tickTimer = window.setInterval(() => {
+    tickCounter += 1
+    if (tickCounter % 30 === 0) {
+      refreshUnreadCount()
+    }
+    if (pendingState.value.active && countdownSec.value > 0) {
+      countdownSec.value -= 1
+      if (countdownSec.value <= 0) {
+        pendingState.value = { active: false }
+        message.warning('未在 60 秒内确认改动，面板已自动回滚至旧配置')
+      }
+    }
+  }, 1000)
+})
+
+onUnmounted(() => {
+  stopMonitorWS()
+  if (tickTimer) window.clearInterval(tickTimer)
+})
+</script>
+
+<template>
+  <n-layout has-sider class="shell-layout">
+    <n-layout-sider
+      bordered
+      collapse-mode="width"
+      :collapsed-width="68"
+      :width="234"
+      :collapsed="siderCollapsed"
+      :native-scrollbar="true"
+      content-style="height: 100%; overflow: hidden; display: flex; flex-direction: column;"
+      show-trigger="arrow-circle"
+      class="shell-sider"
+      @collapse="siderCollapsed = true"
+      @expand="siderCollapsed = false"
+    >
+      <div class="sider-inner" :class="{ 'is-collapsed': siderCollapsed }">
+        <div class="sider-brand" :class="{ 'is-collapsed': siderCollapsed }">
+          <ZpLogo :size="34" />
+          <template v-if="!siderCollapsed">
+            <div class="sider-brand-meta">
+              <span class="sider-name">ZeroPanel</span>
+              <span class="sider-ver">v{{ overview?.panel.version || '0.1.0' }}</span>
+            </div>
+            <n-tag
+              size="tiny"
+              :bordered="false"
+              :type="selectedNode === 'local' ? 'info' : 'warning'"
+              style="margin-left: auto"
+            >
+              {{ selectedNode === 'local' ? '本机' : '远端' }}
+            </n-tag>
+          </template>
+        </div>
+
+        <div class="sider-menu-scroll">
+          <n-menu
+            :value="activeTab"
+            :collapsed="siderCollapsed"
+            :collapsed-width="68"
+            :collapsed-icon-size="19"
+            :indent="16"
+            :options="menuOptions"
+            @update:value="handleMenuSelect"
+          />
+        </div>
+
+        <div
+          class="sider-footer"
+          :class="{ 'is-collapsed': siderCollapsed }"
+          title="Gateway 低权限暴露面与 Core 特权守护进程已隔离运行"
+        >
+          <span class="live-dot is-subtle"></span>
+          <template v-if="!siderCollapsed">
+            <span class="sider-footer-text">权限分离守护中</span>
+            <span class="sider-footer-arch">Core · GW</span>
+          </template>
+        </div>
+      </div>
+    </n-layout-sider>
+
+    <n-layout
+      class="shell-main"
+      content-style="display: flex; flex-direction: column; height: 100%; overflow: hidden;"
+    >
+      <n-layout-header bordered class="top-bar">
+        <div class="host-bar-left">
+          <button
+            type="button"
+            class="host-identity is-clickable"
+            :title="
+              activeNodeRawHostname
+                ? `点击设置面板显示别名（底层系统 Hostname: ${activeNodeRawHostname}）`
+                : '点击设置面板显示别名'
+            "
+            @click="openAliasModal"
+          >
+            <span class="live-dot" :class="{ 'is-ws': wsConnected }"></span>
+            <strong class="host-name">{{ activeNodeDisplayName }}</strong>
+            <span class="host-edit-hint"><ZpIcon name="edit" :size="13" /></span>
+          </button>
+
+          <n-select
+            v-if="clusterRole === 'master' || clusterNodes.length > 1"
+            :value="selectedNode"
+            size="small"
+            style="width: 215px"
+            :options="
+              clusterNodes.map((n) => ({
+                label: `${n.online ? '●' : '○'} ${n.name || n.hostname || n.id}`,
+                value: n.id,
+                disabled: !n.online && n.id !== 'local'
+              }))
+            "
+            @update:value="switchActiveNode"
+          />
+
+          <span v-if="overview?.os" class="os-chip">{{ overview.os }}</span>
+
+          <n-tag v-if="overview?.panel.safe_mode" size="small" type="warning" :bordered="false">
+            安全模式 (127.0.0.1)
+          </n-tag>
+          <n-tag size="small" type="primary" :bordered="false">
+            {{ overview?.panel.role || clusterRole }}
+          </n-tag>
+          <n-tag v-if="activeTab === 'overview' && wsConnected" size="tiny" type="success" :bordered="false" round>
+            5s 实时流
+          </n-tag>
+        </div>
+
+        <div class="host-bar-right">
+          <n-badge :value="unreadNotifyCount" :max="99" :offset="[-4, 4]">
+            <n-button quaternary size="small" title="站内告警与通知中心" @click="openNotifyDrawer">
+              <template #icon><ZpIcon name="bell" :size="16" /></template>
+              通知
+            </n-button>
+          </n-badge>
+
+          <n-button
+            quaternary
+            size="small"
+            @click="emit('toggle-theme')"
+            :title="props.dark ? '切换为浅色主题' : '切换为深色主题'"
+          >
+            <template #icon><ZpIcon :name="props.dark ? 'sun' : 'moon'" :size="16" /></template>
+            {{ props.dark ? '浅色' : '深色' }}
+          </n-button>
+
+          <n-button secondary size="small" title="前往管理员账号与密码设置" @click="goAccountSettings">
+            <template #icon><ZpIcon name="key" :size="14" /></template>
+            {{ props.user.username }}
+          </n-button>
+
+          <n-button tertiary type="error" size="small" @click="handleLogout">
+            <template #icon><ZpIcon name="logout" :size="15" /></template>
+            退出
+          </n-button>
+        </div>
+      </n-layout-header>
+
+      <n-layout-content class="shell-content" :native-scrollbar="true">
+        <div class="content-container">
+          <n-alert
+            v-if="pendingState.active"
+            type="warning"
+            title="面板访问配置待确认（60 秒防锁死自动回滚保护）"
+            style="margin-bottom: 18px"
+          >
+            <n-space align="center" justify="space-between" wrap>
+              <span>
+                新配置已热重载生效，请在 <strong class="zp-tabular">{{ countdownSec }} 秒</strong> 内确认保留修改；若超时未响应，系统将自动恢复旧配置。
+              </span>
+              <n-space>
+                <n-button size="small" type="warning" secondary :loading="confirmingPending" @click="rollbackPendingChange">
+                  立即回滚
+                </n-button>
+                <n-button size="small" type="primary" :loading="confirmingPending" @click="confirmPendingChange">
+                  确认保留修改
+                </n-button>
+              </n-space>
+            </n-space>
+          </n-alert>
+
+          <!-- OVERVIEW DASHBOARD -->
+          <div v-if="activeTab === 'overview'" class="zp-page">
+            <n-grid cols="1 s:2 m:4" responsive="screen" :x-gap="14" :y-gap="14">
+              <!-- KPI 1: CPU -->
+              <n-gi>
+                <n-card size="small" class="kpi-card">
+                  <div class="kpi-top">
+                    <div>
+                      <div class="kpi-label">CPU 处理器负载</div>
+                      <div class="kpi-value zp-tabular">{{ (overview?.cpu_percent || 0).toFixed(1) }}<small>%</small></div>
+                    </div>
+                    <div class="zp-stat-icon">
+                      <ZpIcon name="cpu" :size="20" />
+                    </div>
+                  </div>
+                  <n-progress
+                    type="line"
+                    :show-indicator="false"
+                    :height="6"
+                    :border-radius="99"
+                    :color="metricStatusColor(overview?.cpu_percent || 0)"
+                    :percentage="Number((overview?.cpu_percent || 0).toFixed(1))"
+                  />
+                  <div class="kpi-foot">
+                    <span>逻辑核心</span>
+                    <strong class="zp-tabular">{{ overview?.cpu_cores || '-' }} Cores</strong>
+                  </div>
+                </n-card>
+              </n-gi>
+
+              <!-- KPI 2: Memory -->
+              <n-gi>
+                <n-card size="small" class="kpi-card">
+                  <div class="kpi-top">
+                    <div>
+                      <div class="kpi-label">物理内存占用</div>
+                      <div class="kpi-value zp-tabular">{{ (overview?.mem_percent || 0).toFixed(1) }}<small>%</small></div>
+                    </div>
+                    <div class="zp-stat-icon is-sky">
+                      <ZpIcon name="memory" :size="20" />
+                    </div>
+                  </div>
+                  <n-progress
+                    type="line"
+                    :show-indicator="false"
+                    :height="6"
+                    :border-radius="99"
+                    color="var(--zp-sky)"
+                    :percentage="Number((overview?.mem_percent || 0).toFixed(1))"
+                  />
+                  <div class="kpi-foot zp-tabular">
+                    <span>已用 / 总计</span>
+                    <strong>{{ formatBytes(overview?.mem_used || 0) }} / {{ formatBytes(overview?.mem_total || 0) }}</strong>
+                  </div>
+                </n-card>
+              </n-gi>
+
+              <!-- KPI 3: Disk -->
+              <n-gi>
+                <n-card size="small" class="kpi-card">
+                  <div class="kpi-top">
+                    <div>
+                      <div class="kpi-label">根分区存储 (/)</div>
+                      <div class="kpi-value zp-tabular">{{ (overview?.disk_percent || 0).toFixed(1) }}<small>%</small></div>
+                    </div>
+                    <div class="zp-stat-icon is-emerald">
+                      <ZpIcon name="harddrive" :size="20" />
+                    </div>
+                  </div>
+                  <n-progress
+                    type="line"
+                    :show-indicator="false"
+                    :height="6"
+                    :border-radius="99"
+                    color="var(--zp-emerald)"
+                    :percentage="Number((overview?.disk_percent || 0).toFixed(1))"
+                  />
+                  <div class="kpi-foot zp-tabular">
+                    <span>已用 / 容量</span>
+                    <strong>{{ formatBytes(overview?.disk_used || 0) }} / {{ formatBytes(overview?.disk_total || 0) }}</strong>
+                  </div>
+                </n-card>
+              </n-gi>
+
+              <!-- KPI 4: Network & Load -->
+              <n-gi>
+                <n-card size="small" class="kpi-card">
+                  <div class="kpi-top" style="margin-bottom: 10px">
+                    <div>
+                      <div class="kpi-label">系统负载与实时吞吐</div>
+                      <div class="kpi-value zp-tabular" style="font-size: 21px">
+                        {{ (overview?.load1 ?? 0).toFixed(2) }}
+                        <span class="load-sub">/ {{ (overview?.load5 ?? 0).toFixed(2) }} / {{ (overview?.load15 ?? 0).toFixed(2) }}</span>
+                      </div>
+                    </div>
+                    <div class="zp-stat-icon is-amber">
+                      <ZpIcon name="wifi" :size="20" />
+                    </div>
+                  </div>
+                  <div class="net-rates zp-tabular">
+                    <div class="net-pill">
+                      <span class="net-dir is-rx">↓ RX</span>
+                      <strong>{{ formatRate(overview?.net_rx_bps || 0) }}</strong>
+                    </div>
+                    <div class="net-pill">
+                      <span class="net-dir is-tx">↑ TX</span>
+                      <strong>{{ formatRate(overview?.net_tx_bps || 0) }}</strong>
+                    </div>
+                  </div>
+                </n-card>
+              </n-gi>
+            </n-grid>
+
+            <!-- Historical Metrics Area Chart Card -->
+            <n-card size="small">
+              <template #header>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <ZpIcon name="activity" :size="17" style="color: var(--zp-accent)" />
+                  <span>资源历史趋势</span>
+                  <span style="font-size: 12px; font-weight: 400; color: var(--zp-text-muted)">
+                    每分钟聚合写入 SQLite · 保留 30 天
+                  </span>
+                </div>
+              </template>
+              <template #header-extra>
+                <n-space align="center" size="medium">
+                  <span class="legend-dot"><i style="background: var(--zp-accent)"></i>CPU %</span>
+                  <span class="legend-dot"><i style="background: var(--zp-sky)"></i>内存 %</span>
+                  <n-select
+                    v-model:value="historyRange"
+                    size="small"
+                    :options="rangeOptions"
+                    style="width: 132px"
+                    @update:value="fetchHistory"
+                  />
+                </n-space>
+              </template>
+
+              <div v-if="historyPoints.length > 0" class="chart-wrap">
+                <div class="chart-y-axis zp-tabular">
+                  <span>100%</span>
+                  <span>50%</span>
+                  <span>0%</span>
+                </div>
+                <div class="chart-main-col">
+                  <div
+                    ref="chartBoxRef"
+                    class="chart-box"
+                    @mousemove="onChartMouseMove"
+                    @mouseleave="onChartLeave"
+                    @touchstart.passive="onChartTouchMove"
+                    @touchmove.passive="onChartTouchMove"
+                  >
+                    <svg viewBox="0 0 600 120" preserveAspectRatio="none" class="trend-svg">
+                      <defs>
+                        <linearGradient id="zpCpuGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stop-color="#6366f1" stop-opacity="0.28" />
+                          <stop offset="100%" stop-color="#6366f1" stop-opacity="0.0" />
+                        </linearGradient>
+                        <linearGradient id="zpMemGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.22" />
+                          <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.0" />
+                        </linearGradient>
+                      </defs>
+                      <line x1="0" y1="10" x2="600" y2="10" stroke="var(--zp-border)" stroke-dasharray="4" vector-effect="non-scaling-stroke" />
+                      <line x1="0" y1="61" x2="600" y2="61" stroke="var(--zp-border)" stroke-dasharray="4" vector-effect="non-scaling-stroke" />
+                      <line x1="0" y1="112" x2="600" y2="112" stroke="var(--zp-border-strong)" vector-effect="non-scaling-stroke" />
+                      <polygon v-if="memChartArea" fill="url(#zpMemGrad)" :points="memChartArea" />
+                      <polygon v-if="cpuChartArea" fill="url(#zpCpuGrad)" :points="cpuChartArea" />
+                      <polyline
+                        fill="none"
+                        stroke="#0ea5e9"
+                        stroke-width="2"
+                        stroke-linejoin="round"
+                        vector-effect="non-scaling-stroke"
+                        :points="memChartPolyline"
+                      />
+                      <polyline
+                        fill="none"
+                        stroke="#6366f1"
+                        stroke-width="2.3"
+                        stroke-linejoin="round"
+                        vector-effect="non-scaling-stroke"
+                        :points="cpuChartPolyline"
+                      />
+                    </svg>
+
+                    <!-- Interactive Hover Crosshair, Highlight Dots & Detail Tooltip -->
+                    <template v-if="hoveredPoint">
+                      <div class="chart-crosshair" :style="{ left: `${hoverRatioX * 100}%` }"></div>
+                      <div
+                        class="chart-dot is-mem"
+                        :style="{
+                          left: `${hoverRatioX * 100}%`,
+                          top: `${pctToChartTopPct(hoveredPoint.mem_percent)}%`
+                        }"
+                      ></div>
+                      <div
+                        class="chart-dot is-cpu"
+                        :style="{
+                          left: `${hoverRatioX * 100}%`,
+                          top: `${pctToChartTopPct(hoveredPoint.cpu_percent)}%`
+                        }"
+                      ></div>
+
+                      <div
+                        class="chart-tooltip zp-tabular"
+                        :style="
+                          hoverRatioX <= 0.58
+                            ? { left: `calc(${hoverRatioX * 100}% + 14px)` }
+                            : { right: `calc(${(1 - hoverRatioX) * 100}% + 14px)` }
+                        "
+                      >
+                        <div class="chart-tt-head">
+                          <span>{{ formatMetricTimestamp(hoveredPoint.ts, true) }}</span>
+                          <span class="chart-tt-load">Load {{ (hoveredPoint.load1 || 0).toFixed(2) }}</span>
+                        </div>
+                        <div class="chart-tt-row">
+                          <span class="chart-tt-label"><i style="background: #6366f1"></i>CPU 使用率</span>
+                          <strong>{{ (hoveredPoint.cpu_percent || 0).toFixed(1) }}%</strong>
+                        </div>
+                        <div class="chart-tt-row">
+                          <span class="chart-tt-label"><i style="background: #0ea5e9"></i>内存使用率</span>
+                          <strong>
+                            {{ (hoveredPoint.mem_percent || 0).toFixed(1) }}%
+                            <small v-if="hoveredPoint.mem_total > 0">
+                              ({{ formatBytes(hoveredPoint.mem_used) }} / {{ formatBytes(hoveredPoint.mem_total) }})
+                            </small>
+                          </strong>
+                        </div>
+                        <div class="chart-tt-row">
+                          <span class="chart-tt-label"><i style="background: #10b981"></i>磁盘占用</span>
+                          <strong>
+                            {{ (hoveredPoint.disk_percent || 0).toFixed(1) }}%
+                            <small v-if="hoveredPoint.disk_total > 0">
+                              ({{ formatBytes(hoveredPoint.disk_used) }})
+                            </small>
+                          </strong>
+                        </div>
+                        <div class="chart-tt-net">
+                          <span class="is-rx">↓ {{ formatRate(hoveredPoint.net_rx_bps || 0) }}</span>
+                          <span class="is-tx">↑ {{ formatRate(hoveredPoint.net_tx_bps || 0) }}</span>
+                        </div>
+                      </div>
+                    </template>
+                  </div>
+
+                  <div class="chart-x-axis zp-tabular">
+                    <span
+                      v-for="tk in xAxisTicks"
+                      :key="tk.idx"
+                      class="chart-x-tick"
+                      :class="{
+                        'is-start': tk.ratio === 0,
+                        'is-end': tk.ratio === 1
+                      }"
+                      :style="{ left: `${tk.ratio * 100}%` }"
+                    >
+                      {{ tk.label }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="empty-chart">
+                正在积累分钟级监控采样数据，稍后将自动绘制平滑趋势曲线...
+              </div>
+            </n-card>
+
+            <!-- Host Specs & Security Architecture -->
+            <n-grid cols="1 m:2" responsive="screen" :x-gap="14" :y-gap="14">
+              <n-gi>
+                <n-card size="small">
+                  <template #header>
+                    <div style="display: flex; align-items: center; gap: 8px">
+                      <ZpIcon name="server" :size="17" style="color: var(--zp-sky)" />
+                      <span>主机环境与内核信息</span>
+                    </div>
+                  </template>
+                  <div class="kv-list">
+                    <div class="kv-row">
+                      <span>主机名 (Hostname)</span>
+                      <strong>{{ overview?.hostname || '-' }}</strong>
+                    </div>
+                    <div class="kv-row">
+                      <span>发行版系统</span>
+                      <strong>{{ overview?.os || '-' }}</strong>
+                    </div>
+                    <div class="kv-row">
+                      <span>内核与硬件架构</span>
+                      <code>{{ overview?.kernel || '-' }} ({{ overview?.arch || '-' }})</code>
+                    </div>
+                    <div class="kv-row">
+                      <span>Init 服务管理器</span>
+                      <n-tag size="small" type="info" :bordered="false">{{ overview?.init_system || '-' }}</n-tag>
+                    </div>
+                    <div class="kv-row">
+                      <span>系统连续运行</span>
+                      <strong class="zp-tabular">{{ formatDuration(overview?.uptime_sec || 0) }}</strong>
+                    </div>
+                  </div>
+                </n-card>
+              </n-gi>
+
+              <n-gi>
+                <n-card size="small">
+                  <template #header>
+                    <div style="display: flex; align-items: center; gap: 8px">
+                      <ZpIcon name="shield" :size="17" style="color: var(--zp-emerald)" />
+                      <span>控制平面安全状态 (双进程隔离)</span>
+                    </div>
+                  </template>
+                  <div class="kv-list">
+                    <div class="kv-row">
+                      <span>面板版本与传输层</span>
+                      <strong>v{{ overview?.panel.version || '0.1.0' }} · TLS {{ overview?.panel.tls_mode || '-' }}</strong>
+                    </div>
+                    <div class="kv-row">
+                      <span>Core 特权守护进程</span>
+                      <span class="zp-tabular">
+                        <code>PID {{ overview?.panel.core_pid || '-' }}</code> · Go Heap {{ overview?.panel.core_heap_kb || 0 }} KB
+                      </span>
+                    </div>
+                    <div class="kv-row">
+                      <span>Gateway 暴露面进程</span>
+                      <span class="zp-tabular">
+                        <code>PID {{ overview?.panel.gateway_pid || '-' }}</code> (低权限非 root 隔离)
+                      </span>
+                    </div>
+                    <div class="kv-row">
+                      <span>双因素认证 (TOTP 2FA)</span>
+                      <n-tag v-if="props.user.totp_enabled" size="small" type="success" :bordered="false">已开启保护</n-tag>
+                      <n-tag v-else size="small" type="warning" :bordered="false">建议在设置中开启</n-tag>
+                    </div>
+                    <div class="kv-row">
+                      <span>SSH 离线救援命令</span>
+                      <span>终端输入 <code>sudo zp</code> 唤起数字救援菜单</span>
+                    </div>
+                  </div>
+                </n-card>
+              </n-gi>
+            </n-grid>
+          </div>
+
+          <template v-else-if="activeTab === 'store'">
+            <PluginStoreView
+              :key="selectedNode"
+              @open-module="openModuleFromStore"
+              @plugins-changed="refreshPluginSummary"
+            />
+          </template>
+
+          <template v-else-if="activeTab === 'websites'">
+            <WebsitesView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'php'">
+            <PHPView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'databases'">
+            <AppsDatabasesView :key="selectedNode" @open-store="openModuleFromStore('store')" />
+          </template>
+
+          <template v-else-if="activeTab === 'docker'">
+            <DockerView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'ftp'">
+            <FTPView :key="selectedNode" @open-store="openModuleFromStore('store')" />
+          </template>
+
+          <template v-else-if="activeTab === 'files'">
+            <FilesView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'terminal'">
+            <TerminalView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'processes'">
+            <ProcessesView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'services'">
+            <ServicesView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'cron'">
+            <CronView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'firewall'">
+            <FirewallView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'fail2ban'">
+            <Fail2banView :key="selectedNode" @open-store="openModuleFromStore('store')" />
+          </template>
+
+          <template v-else-if="activeTab === 'nodes'">
+            <NodesView
+              :current-node-id="selectedNode"
+              @select-node="onSelectNodeFromView"
+              @nodes-updated="onNodesUpdated"
+              @alias-updated="
+                (nid, newName) => {
+                  if (nid === 'local' && overview) overview = { ...overview, display_name: newName }
+                }
+              "
+            />
+          </template>
+
+          <template v-else-if="activeTab === 'notifications'">
+            <NotificationsView @unread-changed="(c) => (unreadNotifyCount = c)" />
+          </template>
+
+          <template v-else-if="activeTab === 'settings'">
+            <SettingsView
+              :current-username="props.user.username"
+              :target-sub-tab="settingsSubTab"
+              :sub-tab-seq="settingsSubTabSeq"
+              @pending-updated="onPendingUpdated"
+              @totp-changed="(enabled) => emit('totp-changed', enabled)"
+              @username-changed="(name) => emit('username-changed', name)"
+              @logged-out="emit('logged-out')"
+            />
+          </template>
+
+          <div v-else-if="activeTab === 'audit'" class="zp-page">
+            <PageHeader
+              icon="audit"
+              tone="emerald"
+              title="安全审计日志"
+              subtitle="全量记录所有管理端写操作、认证事件与网页终端会话轨迹，支持多维检索回溯"
+            />
+            <n-card size="small">
+              <div class="zp-toolbar" style="margin-bottom: 14px">
+                <n-space align="center">
+                  <n-input
+                    v-model:value="auditActionFilter"
+                    size="small"
+                    clearable
+                    placeholder="按动作前缀过滤 (如 site. / files.)"
+                    style="width: 230px"
+                    @keyup.enter="auditPage = 1; fetchAudit()"
+                  />
+                  <n-select
+                    v-model:value="auditResultFilter"
+                    size="small"
+                    :options="resultFilterOptions"
+                    style="width: 155px"
+                    @update:value="auditPage = 1; fetchAudit()"
+                  />
+                  <n-button size="small" type="primary" secondary @click="auditPage = 1; fetchAudit()" :loading="loadingAudit">
+                    查询日志
+                  </n-button>
+                </n-space>
+                <span style="font-size: 12px; color: var(--zp-text-muted)" class="zp-tabular">
+                  共 {{ auditTotal }} 条记录
+                </span>
+              </div>
+
+              <n-data-table
+                :columns="auditColumns"
+                :data="auditLogs"
+                :loading="loadingAudit"
+                :bordered="false"
+                size="small"
+              />
+
+              <div style="display: flex; justify-content: flex-end; margin-top: 14px">
+                <n-pagination
+                  v-model:page="auditPage"
+                  :item-count="auditTotal"
+                  :page-size="auditSize"
+                  @update:page="fetchAudit"
+                />
+              </div>
+            </n-card>
+          </div>
+        </div>
+      </n-layout-content>
+    </n-layout>
+
+    <n-modal v-model:show="showAliasModal" preset="card" title="设置节点面板显示别名" style="max-width: 440px">
+      <n-form @submit.prevent="submitNodeAlias(false)">
+        <n-form-item label="面板显示别名（留空则显示系统原 Hostname）">
+          <n-input
+            v-model:value="aliasInput"
+            maxlength="64"
+            show-count
+            clearable
+            placeholder="如：香港轻量网关-01 / 北京生产主库"
+          />
+        </n-form-item>
+        <div style="font-size: 12px; color: var(--zp-text-muted); margin-bottom: 14px">
+          底层系统 Hostname：<code>{{ activeNodeRawHostname || '-' }}</code>（仅修改面板显示与告警备注名称，绝不改动操作系统底层配置）。
+        </div>
+        <n-space justify="space-between">
+          <n-button size="small" quaternary :loading="savingAlias" @click="submitNodeAlias(true)">
+            恢复默认 Hostname
+          </n-button>
+          <n-space>
+            <n-button @click="showAliasModal = false">取消</n-button>
+            <n-button type="primary" :loading="savingAlias" attr-type="submit">保存别名</n-button>
+          </n-space>
+        </n-space>
+      </n-form>
+    </n-modal>
+
+    <n-drawer v-model:show="showNotifyDrawer" :width="410" placement="right">
+      <n-drawer-content title="最近告警与通知" closable>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px">
+          <n-button size="tiny" type="primary" secondary @click="goNotifyCenter">
+            渠道配置与告警规则
+          </n-button>
+          <n-button size="tiny" secondary :disabled="unreadNotifyCount === 0" @click="markAllDrawerRead">
+            全部已读
+          </n-button>
+        </div>
+
+        <div v-if="loadingDrawerMessages" style="padding: 24px 0; text-align: center; opacity: 0.7">
+          正在加载消息...
+        </div>
+        <div
+          v-else-if="drawerMessages.length === 0"
+          style="padding: 36px 12px; text-align: center; color: var(--zp-text-muted); font-size: 13px"
+        >
+          当前暂无告警消息记录。<br />可点击上方「渠道配置与告警规则」添加微信 WxPusher、Telegram、飞书、钉钉等推送渠道。
+        </div>
+        <n-space v-else vertical :size="10">
+          <n-card
+            v-for="item in drawerMessages"
+            :key="item.id"
+            size="small"
+            embedded
+            :style="item.is_read ? 'opacity: 0.78' : 'border-color: var(--zp-accent)'"
+          >
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+              <n-tag
+                size="tiny"
+                :bordered="false"
+                :type="
+                  item.severity === 'critical'
+                    ? 'error'
+                    : item.severity === 'warning'
+                      ? 'warning'
+                      : item.severity === 'recovery'
+                        ? 'success'
+                        : 'info'
+                "
+              >
+                {{ item.category }}
+              </n-tag>
+              <span class="zp-tabular" style="font-size: 11px; color: var(--zp-text-muted)">
+                {{ new Date(item.created_at).toLocaleString() }}
+              </span>
+            </div>
+            <div style="font-weight: 600; font-size: 13px; margin-bottom: 4px">{{ item.title }}</div>
+            <div style="font-size: 12px; color: var(--zp-text-secondary); white-space: pre-wrap">{{ item.body }}</div>
+          </n-card>
+        </n-space>
+      </n-drawer-content>
+    </n-drawer>
+  </n-layout>
+</template>
+
+<style scoped>
+.shell-layout {
+  height: 100vh;
+  overflow: hidden;
+  background: var(--zp-bg-canvas);
+}
+
+.shell-sider {
+  height: 100vh;
+  background: var(--zp-bg-sider) !important;
+}
+
+.sider-inner {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 10px 10px;
+  transition: padding 0.2s ease;
+}
+
+.sider-inner.is-collapsed {
+  padding: 12px 0 10px;
+}
+
+.sider-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px 8px 12px;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--zp-border);
+  flex-shrink: 0;
+}
+
+.sider-brand.is-collapsed {
+  justify-content: center;
+  margin: 0 12px 2px;
+  padding: 2px 0 12px;
+}
+
+.sider-logo {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 55%, #0ea5e9 100%);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 4px 12px rgba(79, 70, 229, 0.28);
+  flex-shrink: 0;
+}
+
+.sider-brand-meta {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.15;
+}
+
+.sider-name {
+  font-weight: 800;
+  font-size: 15.5px;
+  letter-spacing: -0.02em;
+  color: var(--zp-text-primary);
+}
+
+.sider-ver {
+  font-size: 11px;
+  color: var(--zp-text-muted);
+  margin-top: 2px;
+}
+
+.sider-menu-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 0;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.sider-menu-scroll::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+.sider-menu-scroll :deep(.n-menu-item-group-title) {
+  height: 24px !important;
+  line-height: 24px !important;
+  padding-top: 4px !important;
+  padding-left: 14px !important;
+  font-size: 11px !important;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  color: var(--zp-text-muted) !important;
+}
+
+.sider-menu-scroll :deep(.n-menu-item) {
+  margin-top: 2px !important;
+}
+
+/* Collapsed sidebar: symmetric 38x38 centered icon tiles inside 68px rail */
+.sider-menu-scroll :deep(.n-menu.n-menu--collapsed .n-menu-item) {
+  height: 38px !important;
+  margin-top: 3px !important;
+}
+
+.sider-menu-scroll :deep(.n-menu.n-menu--collapsed .n-menu-item-content) {
+  padding-left: 0 !important;
+  padding-right: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+}
+
+.sider-menu-scroll :deep(.n-menu.n-menu--collapsed .n-menu-item-content-header),
+.sider-menu-scroll :deep(.n-menu.n-menu--collapsed .n-menu-item-content__arrow) {
+  display: none !important;
+}
+
+.sider-menu-scroll :deep(.n-menu.n-menu--collapsed .n-menu-item-content__icon) {
+  margin-right: 0 !important;
+}
+
+.sider-menu-scroll :deep(.n-menu.n-menu--collapsed .n-menu-item-content::before) {
+  left: 14px !important;
+  right: 14px !important;
+  border-radius: 11px !important;
+}
+
+.sider-menu-scroll :deep(.n-menu.n-menu--collapsed .n-menu-item-content--selected::before) {
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.28) inset;
+}
+
+.shell-sider :deep(.n-layout-toggle-button) {
+  width: 24px;
+  height: 24px;
+  background-color: var(--zp-bg-elevated) !important;
+  border: 1px solid var(--zp-border-strong) !important;
+  color: var(--zp-text-secondary) !important;
+  box-shadow: var(--zp-shadow-sm) !important;
+}
+
+.shell-sider :deep(.n-layout-toggle-button:hover) {
+  color: var(--zp-accent) !important;
+  border-color: var(--zp-accent) !important;
+}
+
+.sider-footer {
+  flex-shrink: 0;
+  margin-top: auto;
+  padding: 10px 10px 2px;
+  border-top: 1px solid var(--zp-border);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--zp-text-muted);
+  user-select: none;
+}
+
+.sider-footer.is-collapsed {
+  justify-content: center;
+  margin: auto 12px 0;
+  padding: 10px 0 2px;
+}
+
+.sider-footer-text {
+  color: var(--zp-text-secondary);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.sider-footer-arch {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--zp-text-muted);
+  opacity: 0.78;
+}
+
+.shell-main {
+  height: 100vh;
+  background: var(--zp-bg-canvas) !important;
+}
+
+.top-bar {
+  flex-shrink: 0;
+  z-index: 20;
+  min-height: 58px;
+  padding: 8px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  background: var(--zp-bg-header) !important;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.host-bar-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.host-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-identity.is-clickable {
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  padding: 4px 8px;
+  margin-left: -6px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.host-identity.is-clickable:hover {
+  background: var(--zp-bg-elevated);
+  border-color: var(--zp-border-strong);
+}
+
+.host-edit-hint {
+  opacity: 0.38;
+  display: inline-flex;
+  align-items: center;
+  transition: opacity 0.15s ease, color 0.15s ease;
+}
+
+.host-identity.is-clickable:hover .host-edit-hint {
+  opacity: 0.95;
+  color: var(--zp-accent);
+}
+
+.host-name {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #10b981;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.live-dot.is-ws {
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.18);
+}
+
+.live-dot.is-subtle {
+  width: 6.5px;
+  height: 6.5px;
+  opacity: 0.9;
+}
+
+.os-chip {
+  font-size: 12px;
+  color: var(--zp-text-secondary);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+}
+
+.host-bar-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shell-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: transparent !important;
+}
+
+.content-container {
+  max-width: 1480px;
+  margin: 0 auto;
+  padding: 22px 24px 36px;
+}
+
+/* KPI Cards */
+.kpi-card {
+  height: 100%;
+}
+
+.kpi-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.kpi-label {
+  font-size: 12.5px;
+  color: var(--zp-text-secondary);
+  font-weight: 500;
+}
+
+.kpi-value {
+  margin-top: 4px;
+  font-size: 27px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: var(--zp-text-primary);
+  line-height: 1.15;
+}
+
+.kpi-value small {
+  font-size: 14px;
+  font-weight: 600;
+  margin-left: 2px;
+  color: var(--zp-text-secondary);
+}
+
+.load-sub {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--zp-text-muted);
+}
+
+.kpi-foot {
+  margin-top: 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--zp-text-secondary);
+}
+
+.kpi-foot strong {
+  color: var(--zp-text-primary);
+  font-weight: 600;
+}
+
+.net-rates {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.net-pill {
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+}
+
+.net-dir {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.net-dir.is-rx {
+  color: var(--zp-emerald);
+}
+
+.net-dir.is-tx {
+  color: var(--zp-sky);
+}
+
+/* Trend Chart */
+.legend-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--zp-text-secondary);
+}
+
+.legend-dot i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.chart-wrap {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+}
+
+.chart-y-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--zp-text-muted);
+  padding: 6px 0 26px;
+  user-select: none;
+}
+
+.chart-main-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chart-box {
+  position: relative;
+  width: 100%;
+  height: 155px;
+  cursor: crosshair;
+  user-select: none;
+}
+
+.trend-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.chart-crosshair {
+  position: absolute;
+  top: 8.33%;
+  bottom: 6.67%;
+  width: 0;
+  border-left: 1px dashed var(--zp-accent);
+  opacity: 0.72;
+  pointer-events: none;
+  transform: translateX(-0.5px);
+}
+
+.chart-dot {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 2px solid var(--zp-bg-card, #0f172a);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.chart-dot.is-cpu {
+  background: #6366f1;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.24);
+}
+
+.chart-dot.is-mem {
+  background: #0ea5e9;
+  box-shadow: 0 0 0 3px rgba(14, 165, 233, 0.22);
+}
+
+.chart-tooltip {
+  position: absolute;
+  top: 4px;
+  z-index: 10;
+  min-width: 215px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--zp-bg-header);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--zp-border-strong);
+  box-shadow: var(--zp-shadow-md, 0 8px 24px rgba(0, 0, 0, 0.28));
+  pointer-events: none;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.chart-tt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--zp-border);
+  font-weight: 600;
+  color: var(--zp-text-primary);
+}
+
+.chart-tt-load {
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+  color: var(--zp-text-secondary);
+}
+
+.chart-tt-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 3px;
+}
+
+.chart-tt-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--zp-text-secondary);
+}
+
+.chart-tt-label i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.chart-tt-row strong {
+  color: var(--zp-text-primary);
+  font-weight: 600;
+}
+
+.chart-tt-row strong small {
+  font-weight: 400;
+  font-size: 11px;
+  color: var(--zp-text-muted);
+  margin-left: 3px;
+}
+
+.chart-tt-net {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--zp-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+}
+
+.chart-tt-net .is-rx {
+  color: var(--zp-emerald);
+}
+
+.chart-tt-net .is-tx {
+  color: var(--zp-sky);
+}
+
+.chart-x-axis {
+  position: relative;
+  height: 18px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--zp-text-muted);
+  user-select: none;
+}
+
+.chart-x-tick {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.chart-x-tick.is-start {
+  transform: none;
+}
+
+.chart-x-tick.is-end {
+  transform: translateX(-100%);
+}
+
+.empty-chart {
+  padding: 32px 0;
+  text-align: center;
+  color: var(--zp-text-muted);
+  font-size: 13px;
+}
+
+/* Clean KV List */
+.kv-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 2px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--zp-border);
+}
+
+.kv-row:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+
+.kv-row > span:first-child {
+  color: var(--zp-text-secondary);
+}
+</style>

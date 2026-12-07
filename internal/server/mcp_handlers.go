@@ -1,0 +1,250 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/NotPeppa/ZeroPanel/internal/ipc"
+	"github.com/NotPeppa/ZeroPanel/internal/mcp"
+	"github.com/NotPeppa/ZeroPanel/internal/security"
+)
+
+func isTakeoverProtectedPath(p string) bool {
+	protectedPrefixes := []string{
+		"/api/v1/lifecycle/uninstall",
+		"/api/v1/lifecycle/restore",
+		"/api/v1/auth/password",
+		"/api/v1/auth/username",
+		"/api/v1/security/2fa",
+		"/api/v1/security/oidc",
+		"/api/v1/api-keys",
+		"/api/v1/settings/panel",
+	}
+	for _, pref := range protectedPrefixes {
+		if p == pref || strings.HasPrefix(p, pref+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isSecretReadPath(p string) bool {
+	return strings.Contains(p, "/secrets") ||
+		strings.HasSuffix(p, "/reveal") ||
+		p == "/api/v1/api-keys" ||
+		strings.HasPrefix(p, "/api/v1/lifecycle/backups/")
+}
+
+// checkAPIKeyScopeForRequest enforces `mcp:read` vs `mcp:ops` vs `*` scope boundaries at the Gateway `/_auth/check` gate.
+func checkAPIKeyScopeForRequest(rawScopesJSON, method, reqPath string) error {
+	scopes := mcp.ParseScopes(rawScopesJSON)
+	if mcp.ScopesAllowFullAdminTakeover(scopes) {
+		return nil
+	}
+	// Non-"*" keys (mcp:read and mcp:ops) are never allowed to perform panel takeover/credential/uninstall REST mutations
+	if isTakeoverProtectedPath(reqPath) && method != http.MethodGet && method != http.MethodHead {
+		return fmt.Errorf("当前 API Key 权限域禁止执行面板高危凭据或卸载操作")
+	}
+
+	if mcp.ScopesAllowWrite(scopes) {
+		return nil // mcp:ops allowed for operational endpoints & /api/v1/mcp
+	}
+
+	// Strict Read-Only (`mcp:read`) key:
+	if reqPath == "/api/v1/mcp" {
+		return nil // JSON-RPC 2.0 over POST; tool-level read-only guard enforced inside mcp.Server
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		return fmt.Errorf("当前 API Key 仅为只读巡检权限 (mcp:read)，禁止调用写接口 (%s %s)", method, reqPath)
+	}
+	if isSecretReadPath(reqPath) {
+		return fmt.Errorf("当前只读巡检 API Key (mcp:read) 禁止读取明文密钥或备份归档")
+	}
+	return nil
+}
+
+func (s *CoreServer) newMCPServer() *mcp.Server {
+	resolveCaller := func(r *http.Request) (mcp.CallerInfo, error) {
+		// 1. Local root CLI (`/_cli/mcp` over core.sock SO_PEERCRED)
+		if r.URL.Path == "/_cli/mcp" {
+			adminName := "root"
+			if u, err := s.opts.Store.GetPrimaryAdmin(r.Context()); err == nil && u.Username != "" {
+				adminName = u.Username
+			}
+			return mcp.CallerInfo{
+				Username:   adminName,
+				KeyName:    "local-cli",
+				ClientIP:   "127.0.0.1",
+				AllowWrite: true,
+			}, nil
+		}
+
+		// 2. Gateway-verified request (`/api/v1/mcp`)
+		claims, ok := ClaimsFromContext(r.Context())
+		if !ok {
+			return mcp.CallerInfo{}, fmt.Errorf("unauthorized MCP request")
+		}
+		info := mcp.CallerInfo{
+			Username:   claims.Username,
+			ClientIP:   claims.ClientIP,
+			AllowWrite: true,
+		}
+		if strings.HasPrefix(claims.SessionID, "apikey:") {
+			idStr := strings.TrimPrefix(claims.SessionID, "apikey:")
+			if keyID, err := strconv.ParseInt(idStr, 10, 64); err == nil {
+				apiKey, err := s.opts.Store.GetAPIKeyByID(r.Context(), keyID)
+				if err != nil {
+					return mcp.CallerInfo{}, fmt.Errorf("API key revoked or not found")
+				}
+				info.KeyName = apiKey.Name
+				scopes := mcp.ParseScopes(apiKey.Scopes)
+				info.AllowWrite = mcp.ScopesAllowWrite(scopes)
+			}
+		}
+		return info, nil
+	}
+
+	dispatch := func(ctx context.Context, origReq *http.Request, nodeID, method, apiPath string, query url.Values, body any) (int, []byte, error) {
+		if nodeID == "" {
+			nodeID = "local"
+		}
+
+		// Remote Agent node in a Master cluster -> forward through local Gateway so yamux reverse tunnel handles it transparently
+		if nodeID != "local" {
+			return s.dispatchRemoteNodeViaGateway(ctx, origReq, method, apiPath, query, body)
+		}
+
+		var bodyReader io.Reader
+		if body != nil {
+			encoded, err := json.Marshal(body)
+			if err != nil {
+				return 0, nil, err
+			}
+			bodyReader = bytes.NewReader(encoded)
+		}
+
+		fullTarget := apiPath
+		if len(query) > 0 {
+			fullTarget += "?" + query.Encode()
+		}
+		subReq := httptest.NewRequest(method, fullTarget, bodyReader).WithContext(ctx)
+		if body != nil {
+			subReq.Header.Set("Content-Type", "application/json")
+		}
+
+		// Issue fresh single-use internal Ed25519 identity token for in-process mux dispatch
+		var uid int64 = 1
+		uname := "admin"
+		sessID := "cli:mcp"
+		clientIP := "127.0.0.1"
+		if claims, ok := ClaimsFromContext(origReq.Context()); ok {
+			uid = claims.UserID
+			uname = claims.Username
+			sessID = claims.SessionID
+			if claims.ClientIP != "" {
+				clientIP = claims.ClientIP
+			}
+		} else if u, err := s.opts.Store.GetPrimaryAdmin(ctx); err == nil {
+			uid = u.ID
+			uname = u.Username
+		}
+
+		reqID, err := security.RandomToken(16)
+		if err != nil {
+			return 0, nil, err
+		}
+		tok, err := s.opts.Issuer.Issue(ipc.IdentityClaims{
+			RequestID:  reqID,
+			NodeID:     "local",
+			UserID:     uid,
+			Username:   uname,
+			SessionID:  sessID,
+			Reverified: true,
+			Method:     method,
+			Path:       apiPath,
+			ClientIP:   clientIP,
+		}, time.Now())
+		if err != nil {
+			return 0, nil, err
+		}
+		subReq.Header.Set(ipc.HeaderIdentityToken, tok)
+
+		rec := httptest.NewRecorder()
+		s.mux.ServeHTTP(rec, subReq)
+		return rec.Code, rec.Body.Bytes(), nil
+	}
+
+	audit := func(ctx context.Context, actor, clientIP, action, target, result, detail string) {
+		if s.opts.Store != nil {
+			_ = s.opts.Store.WriteAudit(ctx, actor, clientIP, action, target, result, detail)
+		}
+	}
+
+	return mcp.NewServer(dispatch, audit, resolveCaller)
+}
+
+func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *http.Request, method, apiPath string, query url.Values, body any) (int, []byte, error) {
+	cfgSnap := s.settings.CurrentConfig()
+	if cfgSnap.Node.Role != "master" {
+		return 0, nil, fmt.Errorf("current node is in %q role (must be 'master' to target remote node)", cfgSnap.Node.Role)
+	}
+
+	scheme := "https"
+	if cfgSnap.Server.TLSMode == "off" {
+		scheme = "http"
+	}
+	baseURL := fmt.Sprintf("%s://127.0.0.1:%d%s%s", scheme, cfgSnap.Server.Port, cfgSnap.Server.Entry, apiPath)
+	if len(query) > 0 {
+		baseURL += "?" + query.Encode()
+	}
+
+	var bodyReader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, baseURL, bodyReader)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if authz := origReq.Header.Get("Authorization"); authz != "" {
+		req.Header.Set("Authorization", authz)
+	}
+	if cookie := origReq.Header.Get("Cookie"); cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+
+	cli := &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: cfgSnap.Server.TLSMode == "self-signed",
+			},
+		},
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return 0, nil, fmt.Errorf("forward MCP call to remote node failed: %w", err)
+	}
+	defer resp.Body.Close()
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	return resp.StatusCode, respBytes, err
+}

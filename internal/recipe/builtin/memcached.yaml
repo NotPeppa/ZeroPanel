@@ -1,0 +1,42 @@
+id: memcached
+name: Memcached
+version: "1.6"
+category: cache
+description: 极简分布式内存对象缓存系统（适用于高并发会话与查询缓存）
+params:
+  - key: bind
+    label: 监听地址
+    default: "127.0.0.1"
+  - key: port
+    label: 监听端口
+    default: "11211"
+  - key: memory_mb
+    label: 内存上限 (MB)
+    default: "64"
+sources:
+  - when: { distro: alpine }
+    type: pkg
+    packages: [memcached]
+    service: memcached
+    config_path: /etc/conf.d/memcached
+  - when: { family: rhel, version: ">=8" }
+    type: pkg
+    packages: [memcached]
+    service: memcached
+    config_path: /etc/sysconfig/memcached
+  - when: { family: debian }
+    type: pkg
+    packages: [memcached]
+    service: memcached
+    config_path: /etc/memcached.conf
+config:
+  template: memcached.conf.tmpl
+  mode: "0644"
+selinux:
+  ports:
+    - { port: "{{.port}}", type: memcache_port_t }
+health:
+  tcp: "{{.bind}}:{{.port}}"
+  timeout: 20s
+uninstall:
+  keep_data_by_default: true

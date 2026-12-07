@@ -1,0 +1,12 @@
+# Managed by ZeroPanel Recipe Engine
+bind {{.bind}}
+port {{.port}}
+protected-mode yes
+daemonize no
+dir {{.data_dir}}
+maxmemory {{.maxmemory}}
+maxmemory-policy allkeys-lru
+appendonly yes
+{{- if .password }}
+requirepass "{{.password}}"
+{{- end }}

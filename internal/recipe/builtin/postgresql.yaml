@@ -1,0 +1,85 @@
+id: postgresql
+name: PostgreSQL
+version: "16"
+category: database
+description: 企业级开源对象关系型数据库系统（支持 17 / 16 / 15 / 14 及系统源版本选择）
+params:
+  - key: db_version
+    label: 数据库版本
+    default: "16"
+    immutable: true
+    description: 首次安装时选择 PostgreSQL 大版本；安装后绑定底层数据目录格式，跨大版本升级前请先导出 .sql.gz 备份
+    options:
+      - { value: "17", label: "PostgreSQL 17 (最新稳定版)" }
+      - { value: "16", label: "PostgreSQL 16 (主流生产推荐版)" }
+      - { value: "15", label: "PostgreSQL 15 (稳定兼容版)" }
+      - { value: "14", label: "PostgreSQL 14 (经典长期版)" }
+      - { value: "distro", label: "系统自带默认版 (免外部仓库 · 兼容 L1 模式)" }
+  - key: bind
+    label: 监听地址 (listen_addresses)
+    default: "127.0.0.1"
+  - key: port
+    label: 监听端口
+    default: "5432"
+  - key: superuser_password
+    label: postgres 超级用户密码
+    generate: random(24)
+    secret: true
+  - key: shared_buffers
+    label: 共享缓冲区 (shared_buffers)
+    default: "128MB"
+  - key: max_connections
+    label: 最大连接数
+    default: "100"
+sources:
+  - when: { distro: alpine, params: { db_version: distro } }
+    type: pkg
+    packages: [postgresql, postgresql-client]
+    service: postgresql
+    config_path: /etc/postgresql/conf.d/99-zeropanel.conf
+    data_dir: /var/lib/postgresql/data
+  - when: { distro: alpine, params: { db_version: "!=distro" } }
+    type: pkg
+    packages: ["postgresql{{.db_version}}", "postgresql{{.db_version}}-client"]
+    service: postgresql
+    config_path: "/etc/postgresql{{.db_version}}/conf.d/99-zeropanel.conf"
+    data_dir: "/var/lib/postgresql/{{.db_version}}/data"
+  - when: { family: rhel, version: ">=8", params: { db_version: distro } }
+    type: pkg
+    packages: [postgresql-server, postgresql]
+    service: postgresql
+    config_path: /var/lib/pgsql/data/conf.d/99-zeropanel.conf
+    data_dir: /var/lib/pgsql/data
+    init_cmd: [postgresql-setup, "--initdb"]
+  - when: { family: rhel, version: ">=8", params: { db_version: "!=distro" } }
+    type: pkg
+    repos: [pgdg]
+    packages: ["postgresql{{.db_version}}-server", "postgresql{{.db_version}}"]
+    service: "postgresql-{{.db_version}}"
+    config_path: "/var/lib/pgsql/{{.db_version}}/data/conf.d/99-zeropanel.conf"
+    data_dir: "/var/lib/pgsql/{{.db_version}}/data"
+    init_cmd: ["/usr/pgsql-{{.db_version}}/bin/postgresql-{{.db_version}}-setup", "initdb"]
+  - when: { family: debian, params: { db_version: distro } }
+    type: pkg
+    packages: [postgresql, postgresql-client]
+    service: postgresql
+    config_path: /etc/postgresql/conf.d/99-zeropanel.conf
+    data_dir: /var/lib/postgresql
+  - when: { family: debian, params: { db_version: "!=distro" } }
+    type: pkg
+    repos: [pgdg]
+    packages: ["postgresql-{{.db_version}}", "postgresql-client-{{.db_version}}"]
+    service: postgresql
+    config_path: "/etc/postgresql/{{.db_version}}/main/conf.d/99-zeropanel.conf"
+    data_dir: "/var/lib/postgresql/{{.db_version}}/main"
+config:
+  template: postgresql.conf.tmpl
+  mode: "0644"
+selinux:
+  ports:
+    - { port: "{{.port}}", type: postgresql_port_t }
+health:
+  tcp: "{{.bind}}:{{.port}}"
+  timeout: 30s
+uninstall:
+  keep_data_by_default: true

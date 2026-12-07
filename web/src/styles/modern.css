@@ -1,0 +1,355 @@
+:root,
+[data-theme='light'] {
+  --zp-bg-canvas: #f3f5fa;
+  --zp-bg-surface: #ffffff;
+  --zp-bg-elevated: #f8fafd;
+  --zp-bg-sider: #ffffff;
+  --zp-bg-header: rgba(255, 255, 255, 0.84);
+  --zp-border: rgba(15, 23, 42, 0.08);
+  --zp-border-strong: rgba(15, 23, 42, 0.14);
+  --zp-text-primary: #0f172a;
+  --zp-text-secondary: #475569;
+  --zp-text-muted: #64748b;
+  --zp-accent: #4f46e5;
+  --zp-accent-hover: #6366f1;
+  --zp-accent-soft: rgba(79, 70, 229, 0.09);
+  --zp-emerald: #10b981;
+  --zp-emerald-soft: rgba(16, 185, 129, 0.11);
+  --zp-sky: #0ea5e9;
+  --zp-sky-soft: rgba(14, 165, 233, 0.11);
+  --zp-amber: #f59e0b;
+  --zp-amber-soft: rgba(245, 158, 11, 0.12);
+  --zp-rose: #ef4444;
+  --zp-rose-soft: rgba(239, 68, 68, 0.11);
+  --zp-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+  --zp-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.07);
+  --zp-code-bg: rgba(15, 23, 42, 0.055);
+  --zp-code-fg: #334155;
+}
+
+[data-theme='dark'] {
+  --zp-bg-canvas: #090d16;
+  --zp-bg-surface: #111726;
+  --zp-bg-elevated: #161f33;
+  --zp-bg-sider: #0c111d;
+  --zp-bg-header: rgba(12, 17, 29, 0.82);
+  --zp-border: rgba(148, 163, 184, 0.11);
+  --zp-border-strong: rgba(148, 163, 184, 0.2);
+  --zp-text-primary: #f1f5f9;
+  --zp-text-secondary: #94a3b8;
+  --zp-text-muted: #64748b;
+  --zp-accent: #6366f1;
+  --zp-accent-hover: #818cf8;
+  --zp-accent-soft: rgba(99, 102, 241, 0.16);
+  --zp-emerald: #34d399;
+  --zp-emerald-soft: rgba(52, 211, 153, 0.14);
+  --zp-sky: #38bdf8;
+  --zp-sky-soft: rgba(56, 189, 248, 0.14);
+  --zp-amber: #fbbf24;
+  --zp-amber-soft: rgba(251, 191, 36, 0.15);
+  --zp-rose: #f87171;
+  --zp-rose-soft: rgba(248, 113, 113, 0.15);
+  --zp-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.28), 0 6px 18px rgba(0, 0, 0, 0.22);
+  --zp-shadow-md: 0 14px 36px rgba(0, 0, 0, 0.42);
+  --zp-code-bg: rgba(148, 163, 184, 0.13);
+  --zp-code-fg: #cbd5e1;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--zp-bg-canvas);
+  color: var(--zp-text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+code,
+pre,
+.zp-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+p code,
+span code,
+td code,
+div > code {
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--zp-code-bg);
+  color: var(--zp-code-fg);
+  font-size: 12px;
+}
+
+.zp-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes zpPageEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.zp-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  animation: zpPageEnter 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.zp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+}
+
+.zp-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 12px;
+}
+
+.zp-stat-pill {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 16px;
+  border-radius: 12px;
+  background: var(--zp-bg-surface);
+  border: 1px solid var(--zp-border);
+  box-shadow: var(--zp-shadow-sm);
+  transition: border-color 0.18s ease, transform 0.18s ease;
+}
+
+.zp-stat-pill:hover {
+  border-color: var(--zp-border-strong);
+}
+
+.zp-stat-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+}
+
+.zp-stat-icon.is-emerald {
+  background: var(--zp-emerald-soft);
+  color: var(--zp-emerald);
+}
+
+.zp-stat-icon.is-sky {
+  background: var(--zp-sky-soft);
+  color: var(--zp-sky);
+}
+
+.zp-stat-icon.is-amber {
+  background: var(--zp-amber-soft);
+  color: var(--zp-amber);
+}
+
+.zp-stat-icon.is-rose {
+  background: var(--zp-rose-soft);
+  color: var(--zp-rose);
+}
+
+.zp-stat-label {
+  font-size: 12px;
+  color: var(--zp-text-secondary);
+  line-height: 1.3;
+}
+
+.zp-stat-value {
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--zp-text-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+}
+
+.zp-log-viewer {
+  margin: 0;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: #0b0f19;
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow: auto;
+}
+
+/* Naive UI modern surface refinements */
+.n-card {
+  box-shadow: var(--zp-shadow-sm);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.n-data-table .n-data-table-th {
+  font-weight: 600;
+  font-size: 12px;
+  letter-spacing: 0.01em;
+}
+
+.n-modal.n-card {
+  box-shadow: var(--zp-shadow-md);
+  max-width: calc(100vw - 24px);
+}
+
+/* Prevent long paths/labels inside <n-select> or inline flex rows from overflowing <n-form-item> & modals */
+.n-form-item.n-form-item--left-labelled {
+  grid-template-columns: auto minmax(0, 1fr) !important;
+}
+
+.n-form-item .n-form-item-blank {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.n-form-item .n-select,
+.n-form-item .n-base-selection {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.zp-form-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.zp-form-inline-row > .zp-flex-fill {
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
+.zp-form-inline-row > .zp-flex-fixed {
+  flex-shrink: 0;
+}
+
+/* Distinct card-pill switcher for multi-mode dialogs */
+.zp-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.zp-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--zp-border-strong);
+  background: var(--zp-bg-surface);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.zp-mode-card:hover {
+  border-color: var(--zp-accent);
+}
+
+.zp-mode-card.is-active {
+  border-color: var(--zp-accent);
+  background: var(--zp-accent-soft);
+  box-shadow: 0 0 0 1px var(--zp-accent) inset;
+}
+
+.zp-mode-card-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--zp-bg-elevated);
+  color: var(--zp-text-secondary);
+}
+
+.zp-mode-card.is-active .zp-mode-card-icon {
+  background: var(--zp-accent);
+  color: #ffffff;
+}
+
+.zp-mode-card-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--zp-text-primary);
+  line-height: 1.35;
+}
+
+.zp-mode-card.is-active .zp-mode-card-title {
+  color: var(--zp-accent);
+}
+
+.zp-mode-card.is-danger-active {
+  border-color: #ef4444;
+  background: rgba(239, 68, 68, 0.08);
+  box-shadow: 0 0 0 1px #ef4444 inset;
+}
+
+.zp-mode-card.is-danger-active .zp-mode-card-icon {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.zp-mode-card.is-danger-active .zp-mode-card-title {
+  color: #ef4444;
+}
+
+.zp-mode-card-desc {
+  font-size: 11.5px;
+  color: var(--zp-text-muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
+/* Sleek scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
