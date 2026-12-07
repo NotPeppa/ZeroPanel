@@ -187,6 +187,7 @@ func setupTestHarness(t *testing.T, rollbackTimeout time.Duration) *testHarness 
 		StartedAt:          startedAt,
 		GatewayUID:         uint32(os.Geteuid()),
 		GatewayPIDFunc:     func() int { return 12345 },
+		ReloadGatewayFunc:  func(nextCfg *config.Config) error { gw.UpdateConfig(nextCfg); return nil },
 		DisconnectNodeFunc: gw.TunnelHub().Disconnect,
 		RollbackTimeout:    rollbackTimeout,
 		AllowSameUIDAdmin:  true,

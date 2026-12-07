@@ -19,6 +19,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -32,7 +33,7 @@ import (
 )
 
 type Gateway struct {
-	cfg       *config.Config
+	cfgSnap   atomic.Pointer[config.Config]
 	logger    *slog.Logger
 	coreTrans *http.Transport
 	coreHTTP  *http.Client
@@ -73,7 +74,6 @@ func New(cfg *config.Config, logger *slog.Logger) (*Gateway, error) {
 	}
 
 	gw := &Gateway{
-		cfg:       cfg,
 		logger:    logger,
 		coreTrans: transport,
 		coreHTTP: &http.Client{
@@ -84,6 +84,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Gateway, error) {
 		indexHTML: indexBytes,
 		ipRates:   make(map[string]*coarseWindow),
 	}
+	gw.UpdateConfig(cfg)
 	gw.tunnelHub = node.NewTunnelHub(gw.coreHTTP, logger)
 
 	gw.proxy = &httputil.ReverseProxy{
@@ -104,6 +105,19 @@ func New(cfg *config.Config, logger *slog.Logger) (*Gateway, error) {
 
 func (g *Gateway) TunnelHub() *node.TunnelHub {
 	return g.tunnelHub
+}
+
+// UpdateConfig atomically swaps the gateway's active config snapshot without racing with in-flight HTTP requests.
+func (g *Gateway) UpdateConfig(next *config.Config) {
+	var copyCfg config.Config
+	if next != nil {
+		copyCfg = *next
+	}
+	g.cfgSnap.Store(&copyCfg)
+}
+
+func (g *Gateway) currentConfig() *config.Config {
+	return g.cfgSnap.Load()
 }
 
 // RunChild runs `zp _gateway`, inheriting TCP listener on fd=3 from Core (standalone/master)
@@ -199,7 +213,8 @@ func wrapTLSIfConfigured(ln net.Listener, cfg *config.Config) (net.Listener, err
 
 // ServeHTTP enforces safety entry prefix, static UI serving, and auth_request + reverse proxy to Core.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	entry := g.cfg.Server.Entry // e.g., "/a8f3k2x9q7"
+	cfg := g.currentConfig()
+	entry := cfg.Server.Entry // e.g., "/a8f3k2x9q7"
 	reqPath := r.URL.Path
 
 	// §10.1 & §11: Every path (UI and API) MUST carry the safety entry prefix.
@@ -275,15 +290,16 @@ func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath,
 			server.WriteError(w, http.StatusTooManyRequests, "GATEWAY_RATE_LIMITED", "请求过于频繁，请稍后再试", nil)
 			return
 		}
+		cfg := g.currentConfig()
 		proto := "https"
-		if g.cfg.Server.TLSMode == "off" && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		if cfg.Server.TLSMode == "off" && !strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			proto = "http"
 		}
 		outReq := r.Clone(r.Context())
 		outReq.URL.Path = subPath
 		outReq.RequestURI = ""
 		outReq.Header.Set("X-Real-IP", clientIP)
-		outReq.Header.Set("X-ZP-Entry", g.cfg.Server.Entry)
+		outReq.Header.Set("X-ZP-Entry", cfg.Server.Entry)
 		outReq.Header.Set("X-ZP-Proto", proto)
 		outReq.Header.Del(ipc.HeaderIdentityToken)
 		g.proxy.ServeHTTP(w, outReq)
@@ -375,9 +391,10 @@ func (g *Gateway) serveSPA(w http.ResponseWriter, r *http.Request, subPath strin
 	}
 
 	// Fallback to index.html for SPA client-side routing, injecting runtime entry base.
+	entry := g.currentConfig().Server.Entry
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	headInject := fmt.Sprintf(`<head><base href="%s/"><script>window.__ZP_ENTRY__=%q;</script>`, g.cfg.Server.Entry, g.cfg.Server.Entry)
+	headInject := fmt.Sprintf(`<head><base href="%s/"><script>window.__ZP_ENTRY__=%q;</script>`, entry, entry)
 	injected := bytes.Replace(g.indexHTML, []byte("<head>"), []byte(headInject), 1)
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {

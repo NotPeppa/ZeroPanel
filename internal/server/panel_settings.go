@@ -55,7 +55,7 @@ type PanelSettingsPayload struct {
 type PanelSettingsCoordinator struct {
 	mu              sync.Mutex
 	cfgPath         string
-	cfg             *config.Config
+	cfg             config.Config
 	reloadGateway   func(newCfg *config.Config) error
 	rollbackTimeout time.Duration
 	pending         *PendingRollbackSnapshot
@@ -73,9 +73,13 @@ func NewPanelSettingsCoordinator(
 	if timeout <= 0 {
 		timeout = DefaultRollbackTimeout
 	}
+	var owned config.Config
+	if cfg != nil {
+		owned = *cfg
+	}
 	return &PanelSettingsCoordinator{
 		cfgPath:         cfgPath,
-		cfg:             cfg,
+		cfg:             owned,
 		reloadGateway:   reloadGateway,
 		rollbackTimeout: timeout,
 		onRollbackAudit: onRollbackAudit,
@@ -89,13 +93,13 @@ func PendingSnapshotFile(dataDir string) string {
 func (c *PanelSettingsCoordinator) CurrentConfig() config.Config {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return *c.cfg
+	return c.cfg
 }
 
 func (c *PanelSettingsCoordinator) ReplaceCurrentConfig(next config.Config) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	*c.cfg = next
+	c.cfg = next
 }
 
 func (c *PanelSettingsCoordinator) Status(now time.Time) PendingStateView {
@@ -155,7 +159,7 @@ func (c *PanelSettingsCoordinator) ApplyFromWeb(
 		return PendingStateView{}, false, errors.New("当前已有待确认的面板改动，请先确认或回滚后再修改")
 	}
 
-	prevCfg := *c.cfg
+	prevCfg := c.cfg
 	nextCfg := prevCfg
 	if strings.TrimSpace(req.Listen) != "" {
 		nextCfg.Server.Listen = strings.TrimSpace(req.Listen)
@@ -247,7 +251,7 @@ func (c *PanelSettingsCoordinator) ApplyFromWeb(
 				return PendingStateView{}, false, fmt.Errorf("应用新监听配置失败: %w", err)
 			}
 		}
-		*c.cfg = nextCfg
+		c.cfg = nextCfg
 	}
 
 	if whitelistChanged {
@@ -307,7 +311,7 @@ func (c *PanelSettingsCoordinator) Rollback(ctx context.Context, setWhitelist fu
 		_ = prev.Save(c.cfgPath)
 	}
 	serverDiff := c.cfg.Server != prev.Server || c.cfg.Node.SafeMode != prev.Node.SafeMode
-	*c.cfg = prev
+	c.cfg = prev
 	if serverDiff && c.reloadGateway != nil {
 		_ = c.reloadGateway(&prev)
 	}
