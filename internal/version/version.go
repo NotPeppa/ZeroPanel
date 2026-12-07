@@ -3,7 +3,7 @@ package version
 import "fmt"
 
 var (
-	Version   = "0.1.0"
+	Version   = "0.1.1"
 	Commit    = "dev"
 	BuildTime = "unknown"
 
@@ -12,7 +12,7 @@ var (
 	ReleaseMinisignPubKey = "RWRCSwAAAAB5f7eN0mZpQ8wL2vX9kR3tY6uI1oP4aS7dF0gH8jK2lZ5x"
 
 	// DefaultUpdateManifestURL is queried ONLY when an admin explicitly triggers an update check (§10.5).
-	DefaultUpdateManifestURL = "https://releases.zeropanel.dev/manifest.json"
+	DefaultUpdateManifestURL = "https://github.com/NotPeppa/ZeroPanel/releases/latest/download/manifest.json"
 )
 
 func Short() string {
