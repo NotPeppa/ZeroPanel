@@ -746,7 +746,7 @@ func (a *Actions) CreateJoinTokenCLI(ctx context.Context, note string) (string, 
 	if err := db.CreateJoinToken(ctx, security.SHA256Hex(plainToken), note, "root(cli)", time.Now().UTC().Add(15*time.Minute)); err != nil {
 		return "", err
 	}
-	mURL := cfg.AccessURL("")
+	mURL := cfg.OriginURL("")
 	insecureFlag := ""
 	if cfg.Server.TLSMode == "self-signed" {
 		insecureFlag = " --insecure"

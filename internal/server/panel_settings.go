@@ -39,17 +39,19 @@ type PendingStateView struct {
 }
 
 type PanelSettingsPayload struct {
-	Listen        string `json:"listen"`
-	Port          int    `json:"port"`
-	Entry         string `json:"entry"`
-	SafeMode      bool   `json:"safe_mode"`
-	TLSMode       string `json:"tls_mode"`
-	Domain        string `json:"domain"`
-	CustomCertPEM string `json:"custom_cert_pem,omitempty"`
-	CustomKeyPEM  string `json:"custom_key_pem,omitempty"`
-	IPWhitelist   string `json:"ip_whitelist"`
-	SessionBindIP bool   `json:"session_bind_ip"`
-	RepoPolicy    string `json:"repo_policy"`
+	PanelName     *string `json:"panel_name,omitempty"`
+	PanelLogo     *string `json:"panel_logo,omitempty"`
+	Listen        string  `json:"listen"`
+	Port          int     `json:"port"`
+	Entry         string  `json:"entry"`
+	SafeMode      bool    `json:"safe_mode"`
+	TLSMode       string  `json:"tls_mode"`
+	Domain        string  `json:"domain"`
+	CustomCertPEM string  `json:"custom_cert_pem,omitempty"`
+	CustomKeyPEM  string  `json:"custom_key_pem,omitempty"`
+	IPWhitelist   string  `json:"ip_whitelist"`
+	SessionBindIP bool    `json:"session_bind_ip"`
+	RepoPolicy    string  `json:"repo_policy"`
 }
 
 type PanelSettingsCoordinator struct {

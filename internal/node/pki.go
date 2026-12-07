@@ -24,11 +24,13 @@ import (
 const ProtocolVersion = 1
 
 const (
-	HeaderTunnelNodeID   = "X-ZP-Tunnel-Node"
-	HeaderTunnelCertB64  = "X-ZP-Tunnel-Cert"
-	HeaderTunnelProof    = "X-ZP-Tunnel-Proof"
-	HeaderTunnelAgentVer = "X-ZP-Tunnel-Version"
-	HeaderTunnelProtoVer = "X-ZP-Tunnel-Proto"
+	HeaderTunnelNodeID      = "X-ZP-Tunnel-Node"
+	HeaderTunnelCertB64     = "X-ZP-Tunnel-Cert"
+	HeaderTunnelProof       = "X-ZP-Tunnel-Proof"
+	HeaderTunnelAgentVer    = "X-ZP-Tunnel-Version"
+	HeaderTunnelProtoVer    = "X-ZP-Tunnel-Proto"
+	HeaderEnrollToken       = "X-ZP-Enroll-Token"
+	HeaderStealthAgentRoute = "X-ZP-Stealth-Route"
 )
 
 // EnsureClusterCA loads or generates the Master's built-in ECDSA P-256 Cluster CA (§15.2).

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -661,6 +662,8 @@ func (s *CoreServer) handleMe(w http.ResponseWriter, r *http.Request) {
 		"reverified":  s.opts.Auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, now),
 		"node_role":   cfgSnap.Node.Role,
 		"version":     version.Short(),
+		"panel_name":  s.currentPanelName(r.Context()),
+		"panel_logo":  s.currentPanelLogo(r.Context()),
 		"pending":     s.settings.Status(now),
 	})
 }
@@ -925,6 +928,69 @@ func (s *CoreServer) handleDeleteAPIKey(w http.ResponseWriter, r *http.Request) 
 
 // --- Panel Settings + 60s Confirmation / Auto-Rollback (§10.8) ---
 
+func (s *CoreServer) currentPanelName(ctx context.Context) string {
+	if s.opts.Store != nil {
+		if raw, err := s.opts.Store.GetSetting(ctx, "panel_name"); err == nil {
+			clean := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(raw))
+			if clean != "" {
+				return clean
+			}
+		}
+	}
+	return "ZeroPanel"
+}
+
+func (s *CoreServer) currentPanelLogo(ctx context.Context) string {
+	if s.opts.Store != nil {
+		if raw, err := s.opts.Store.GetSetting(ctx, "panel_logo"); err == nil {
+			if clean, vErr := validatePanelLogoValue(raw); vErr == nil && clean != "" {
+				return clean
+			}
+		}
+	}
+	return ""
+}
+
+func validatePanelLogoValue(raw string) (string, error) {
+	clean := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(raw))
+	if clean == "" {
+		return "", nil
+	}
+	if len(clean) > 360*1024 {
+		return "", errors.New("自定义 Logo 图片体积过大（请控制在 256 KB 以内）")
+	}
+	lower := strings.ToLower(clean)
+	if strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "http://") {
+		if strings.ContainsAny(clean, " \t\"'<>") {
+			return "", errors.New("Logo 图片链接包含非法字符")
+		}
+		return clean, nil
+	}
+	allowedDataPrefixes := []string{
+		"data:image/png;base64,",
+		"data:image/jpeg;base64,",
+		"data:image/jpg;base64,",
+		"data:image/webp;base64,",
+		"data:image/gif;base64,",
+		"data:image/x-icon;base64,",
+		"data:image/vnd.microsoft.icon;base64,",
+		"data:image/svg+xml;base64,",
+	}
+	for _, pfx := range allowedDataPrefixes {
+		if strings.HasPrefix(lower, pfx) {
+			b64Part := strings.TrimSpace(clean[len(pfx):])
+			if b64Part == "" {
+				return "", errors.New("Logo 图片数据为空")
+			}
+			if _, err := base64.StdEncoding.DecodeString(b64Part); err != nil {
+				return "", errors.New("Logo 图片 Base64 编码无效")
+			}
+			return pfx + b64Part, nil
+		}
+	}
+	return "", errors.New("仅支持 PNG / JPG / WebP / SVG / ICO / GIF 图片或 http(s):// 图片地址")
+}
+
 func (s *CoreServer) handleGetPanelSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfgSnap := s.settings.CurrentConfig()
@@ -935,6 +1001,8 @@ func (s *CoreServer) handleGetPanelSettings(w http.ResponseWriter, r *http.Reque
 		repoPolicy = "all"
 	}
 	WriteJSON(w, http.StatusOK, map[string]any{
+		"panel_name":      s.currentPanelName(ctx),
+		"panel_logo":      s.currentPanelLogo(ctx),
 		"listen":          cfgSnap.Server.Listen,
 		"port":            cfgSnap.Server.Port,
 		"entry":           cfgSnap.Server.Entry,
@@ -952,14 +1020,42 @@ func (s *CoreServer) handleGetPanelSettings(w http.ResponseWriter, r *http.Reque
 func (s *CoreServer) handleUpdatePanelSettings(w http.ResponseWriter, r *http.Request) {
 	claims, _ := ClaimsFromContext(r.Context())
 	var req PanelSettingsPayload
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 128*1024)).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求格式错误", nil)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512*1024)).Decode(&req); err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求格式错误或内容超出大小限制", nil)
 		return
 	}
 
 	if req.RepoPolicy != "" && req.RepoPolicy != "all" && req.RepoPolicy != "distro_only" {
 		WriteError(w, http.StatusBadRequest, "INVALID_REPO_POLICY", "repo_policy 必须为 all 或 distro_only", nil)
 		return
+	}
+
+	if req.PanelName != nil {
+		cleanName := strings.TrimSpace(strings.NewReplacer("\r", "", "\n", "").Replace(*req.PanelName))
+		if len([]rune(cleanName)) > 40 {
+			WriteError(w, http.StatusBadRequest, "PANEL_NAME_TOO_LONG", "面板名称长度不能超过 40 个字符", nil)
+			return
+		}
+		if cleanName == "" || cleanName == "ZeroPanel" {
+			_ = s.opts.Store.DeleteSetting(r.Context(), "panel_name")
+		} else if err := s.opts.Store.SetSetting(r.Context(), "panel_name", cleanName); err != nil {
+			WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
+			return
+		}
+	}
+
+	if req.PanelLogo != nil {
+		cleanLogo, vErr := validatePanelLogoValue(*req.PanelLogo)
+		if vErr != nil {
+			WriteError(w, http.StatusBadRequest, "INVALID_PANEL_LOGO", vErr.Error(), nil)
+			return
+		}
+		if cleanLogo == "" {
+			_ = s.opts.Store.DeleteSetting(r.Context(), "panel_logo")
+		} else if err := s.opts.Store.SetSetting(r.Context(), "panel_logo", cleanLogo); err != nil {
+			WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
+			return
+		}
 	}
 
 	// Non-lockout preferences apply immediately
@@ -1002,6 +1098,8 @@ func (s *CoreServer) handleUpdatePanelSettings(w http.ResponseWriter, r *http.Re
 		fmt.Sprintf("port=%d entry=%s safe_mode=%v", cfgNow.Server.Port, cfgNow.Server.Entry, cfgNow.Node.SafeMode))
 
 	WriteJSON(w, http.StatusOK, map[string]any{
+		"panel_name":       s.currentPanelName(r.Context()),
+		"panel_logo":       s.currentPanelLogo(r.Context()),
 		"pending":          pendingView,
 		"gateway_reloaded": gwReloaded,
 		"new_entry":        cfgNow.Server.Entry,

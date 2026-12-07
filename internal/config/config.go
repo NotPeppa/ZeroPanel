@@ -233,7 +233,9 @@ func (c *Config) Scheme() string {
 	return "https"
 }
 
-func (c *Config) AccessURL(hostHint string) string {
+// OriginURL returns `scheme://host:port` WITHOUT the admin Web safety entry prefix,
+// used for decoupled Agent node enrollment and reverse-tunnel URLs so sub-nodes never learn the admin entry.
+func (c *Config) OriginURL(hostHint string) string {
 	host := c.Server.Domain
 	if c.Node.SafeMode {
 		host = "127.0.0.1"
@@ -246,7 +248,11 @@ func (c *Config) AccessURL(hostHint string) string {
 			host = DetectPrimaryIP()
 		}
 	}
-	return fmt.Sprintf("%s://%s:%d%s", c.Scheme(), host, c.Server.Port, c.Server.Entry)
+	return fmt.Sprintf("%s://%s:%d", c.Scheme(), host, c.Server.Port)
+}
+
+func (c *Config) AccessURL(hostHint string) string {
+	return c.OriginURL(hostHint) + c.Server.Entry
 }
 
 func (c *Config) DBPath() string {

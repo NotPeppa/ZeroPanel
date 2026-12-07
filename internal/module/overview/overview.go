@@ -132,6 +132,9 @@ type OverviewResponse struct {
 	MemTotal    uint64       `json:"mem_total"`
 	MemUsed     uint64       `json:"mem_used"`
 	MemPercent  float64      `json:"mem_percent"`
+	SwapTotal   uint64       `json:"swap_total"`
+	SwapUsed    uint64       `json:"swap_used"`
+	SwapPercent float64      `json:"swap_percent"`
 	DiskTotal   uint64       `json:"disk_total"`
 	DiskUsed    uint64       `json:"disk_used"`
 	DiskPercent float64      `json:"disk_percent"`
@@ -186,6 +189,14 @@ func (m *Module) sampleSnapshot(ctx context.Context, nodeID string) OverviewResp
 		memPct = vm.UsedPercent
 	}
 
+	var swapTotal, swapUsed uint64
+	var swapPct float64
+	if sm, err := mem.SwapMemoryWithContext(ctx); err == nil && sm != nil {
+		swapTotal = sm.Total
+		swapUsed = sm.Used
+		swapPct = sm.UsedPercent
+	}
+
 	var diskTotal, diskUsed uint64
 	var diskPct float64
 	if du, err := disk.UsageWithContext(ctx, "/"); err == nil && du != nil {
@@ -227,6 +238,9 @@ func (m *Module) sampleSnapshot(ctx context.Context, nodeID string) OverviewResp
 		MemTotal:    memTotal,
 		MemUsed:     memUsed,
 		MemPercent:  memPct,
+		SwapTotal:   swapTotal,
+		SwapUsed:    swapUsed,
+		SwapPercent: swapPct,
 		DiskTotal:   diskTotal,
 		DiskUsed:    diskUsed,
 		DiskPercent: diskPct,

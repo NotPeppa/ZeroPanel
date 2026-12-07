@@ -194,7 +194,7 @@ async function promoteToMaster() {
 
 function openJoinTokenModal() {
   joinNote.value = ''
-  customMasterURL.value = `${window.location.protocol}//${window.location.host}${window.__ZP_ENTRY__ || ''}`.replace(/\/+$/, '')
+  customMasterURL.value = `${window.location.protocol}//${window.location.host}`
   issuedJoin.value = null
   showJoinModal.value = true
 }
@@ -499,8 +499,10 @@ onMounted(() => {
           接入令牌<strong>仅可使用一次</strong>且 15 分钟后自动作废。受控机器支持<strong>全新裸机免预装一键接入</strong>，自动关闭自身公网监听、无需开放任何入站端口，主动建立反向 <code>mTLS + yamux</code> 隧道。
         </n-alert>
         <div>
-          <div style="font-size: 12px; margin-bottom: 4px; opacity: 0.78">Master 访问地址（需确保被控服务器能够访问此地址）：</div>
-          <n-input v-model:value="customMasterURL" placeholder="https://1.2.3.4:9800/entry" />
+          <div style="font-size: 12px; margin-bottom: 4px; opacity: 0.78">
+            Master 接入地址（仅需协议 + IP/域名 + 端口，<strong>不含后台安全入口路径</strong>，防泄漏且修改入口不断连）：
+          </div>
+          <n-input v-model:value="customMasterURL" placeholder="https://1.2.3.4:9800" />
         </div>
         <div>
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">

@@ -217,6 +217,28 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	entry := cfg.Server.Entry // e.g., "/a8f3k2x9q7"
 	reqPath := r.URL.Path
 
+	// Decoupled stealth Agent endpoints (do NOT require or expose the admin Web safety entry!):
+	// Any probe missing a valid Cluster-CA tunnel proof or an active unconsumed 15m join token receives
+	// a bare empty 404 with zero fingerprinting headers — byte-for-byte identical to unknown paths.
+	if reqPath == "/_tunnel/ws" {
+		if strings.TrimSpace(r.Header.Get(node.HeaderTunnelNodeID)) == "" ||
+			strings.TrimSpace(r.Header.Get(node.HeaderTunnelCertB64)) == "" ||
+			strings.TrimSpace(r.Header.Get(node.HeaderTunnelProof)) == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		g.tunnelHub.HandleIncomingWSWithMode(w, r, extractRemoteIP(r.RemoteAddr), true)
+		return
+	}
+	if reqPath == "/api/v1/nodes/enroll" {
+		if r.Method != http.MethodPost || strings.TrimSpace(r.Header.Get(node.HeaderEnrollToken)) == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		g.handleStealthEnroll(w, r, extractRemoteIP(r.RemoteAddr))
+		return
+	}
+
 	// §10.1 & §11: Every path (UI and API) MUST carry the safety entry prefix.
 	// Any non-matching path immediately returns an empty 404 with zero fingerprinting.
 	if reqPath != entry && !strings.HasPrefix(reqPath, entry+"/") {
@@ -263,6 +285,49 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.serveSPA(w, r, subPath)
+}
+
+func (g *Gateway) handleStealthEnroll(w http.ResponseWriter, r *http.Request, clientIP string) {
+	if !g.allowCoarseLoginAttempt(clientIP) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 64*1024))
+	if err != nil || len(bodyBytes) == 0 {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	coreReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://core/api/v1/nodes/enroll", bytes.NewReader(bodyBytes))
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	coreReq.Header.Set("Content-Type", "application/json")
+	coreReq.Header.Set(ipc.HeaderPeerRole, "gateway")
+	coreReq.Header.Set("X-Real-IP", clientIP)
+	coreReq.Header.Set(node.HeaderStealthAgentRoute, "1")
+	coreReq.Header.Set(node.HeaderEnrollToken, r.Header.Get(node.HeaderEnrollToken))
+
+	resp, err := g.coreHTTP.Do(coreReq)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if ct := resp.Header.Get("Content-Type"); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(resp.Body, 256*1024))
 }
 
 func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath, clientIP string) {

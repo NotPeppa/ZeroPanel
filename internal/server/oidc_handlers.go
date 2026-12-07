@@ -48,7 +48,10 @@ func (s *CoreServer) defaultOIDCCallbackURL(r *http.Request) string {
 }
 
 func (s *CoreServer) handleAuthProviders(w http.ResponseWriter, r *http.Request) {
-	WriteJSON(w, http.StatusOK, s.oidc.PublicProviders(r.Context()))
+	prov := s.oidc.PublicProviders(r.Context())
+	prov.PanelName = s.currentPanelName(r.Context())
+	prov.PanelLogo = s.currentPanelLogo(r.Context())
+	WriteJSON(w, http.StatusOK, prov)
 }
 
 func (s *CoreServer) handleOIDCStart(w http.ResponseWriter, r *http.Request) {

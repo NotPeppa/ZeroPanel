@@ -284,7 +284,17 @@ func isSafeCommandURL(raw string) bool {
 	return !strings.ContainsAny(raw, " \t\r\n'\"`$;&|<>()\\")
 }
 
+func stripTrailingAdminEntry(rawURL, entry string) string {
+	rawURL = strings.TrimRight(strings.TrimSpace(rawURL), "/")
+	entry = strings.TrimRight(strings.TrimSpace(entry), "/")
+	if entry != "" && entry != "/" && strings.HasSuffix(rawURL, entry) {
+		return strings.TrimRight(strings.TrimSuffix(rawURL, entry), "/")
+	}
+	return rawURL
+}
+
 // handleCreateJoinToken issues a single-use 15-minute enrollment token and join CLI snippets (§15.2).
+// Generated commands intentionally use Master's entryless origin URL (`https://host:port`) so sub-nodes never store or expose the admin Web safety entry.
 func (s *CoreServer) handleCreateJoinToken(w http.ResponseWriter, r *http.Request) {
 	claims, _ := ClaimsFromContext(r.Context())
 	var req struct {
@@ -300,9 +310,9 @@ func (s *CoreServer) handleCreateJoinToken(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	mURL := strings.TrimRight(strings.TrimSpace(req.MasterURL), "/")
+	mURL := stripTrailingAdminEntry(req.MasterURL, cfgSnap.Server.Entry)
 	if mURL == "" {
-		mURL = cfgSnap.AccessURL("")
+		mURL = cfgSnap.OriginURL("")
 	}
 	if !isSafeCommandURL(mURL) {
 		WriteError(w, http.StatusBadRequest, "INVALID_MASTER_URL", "Master 访问地址格式不合法（需为 http:// 或 https:// 且不含空白或特殊字符）", nil)
@@ -362,32 +372,39 @@ func (s *CoreServer) handleCreateJoinToken(w http.ResponseWriter, r *http.Reques
 
 // handleEnrollNode validates CSR + 15m single-use token, signs client cert with Cluster CA, and returns Master identity pubkey (§15.2).
 func (s *CoreServer) handleEnrollNode(w http.ResponseWriter, r *http.Request) {
+	isStealth := r.Header.Get(node.HeaderStealthAgentRoute) == "1"
+	rejectPreAuth := func(status int, code, msg string) {
+		if isStealth {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		WriteError(w, status, code, msg, nil)
+	}
+
 	cfgSnap := s.settings.CurrentConfig()
 	if cfgSnap.Node.Role != "master" {
-		WriteError(w, http.StatusForbidden, "NOT_MASTER", "当前节点未开启 Master 多机主控模式", nil)
+		rejectPreAuth(http.StatusForbidden, "NOT_MASTER", "当前节点未开启 Master 多机主控模式")
 		return
 	}
 
 	var req node.EnrollRequest
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求格式无效", nil)
+		rejectPreAuth(http.StatusBadRequest, "INVALID_JSON", "请求格式无效")
 		return
 	}
 	rawTok := strings.TrimSpace(req.Token)
 	if rawTok == "" || strings.TrimSpace(req.CSRPEM) == "" {
-		WriteError(w, http.StatusBadRequest, "MISSING_FIELDS", "缺少 token 或 CSR", nil)
+		rejectPreAuth(http.StatusBadRequest, "MISSING_FIELDS", "缺少 token 或 CSR")
 		return
 	}
-
-	// Protocol version compatibility check (§15.4)
-	if req.ProtocolVersion > node.ProtocolVersion+2 {
-		WriteError(w, http.StatusBadRequest, "PROTO_INCOMPATIBLE", "Agent 协议版本过高，请先升级 Master 节点", nil)
+	if isStealth && strings.TrimSpace(r.Header.Get(node.HeaderEnrollToken)) != rawTok {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
 	randSuffix, err := security.RandomToken(16)
 	if err != nil {
-		WriteError(w, http.StatusInternalServerError, "RNG_ERROR", err.Error(), nil)
+		rejectPreAuth(http.StatusInternalServerError, "RNG_ERROR", err.Error())
 		return
 	}
 	cleanSuffix := strings.ToLower(strings.NewReplacer("-", "", "_", "").Replace(randSuffix))
@@ -396,10 +413,16 @@ func (s *CoreServer) handleEnrollNode(w http.ResponseWriter, r *http.Request) {
 	}
 	nodeID := "node-" + cleanSuffix
 
-	// Atomically consume single-use 15m token BEFORE signing certificate
+	// Atomically consume single-use 15m token BEFORE any protocol or CSR responses so stealth probes get empty 404
 	tokenNote, err := s.opts.Store.ConsumeJoinTokenReturningNote(r.Context(), security.SHA256Hex(rawTok), nodeID, time.Now())
 	if err != nil {
-		WriteError(w, http.StatusUnauthorized, "INVALID_JOIN_TOKEN", err.Error(), nil)
+		rejectPreAuth(http.StatusUnauthorized, "INVALID_JOIN_TOKEN", err.Error())
+		return
+	}
+
+	// Protocol version compatibility check (§15.4)
+	if req.ProtocolVersion > node.ProtocolVersion+2 {
+		WriteError(w, http.StatusBadRequest, "PROTO_INCOMPATIBLE", "Agent 协议版本过高，请先升级 Master 节点", nil)
 		return
 	}
 
@@ -450,6 +473,7 @@ func (s *CoreServer) handleEnrollNode(w http.ResponseWriter, r *http.Request) {
 		CACertPEM:            string(caCertPEM),
 		MasterIdentityPubB64: pubB64,
 		ProtocolVersion:      node.ProtocolVersion,
+		StripEntryFromURL:    strings.TrimSpace(r.Header.Get("X-ZP-Entry")) != "",
 	})
 }
 

@@ -35,6 +35,8 @@ export type ZpIconName =
   | 'bell'
   | 'edit'
   | 'store'
+  | 'user'
+  | 'chevron-down'
 
 const ICON_PATHS: Record<ZpIconName, string[]> = {
   dashboard: [
@@ -126,7 +128,12 @@ const ICON_PATHS: Record<ZpIconName, string[]> = {
   edit: [
     'M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7',
     'M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z'
-  ]
+  ],
+  user: [
+    'M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2',
+    'M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z'
+  ],
+  'chevron-down': ['M6 9l6 6 6-6']
 }
 
 export const ZpIcon = defineComponent({

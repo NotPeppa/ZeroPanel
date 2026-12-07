@@ -115,6 +115,12 @@ func (h *TunnelHub) Disconnect(nodeID string) {
 
 // HandleIncomingWS authenticates an Agent tunnel via Core `/_internal/nodes/authorize`, upgrades to WebSocket, and starts yamux.Server.
 func (h *TunnelHub) HandleIncomingWS(w http.ResponseWriter, r *http.Request, remoteIP string) {
+	h.HandleIncomingWSWithMode(w, r, remoteIP, false)
+}
+
+// HandleIncomingWSWithMode authenticates an Agent tunnel; when stealth404 is true (root `/_tunnel/ws` without admin entry),
+// any unauthorized probe receives a bare empty 404 with zero headers/body to prevent panel fingerprinting.
+func (h *TunnelHub) HandleIncomingWSWithMode(w http.ResponseWriter, r *http.Request, remoteIP string, stealth404 bool) {
 	nodeID := strings.TrimSpace(r.Header.Get(HeaderTunnelNodeID))
 	certB64 := strings.TrimSpace(r.Header.Get(HeaderTunnelCertB64))
 	proof := strings.TrimSpace(r.Header.Get(HeaderTunnelProof))
@@ -131,6 +137,10 @@ func (h *TunnelHub) HandleIncomingWS(w http.ResponseWriter, r *http.Request, rem
 	})
 	authReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://core/_internal/nodes/authorize", bytes.NewReader(authBody))
 	if err != nil {
+		if stealth404 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -139,10 +149,19 @@ func (h *TunnelHub) HandleIncomingWS(w http.ResponseWriter, r *http.Request, rem
 
 	resp, err := h.coreHTTP.Do(authReq)
 	if err != nil {
+		if stealth404 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		http.Error(w, "core unavailable", http.StatusBadGateway)
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
+		if stealth404 {
+			_ = resp.Body.Close()
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		_ = resp.Body.Close()
 		http.Error(w, string(msg), resp.StatusCode)

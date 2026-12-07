@@ -181,6 +181,9 @@ func TestBareMetalNodeJoinAutoBootstrapsAndEnrolls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load master cfg: %v", err)
 	}
+	if strings.Contains(joinSnippet, masterCfg.Server.Entry) {
+		t.Fatalf("CreateJoinTokenCLI must not expose Master admin safety entry %q in join commands:\n%s", masterCfg.Server.Entry, joinSnippet)
+	}
 	caCert, caKey, caPEM, err := node.EnsureClusterCA(masterCfg.ClusterCACertPath(), masterCfg.ClusterCAKeyPath())
 	if err != nil {
 		t.Fatalf("EnsureClusterCA: %v", err)
@@ -192,7 +195,7 @@ func TestBareMetalNodeJoinAutoBootstrapsAndEnrolls(t *testing.T) {
 	masterPubB64 := base64.StdEncoding.EncodeToString(masterIDKey.Public().(ed25519.PublicKey))
 
 	enrollHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/testentry/api/v1/nodes/enroll" {
+		if r.URL.Path != "/api/v1/nodes/enroll" || r.Header.Get(node.HeaderEnrollToken) != "test-one-time-token" {
 			http.NotFound(w, r)
 			return
 		}
@@ -234,7 +237,7 @@ func TestBareMetalNodeJoinAutoBootstrapsAndEnrolls(t *testing.T) {
 	actsAgent := NewActions(agentCfgPath, &agentOut)
 
 	enrollRes, err := actsAgent.NodeJoinWithOptions(ctx, NodeJoinOptions{
-		MasterURL:   "https://master.example.test:9800/testentry",
+		MasterURL:   "https://master.example.test:9800",
 		Token:       "test-one-time-token",
 		InsecureTLS: true,
 		DataDir:     filepath.Join(tmpAgent, "data"),

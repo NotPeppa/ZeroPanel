@@ -32,9 +32,10 @@ import {
 } from '../api'
 import LifecyclePanel from '../components/LifecyclePanel.vue'
 import PageHeader from '../components/PageHeader.vue'
+import ZpLogo from '../components/ZpLogo.vue'
+import { setCustomPanelLogo } from '../brand'
 
 const props = defineProps<{
-  currentUsername?: string
   targetSubTab?: string
   subTabSeq?: number
 }>()
@@ -42,83 +43,18 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'pending-updated', pending: PendingStateView): void
   (e: 'totp-changed', enabled: boolean): void
-  (e: 'username-changed', username: string): void
-  (e: 'logged-out'): void
+  (e: 'panel-name-changed', name: string): void
 }>()
 
 const message = useMessage()
 const activeSubTab = ref(props.targetSubTab || 'panel')
 
-// --- Admin Account & Password ---
-const accountUsername = ref(props.currentUsername || '')
-const savingAccountUsername = ref(false)
-const accountCurrentPwd = ref('')
-const accountNewPwd = ref('')
-const accountConfirmPwd = ref('')
-const savingAccountPwd = ref(false)
-
-watch(
-  () => props.currentUsername,
-  (val) => {
-    if (val) accountUsername.value = val
-  }
-)
-
-async function saveAdminUsername() {
-  const next = accountUsername.value.trim()
-  if (next.length < 3 || next.length > 32) {
-    message.warning('管理员用户名长度须在 3–32 位之间')
-    return
-  }
-  savingAccountUsername.value = true
-  try {
-    const res = await apiRequest<{ username: string; updated: boolean }>('/auth/username', {
-      method: 'POST',
-      body: JSON.stringify({ new_username: next })
-    })
-    emit('username-changed', res.username)
-    message.success(`管理员用户名已修改为 ${res.username}`)
-  } catch (err: any) {
-    message.error(err?.message || '修改用户名失败')
-  } finally {
-    savingAccountUsername.value = false
-  }
-}
-
-async function saveAdminPassword() {
-  if (!accountCurrentPwd.value) {
-    message.warning('请输入当前登录密码')
-    return
-  }
-  if (accountNewPwd.value.length < 8) {
-    message.warning('新密码长度至少为 8 位')
-    return
-  }
-  if (accountNewPwd.value !== accountConfirmPwd.value) {
-    message.warning('两次输入的新密码不一致，请核对后重试')
-    return
-  }
-  savingAccountPwd.value = true
-  try {
-    await apiRequest('/auth/password', {
-      method: 'POST',
-      body: JSON.stringify({
-        current_password: accountCurrentPwd.value,
-        new_password: accountNewPwd.value
-      })
-    })
-    message.success('密码已更新，请使用新密码重新登录')
-    emit('logged-out')
-  } catch (err: any) {
-    message.error(err?.message || '密码修改失败')
-  } finally {
-    savingAccountPwd.value = false
-  }
-}
-
 // --- Tab 1: Panel Settings ---
 const settingsLoading = ref(false)
 const savingSettings = ref(false)
+const panelName = ref('ZeroPanel')
+const panelLogo = ref('')
+const logoFileInputRef = ref<HTMLInputElement | null>(null)
 const listen = ref('0.0.0.0')
 const port = ref(9800)
 const entry = ref('')
@@ -146,6 +82,8 @@ async function loadPanelSettings() {
   settingsLoading.value = true
   try {
     const res = await apiRequest<PanelSettings>('/settings/panel')
+    panelName.value = res.panel_name || 'ZeroPanel'
+    panelLogo.value = res.panel_logo || ''
     listen.value = res.listen
     port.value = res.port
     entry.value = res.entry
@@ -155,12 +93,35 @@ async function loadPanelSettings() {
     ipWhitelist.value = res.ip_whitelist || ''
     sessionBindIP.value = res.session_bind_ip
     repoPolicy.value = res.repo_policy || 'all'
+    emit('panel-name-changed', panelName.value)
+    setCustomPanelLogo(panelLogo.value)
     emit('pending-updated', res.pending)
   } catch (err: any) {
     message.error(err?.message || '读取面板设置失败')
   } finally {
     settingsLoading.value = false
   }
+}
+
+function onLogoFileSelected(ev: Event) {
+  const input = ev.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (file.size > 256 * 1024) {
+    message.warning('图标文件请控制在 256 KB 以内（推荐 64×64 ~ 256×256 的 PNG、SVG 或 WebP）')
+    return
+  }
+  const reader = new FileReader()
+  reader.onload = () => {
+    if (typeof reader.result === 'string') {
+      panelLogo.value = reader.result
+    }
+  }
+  reader.onerror = () => {
+    message.error('读取本地图标文件失败')
+  }
+  reader.readAsDataURL(file)
 }
 
 function randomizeEntry() {
@@ -179,6 +140,8 @@ async function savePanelSettings() {
 
   try {
     const res = await apiRequest<{
+      panel_name?: string
+      panel_logo?: string
       pending: PendingStateView
       gateway_reloaded: boolean
       new_entry: string
@@ -188,6 +151,8 @@ async function savePanelSettings() {
     }>('/settings/panel', {
       method: 'POST',
       body: JSON.stringify({
+        panel_name: (panelName.value || '').trim(),
+        panel_logo: (panelLogo.value || '').trim(),
         listen: listen.value.trim(),
         port: port.value,
         entry: entry.value.trim(),
@@ -202,6 +167,12 @@ async function savePanelSettings() {
       })
     })
 
+    const effectiveName = res.panel_name || (panelName.value || '').trim() || 'ZeroPanel'
+    const effectiveLogo = res.panel_logo !== undefined ? res.panel_logo : (panelLogo.value || '').trim()
+    panelName.value = effectiveName
+    panelLogo.value = effectiveLogo
+    emit('panel-name-changed', effectiveName)
+    setCustomPanelLogo(effectiveLogo)
     emit('pending-updated', res.pending)
     if (!res.pending.active) {
       message.success('面板偏好设置已保存生效')
@@ -699,6 +670,45 @@ onMounted(() => {
         </n-alert>
 
         <n-form label-placement="left" label-width="150" style="max-width: 680px" @submit.prevent="savePanelSettings">
+          <n-form-item label="面板显示名称">
+            <n-input
+              v-model:value="panelName"
+              maxlength="40"
+              show-count
+              clearable
+              placeholder="留空默认显示 ZeroPanel（实时同步至侧边栏、登录页与浏览器标签标题）"
+            />
+          </n-form-item>
+
+          <n-form-item label="自定义面板图标">
+            <div style="display: flex; align-items: center; gap: 12px; width: 100%; flex-wrap: wrap">
+              <ZpLogo :size="38" :src="panelLogo" />
+              <input
+                ref="logoFileInputRef"
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/svg+xml,image/x-icon,image/gif,.svg,.png,.jpg,.jpeg,.webp,.ico"
+                style="display: none"
+                @change="onLogoFileSelected"
+              />
+              <n-button size="small" secondary @click="logoFileInputRef?.click()">
+                {{ panelLogo.startsWith('data:image/') ? '更换本地图片' : '上传本地图标' }}
+              </n-button>
+              <template v-if="panelLogo.startsWith('data:image/')">
+                <n-tag size="small" type="success" :bordered="false">已载入本地上传图标</n-tag>
+                <n-button size="small" quaternary @click="panelLogo = ''">恢复默认图标</n-button>
+              </template>
+              <template v-else>
+                <n-input
+                  v-model:value="panelLogo"
+                  size="small"
+                  clearable
+                  placeholder="或输入 https:// 图标图片链接（≤256KB，支持 PNG / SVG / WebP / ICO）"
+                  style="flex: 1; min-width: 220px"
+                />
+              </template>
+            </div>
+          </n-form-item>
+
           <n-form-item label="监听地址">
             <n-input v-model:value="listen" placeholder="0.0.0.0" :disabled="safeMode" />
           </n-form-item>
@@ -763,84 +773,6 @@ onMounted(() => {
             <n-button type="primary" :loading="savingSettings" attr-type="submit">应用设置</n-button>
           </n-space>
         </n-form>
-      </n-tab-pane>
-
-      <n-tab-pane name="account" tab="管理员账号与密码">
-        <div style="max-width: 680px; padding: 4px 0">
-          <div style="margin-bottom: 14px">
-            <div style="font-size: 14px; font-weight: 600; color: var(--zp-text-primary)">管理员登录账号</div>
-            <div style="font-size: 12.5px; color: var(--zp-text-muted); margin-top: 2px">
-              用于本地登录与安全审计身份归属；修改后实时生效且不会中断当前会话。
-            </div>
-          </div>
-
-          <n-form label-placement="left" label-width="150" @submit.prevent="saveAdminUsername">
-            <n-form-item label="管理员用户名">
-              <div style="width: 100%">
-                <n-space align="center">
-                  <n-input
-                    v-model:value="accountUsername"
-                    placeholder="请输入 3–32 位字母/数字/下划线"
-                    style="width: 280px"
-                  />
-                  <n-button
-                    type="primary"
-                    :disabled="accountUsername.trim() === (props.currentUsername || '')"
-                    :loading="savingAccountUsername"
-                    attr-type="submit"
-                  >
-                    保存用户名
-                  </n-button>
-                </n-space>
-                <div style="margin-top: 6px; font-size: 12px; color: var(--zp-text-muted)">
-                  支持 3–32 位字母、数字或下划线；若遗忘账号名可在服务器执行 <code>sudo zp info</code> 查看。
-                </div>
-              </div>
-            </n-form-item>
-          </n-form>
-
-          <div style="border-top: 1px solid var(--zp-border); margin: 18px 0 22px"></div>
-
-          <div style="margin-bottom: 14px">
-            <div style="font-size: 14px; font-weight: 600; color: var(--zp-text-primary)">修改登录密码</div>
-            <div style="font-size: 12.5px; color: var(--zp-text-muted); margin-top: 2px">
-              采用 Argon2id 内存硬化算法存储；更新成功后将自动清理旧会话并跳转重新登录。
-            </div>
-          </div>
-
-          <n-form label-placement="left" label-width="150" @submit.prevent="saveAdminPassword">
-            <n-form-item label="当前登录密码">
-              <n-input
-                v-model:value="accountCurrentPwd"
-                type="password"
-                show-password-on="click"
-                placeholder="请输入当前管理员密码"
-                style="width: 340px; max-width: 100%"
-              />
-            </n-form-item>
-            <n-form-item label="新登录密码">
-              <n-input
-                v-model:value="accountNewPwd"
-                type="password"
-                show-password-on="click"
-                placeholder="至少 8 位，建议包含大小写字母与数字"
-                style="width: 340px; max-width: 100%"
-              />
-            </n-form-item>
-            <n-form-item label="确认新密码">
-              <n-input
-                v-model:value="accountConfirmPwd"
-                type="password"
-                show-password-on="click"
-                placeholder="请再次输入新密码"
-                style="width: 340px; max-width: 100%"
-              />
-            </n-form-item>
-            <div style="padding-left: 150px">
-              <n-button type="primary" :loading="savingAccountPwd" attr-type="submit">更新登录密码</n-button>
-            </div>
-          </n-form>
-        </div>
       </n-tab-pane>
 
       <n-tab-pane name="2fa" tab="双因素认证 (2FA)">

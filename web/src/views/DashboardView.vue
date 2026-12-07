@@ -22,6 +22,7 @@ import {
   NSelect,
   NAlert,
   NBadge,
+  NPopover,
   NDrawer,
   NDrawerContent,
   useMessage,
@@ -62,6 +63,7 @@ import AppsDatabasesView from './AppsDatabasesView.vue'
 import DockerView from './DockerView.vue'
 import NodesView from './NodesView.vue'
 import NotificationsView from './NotificationsView.vue'
+import ProfileView from './ProfileView.vue'
 
 type TabKey =
   | 'overview'
@@ -81,11 +83,13 @@ type TabKey =
   | 'nodes'
   | 'notifications'
   | 'settings'
+  | 'profile'
   | 'audit'
 
 const props = defineProps<{
   user: UserInfo
   dark: boolean
+  panelName?: string
   initialPending: PendingStateView
 }>()
 
@@ -94,6 +98,7 @@ const emit = defineEmits<{
   (e: 'logged-out'): void
   (e: 'totp-changed', enabled: boolean): void
   (e: 'username-changed', username: string): void
+  (e: 'panel-name-changed', name: string): void
 }>()
 
 const message = useMessage()
@@ -451,11 +456,26 @@ function goNotifyCenter() {
   stopMonitorWS()
 }
 
-function goAccountSettings() {
-  settingsSubTab.value = 'account'
+const showUserMenu = ref(false)
+const userAvatarInitial = computed(() => (props.user.username || 'A').slice(0, 1).toUpperCase())
+
+function goProfile() {
+  showUserMenu.value = false
+  activeTab.value = 'profile'
+  stopMonitorWS()
+}
+
+function goSecuritySubTab(subTab: '2fa' | 'sessions') {
+  showUserMenu.value = false
+  settingsSubTab.value = subTab
   settingsSubTabSeq.value += 1
   activeTab.value = 'settings'
   stopMonitorWS()
+}
+
+function onClickLogout() {
+  showUserMenu.value = false
+  handleLogout()
 }
 
 let monitorWS: WebSocket | null = null
@@ -810,7 +830,7 @@ onUnmounted(() => {
           <ZpLogo :size="34" />
           <template v-if="!siderCollapsed">
             <div class="sider-brand-meta">
-              <span class="sider-name">ZeroPanel</span>
+              <span class="sider-name" :title="props.panelName || 'ZeroPanel'">{{ props.panelName || 'ZeroPanel' }}</span>
               <span class="sider-ver">v{{ overview?.panel.version || '0.1.0' }}</span>
             </div>
             <n-tag
@@ -917,15 +937,71 @@ onUnmounted(() => {
             {{ props.dark ? '浅色' : '深色' }}
           </n-button>
 
-          <n-button secondary size="small" title="前往管理员账号与密码设置" @click="goAccountSettings">
-            <template #icon><ZpIcon name="key" :size="14" /></template>
-            {{ props.user.username }}
-          </n-button>
+          <n-popover
+            v-model:show="showUserMenu"
+            trigger="click"
+            placement="bottom-end"
+            :show-arrow="false"
+            raw
+          >
+            <template #trigger>
+              <button
+                type="button"
+                class="user-menu-trigger"
+                :class="{ 'is-open': showUserMenu, 'is-active': activeTab === 'profile' }"
+              >
+                <span class="user-trigger-avatar">{{ userAvatarInitial }}</span>
+                <span class="user-trigger-name">{{ props.user.username }}</span>
+                <span class="user-trigger-chevron" :class="{ 'is-open': showUserMenu }">
+                  <ZpIcon name="chevron-down" :size="13" />
+                </span>
+              </button>
+            </template>
 
-          <n-button tertiary type="error" size="small" @click="handleLogout">
-            <template #icon><ZpIcon name="logout" :size="15" /></template>
-            退出
-          </n-button>
+            <div class="user-dropdown-panel">
+              <div class="user-dropdown-head">
+                <span class="user-dropdown-avatar">{{ userAvatarInitial }}</span>
+                <div class="user-dropdown-meta">
+                  <span class="user-dropdown-name">{{ props.user.username }}</span>
+                  <span class="user-dropdown-role">
+                    管理员 · {{ props.user.totp_enabled ? '2FA 已开启' : '本地认证' }}
+                  </span>
+                </div>
+              </div>
+
+              <div class="user-dropdown-divider"></div>
+
+              <button
+                type="button"
+                class="user-dropdown-item"
+                :class="{ 'is-current': activeTab === 'profile' }"
+                @click="goProfile"
+              >
+                <ZpIcon name="user" :size="15" />
+                <span>个人中心</span>
+              </button>
+
+              <button
+                type="button"
+                class="user-dropdown-item"
+                @click="goSecuritySubTab('2fa')"
+              >
+                <ZpIcon name="shield" :size="15" />
+                <span>双因素与会话</span>
+              </button>
+
+              <div class="user-dropdown-divider"></div>
+
+              <button
+                type="button"
+                class="user-dropdown-item is-danger"
+                @click="onClickLogout"
+              >
+                <ZpIcon name="logout" :size="15" />
+                <span>退出登录</span>
+              </button>
+            </div>
+          </n-popover>
         </div>
       </n-layout-header>
 
@@ -982,12 +1058,12 @@ onUnmounted(() => {
                 </n-card>
               </n-gi>
 
-              <!-- KPI 2: Memory -->
+              <!-- KPI 2: Memory & Swap -->
               <n-gi>
                 <n-card size="small" class="kpi-card">
                   <div class="kpi-top">
                     <div>
-                      <div class="kpi-label">物理内存占用</div>
+                      <div class="kpi-label">物理内存与 Swap</div>
                       <div class="kpi-value zp-tabular">{{ (overview?.mem_percent || 0).toFixed(1) }}<small>%</small></div>
                     </div>
                     <div class="zp-stat-icon is-sky">
@@ -1003,8 +1079,15 @@ onUnmounted(() => {
                     :percentage="Number((overview?.mem_percent || 0).toFixed(1))"
                   />
                   <div class="kpi-foot zp-tabular">
-                    <span>已用 / 总计</span>
+                    <span>物理内存</span>
                     <strong>{{ formatBytes(overview?.mem_used || 0) }} / {{ formatBytes(overview?.mem_total || 0) }}</strong>
+                  </div>
+                  <div class="kpi-foot is-sub zp-tabular">
+                    <span>Swap 交换区</span>
+                    <strong v-if="(overview?.swap_total || 0) > 0">
+                      {{ formatBytes(overview?.swap_used || 0) }} / {{ formatBytes(overview?.swap_total || 0) }} ({{ (overview?.swap_percent || 0).toFixed(1) }}%)
+                    </strong>
+                    <span v-else class="kpi-muted">未启用</span>
                   </div>
                 </n-card>
               </n-gi>
@@ -1368,15 +1451,22 @@ onUnmounted(() => {
             <NotificationsView @unread-changed="(c) => (unreadNotifyCount = c)" />
           </template>
 
+          <template v-else-if="activeTab === 'profile'">
+            <ProfileView
+              :user="props.user"
+              @username-changed="(name) => emit('username-changed', name)"
+              @logged-out="emit('logged-out')"
+              @open-security-tab="goSecuritySubTab"
+            />
+          </template>
+
           <template v-else-if="activeTab === 'settings'">
             <SettingsView
-              :current-username="props.user.username"
               :target-sub-tab="settingsSubTab"
               :sub-tab-seq="settingsSubTabSeq"
               @pending-updated="onPendingUpdated"
               @totp-changed="(enabled) => emit('totp-changed', enabled)"
-              @username-changed="(name) => emit('username-changed', name)"
-              @logged-out="emit('logged-out')"
+              @panel-name-changed="(name) => emit('panel-name-changed', name)"
             />
           </template>
 
@@ -1577,6 +1667,7 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   line-height: 1.15;
+  min-width: 0;
 }
 
 .sider-name {
@@ -1584,6 +1675,10 @@ onUnmounted(() => {
   font-size: 15.5px;
   letter-spacing: -0.02em;
   color: var(--zp-text-primary);
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .sider-ver {
@@ -1804,6 +1899,165 @@ onUnmounted(() => {
   gap: 8px;
 }
 
+.user-menu-trigger {
+  height: 30px;
+  padding: 0 9px 0 5px;
+  border-radius: 9px;
+  border: 1px solid var(--zp-border-strong);
+  background: var(--zp-bg-elevated);
+  color: var(--zp-text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.user-menu-trigger:hover,
+.user-menu-trigger.is-open,
+.user-menu-trigger.is-active {
+  border-color: var(--zp-accent);
+  background: var(--zp-bg-surface);
+}
+
+.user-menu-trigger.is-open {
+  box-shadow: 0 0 0 2px var(--zp-accent-soft);
+}
+
+.user-trigger-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 55%, #0ea5e9 100%);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.user-trigger-name {
+  font-size: 13px;
+  font-weight: 600;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-trigger-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--zp-text-muted);
+  transition: transform 0.18s ease, color 0.15s ease;
+}
+
+.user-trigger-chevron.is-open {
+  transform: rotate(180deg);
+  color: var(--zp-accent);
+}
+
+.user-dropdown-panel {
+  min-width: 214px;
+  margin-top: 6px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--zp-bg-surface);
+  border: 1px solid var(--zp-border-strong);
+  box-shadow: var(--zp-shadow-md);
+}
+
+.user-dropdown-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+}
+
+.user-dropdown-avatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #4f46e5 0%, #6366f1 55%, #0ea5e9 100%);
+  color: #fff;
+  font-size: 14.5px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.user-dropdown-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 2px;
+}
+
+.user-dropdown-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--zp-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-dropdown-role {
+  font-size: 11.5px;
+  color: var(--zp-text-muted);
+}
+
+.user-dropdown-divider {
+  height: 1px;
+  margin: 5px 4px;
+  background: var(--zp-border);
+}
+
+.user-dropdown-item {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--zp-text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.user-dropdown-item:hover {
+  background: var(--zp-bg-elevated);
+  color: var(--zp-accent);
+}
+
+.user-dropdown-item.is-current {
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+  font-weight: 600;
+}
+
+.user-dropdown-item.is-danger {
+  color: var(--zp-rose);
+}
+
+.user-dropdown-item.is-danger:hover {
+  background: var(--zp-rose-soft);
+  color: var(--zp-rose);
+}
+
 .shell-content {
   flex: 1;
   min-height: 0;
@@ -1869,6 +2123,17 @@ onUnmounted(() => {
 .kpi-foot strong {
   color: var(--zp-text-primary);
   font-weight: 600;
+}
+
+.kpi-foot.is-sub {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dashed var(--zp-border);
+}
+
+.kpi-muted {
+  color: var(--zp-text-muted);
+  font-weight: 500;
 }
 
 .net-rates {

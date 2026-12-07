@@ -9,6 +9,8 @@ export interface PublicAuthProviders {
   oidc_enabled: boolean
   provider_name: string
   auto_redirect: boolean
+  panel_name?: string
+  panel_logo?: string
 }
 
 export interface OIDCAdminConfig {
@@ -49,6 +51,8 @@ export interface MeResponse {
   reverified: boolean
   node_role: string
   version: string
+  panel_name?: string
+  panel_logo?: string
   pending: PendingStateView
 }
 
@@ -69,6 +73,9 @@ export interface OverviewResponse {
   mem_total: number
   mem_used: number
   mem_percent: number
+  swap_total?: number
+  swap_used?: number
+  swap_percent?: number
   disk_total: number
   disk_used: number
   disk_percent: number
@@ -126,6 +133,8 @@ export interface APIKeyItem {
 }
 
 export interface PanelSettings {
+  panel_name?: string
+  panel_logo?: string
   listen: string
   port: number
   entry: string

@@ -1681,6 +1681,11 @@ config:
 func TestM9MultiServerEnrollYamuxTunnelForwardingWSAndRevoke(t *testing.T) {
 	master := setupTestHarness(t, 5*time.Second)
 	agent := setupTestHarness(t, 5*time.Second)
+	// Ensure Agent has its own distinct initial standalone entry so we can verify Master's entry never leaks into Agent's config.toml
+	agent.cfg.Server.Entry = "/agentlocal11"
+	if err := agent.cfg.Save(agent.cfgPath); err != nil {
+		t.Fatal(err)
+	}
 
 	masterEntryURL := master.ts.URL + master.cfg.Server.Entry
 	masterAPI := masterEntryURL + "/api/v1"
@@ -1737,10 +1742,44 @@ func TestM9MultiServerEnrollYamuxTunnelForwardingWSAndRevoke(t *testing.T) {
 		t.Fatalf("create join token failed: %d (%v)", tokResp.StatusCode, tokData)
 	}
 	joinToken := tokData["token"].(string)
+	issuedMasterURL := tokData["master_url"].(string)
+	if issuedMasterURL != master.ts.URL || strings.Contains(tokData["join_command"].(string), master.cfg.Server.Entry) {
+		t.Fatalf("expected join token output to strip admin safety entry %q, got master_url=%q cmd=%q",
+			master.cfg.Server.Entry, issuedMasterURL, tokData["join_command"])
+	}
 
-	// 2. Enroll Agent via `node.JoinMaster` (CSR -> CA-signed client cert + Master Ed25519 pubkey)
+	// 1b. Verify stealth anti-fingerprinting on entryless Agent endpoints:
+	//     Probes without valid CA-signed proof or active 15m join token MUST receive bare 404 (0 bytes, no X-Frame-Options)
+	assertBare404 := func(req *http.Request, label string) {
+		t.Helper()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s probe failed: %v", label, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound || len(b) != 0 || resp.Header.Get("X-Frame-Options") != "" {
+			t.Fatalf("%s leaked fingerprint: status=%d len=%d headers=%v body=%q", label, resp.StatusCode, len(b), resp.Header, string(b))
+		}
+	}
+
+	probeTun1, _ := http.NewRequest("GET", master.ts.URL+"/_tunnel/ws", nil)
+	assertBare404(probeTun1, "bare /_tunnel/ws")
+
+	probeTun2, _ := http.NewRequest("GET", master.ts.URL+"/_tunnel/ws", nil)
+	probeTun2.Header.Set(node.HeaderTunnelNodeID, "node-fake")
+	probeTun2.Header.Set(node.HeaderTunnelCertB64, "ZmFrZQ==")
+	probeTun2.Header.Set(node.HeaderTunnelProof, "12345.deadbeef.sig")
+	assertBare404(probeTun2, "forged-header /_tunnel/ws")
+
+	probeEnroll, _ := http.NewRequest("POST", master.ts.URL+"/api/v1/nodes/enroll", strings.NewReader(`{"token":"guessed-wrong","csr_pem":"fake"}`))
+	probeEnroll.Header.Set("Content-Type", "application/json")
+	probeEnroll.Header.Set(node.HeaderEnrollToken, "guessed-wrong")
+	assertBare404(probeEnroll, "forged-token /api/v1/nodes/enroll")
+
+	// 2. Enroll Agent via `node.JoinMaster` using entryless Master origin URL (`http://127.0.0.1:PORT`)
 	plat := platform.Detect(slog.New(slog.NewTextHandler(io.Discard, nil)))
-	enrollRes, err := node.JoinMaster(context.Background(), agent.cfgPath, masterEntryURL, joinToken, true, plat, nil)
+	enrollRes, err := node.JoinMaster(context.Background(), agent.cfgPath, issuedMasterURL, joinToken, true, plat, nil)
 	if err != nil {
 		t.Fatalf("node.JoinMaster failed: %v", err)
 	}
@@ -1749,15 +1788,19 @@ func TestM9MultiServerEnrollYamuxTunnelForwardingWSAndRevoke(t *testing.T) {
 		t.Fatalf("unexpected assigned nodeID: %q", nodeID)
 	}
 
-	// Single-use token MUST reject reuse!
-	if _, err := node.JoinMaster(context.Background(), agent.cfgPath, masterEntryURL, joinToken, true, plat, nil); err == nil {
+	// Single-use token MUST reject reuse (and return bare 404 on stealth route)!
+	if _, err := node.JoinMaster(context.Background(), agent.cfgPath, issuedMasterURL, joinToken, true, plat, nil); err == nil {
 		t.Fatal("expected single-use join token to reject second enrollment attempt")
 	}
 
-	// Load updated Agent config & configure Agent Core's TokenVerifier with Master's identity pubkey
+	// Load updated Agent config: verify admin safety entry was NEVER persisted on Agent disk!
+	rawAgentToml, _ := os.ReadFile(agent.cfgPath)
+	if strings.Contains(string(rawAgentToml), master.cfg.Server.Entry) {
+		t.Fatalf("agent config.toml must not contain Master admin safety entry %q:\n%s", master.cfg.Server.Entry, string(rawAgentToml))
+	}
 	agentCfg, err := config.Load(agent.cfgPath)
-	if err != nil || agentCfg.Node.Role != "agent" {
-		t.Fatalf("expected agent config role=agent, err=%v role=%v", err, agentCfg.Node.Role)
+	if err != nil || agentCfg.Node.Role != "agent" || agentCfg.Node.MasterURL != master.ts.URL {
+		t.Fatalf("expected agent config role=agent master_url=%q, err=%v cfg=%+v", master.ts.URL, err, agentCfg.Node)
 	}
 	agent.verifier.SetMasterTrust(node.LoadSavedMasterIdentityPub(agentCfg), nodeID)
 

@@ -1,12 +1,28 @@
 <script setup lang="ts">
+import { ref, computed, watch } from 'vue'
+import { customPanelLogo } from '../brand'
+
 const props = withDefaults(
   defineProps<{
     size?: number
+    src?: string
   }>(),
   {
     size: 34
   }
 )
+
+const effectiveSrc = computed(() => {
+  if (props.src !== undefined) {
+    return props.src.trim()
+  }
+  return customPanelLogo.value
+})
+
+const imgFailed = ref(false)
+watch(effectiveSrc, () => {
+  imgFailed.value = false
+})
 
 const uid = Math.random().toString(36).slice(2, 8)
 const bgId = `zp-bg-${uid}`
@@ -16,7 +32,22 @@ const zId = `zp-z-${uid}`
 </script>
 
 <template>
+  <img
+    v-if="effectiveSrc && !imgFailed"
+    :src="effectiveSrc"
+    :width="props.size"
+    :height="props.size"
+    :style="{
+      width: `${props.size}px`,
+      height: `${props.size}px`,
+      borderRadius: `${Math.round(props.size * 0.24)}px`
+    }"
+    class="zp-brand-logo-img"
+    alt="Panel Logo"
+    @error="imgFailed = true"
+  />
   <svg
+    v-else
     xmlns="http://www.w3.org/2000/svg"
     :width="props.size"
     :height="props.size"
@@ -93,5 +124,11 @@ const zId = `zp-z-${uid}`
   display: inline-block;
   flex-shrink: 0;
   filter: drop-shadow(0 4px 12px rgba(79, 70, 229, 0.26));
+}
+
+.zp-brand-logo-img {
+  display: inline-block;
+  flex-shrink: 0;
+  object-fit: contain;
 }
 </style>

@@ -91,6 +91,8 @@ type PublicAuthProviders struct {
 	OIDCEnabled     bool   `json:"oidc_enabled"`
 	ProviderName    string `json:"provider_name"`
 	AutoRedirect    bool   `json:"auto_redirect"`
+	PanelName       string `json:"panel_name,omitempty"`
+	PanelLogo       string `json:"panel_logo,omitempty"`
 }
 
 type OIDCDiscoveryDoc struct {

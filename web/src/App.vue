@@ -11,6 +11,7 @@ import {
   type UserInfo
 } from './api'
 import { lightThemeOverrides, darkThemeOverrides } from './theme'
+import { setCustomPanelLogo } from './brand'
 import LoginView from './views/LoginView.vue'
 import DashboardView from './views/DashboardView.vue'
 import ReverifyModal from './components/ReverifyModal.vue'
@@ -45,6 +46,19 @@ watch(
 const bootChecking = ref(true)
 const currentUser = ref<UserInfo | null>(null)
 const initialPending = ref<PendingStateView>({ active: false })
+const panelName = ref('ZeroPanel')
+
+watch(
+  panelName,
+  (val) => {
+    document.title = (val || '').trim() || 'ZeroPanel'
+  },
+  { immediate: true }
+)
+
+function onPanelNameChanged(nextName: string) {
+  panelName.value = (nextName || '').trim() || 'ZeroPanel'
+}
 
 // Global step-up secondary verification modal state
 const showReverify = ref(false)
@@ -73,6 +87,10 @@ async function checkSession() {
     setCSRFToken(me.csrf_token)
     currentUser.value = me.user
     initialPending.value = me.pending || { active: false }
+    if (me.panel_name) {
+      panelName.value = me.panel_name
+    }
+    setCustomPanelLogo(me.panel_logo)
     if (router.currentRoute.value.path === '/login') {
       await router.replace('/')
     }
@@ -132,23 +150,27 @@ onUnmounted(() => {
       <div v-if="bootChecking" class="boot-loader">
         <ZpLogo :size="44" />
         <div class="boot-spinner"></div>
-        <span>正在连接 ZeroPanel 安全控制台...</span>
+        <span>正在连接 {{ panelName || 'ZeroPanel' }} 安全控制台...</span>
       </div>
       <DashboardView
         v-else-if="currentUser"
         :user="currentUser"
         :dark="isDark"
+        :panel-name="panelName"
         :initial-pending="initialPending"
         @toggle-theme="isDark = !isDark"
         @logged-out="onLoggedOut"
         @totp-changed="onTotpChanged"
         @username-changed="onUsernameChanged"
+        @panel-name-changed="onPanelNameChanged"
       />
       <LoginView
         v-else
         :dark="isDark"
+        :panel-name="panelName"
         @toggle-theme="isDark = !isDark"
         @logged-in="onLoggedIn"
+        @panel-name-changed="onPanelNameChanged"
       />
 
       <ReverifyModal

@@ -20,6 +20,7 @@ import {
   NDescriptions,
   NDescriptionsItem,
   NCheckbox,
+  NTooltip,
   useMessage,
   type DataTableColumns
 } from 'naive-ui'
@@ -43,7 +44,7 @@ import {
   type SiteConfigPreviewResponse
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
-import ZpIcon from '../components/ZpIcon.vue'
+import ZpIcon, { type ZpIconName } from '../components/ZpIcon.vue'
 import PathPickerModal from '../components/PathPickerModal.vue'
 
 const message = useMessage()
@@ -97,21 +98,57 @@ function watchTask(taskId: string, onDone?: () => void) {
 }
 
 type SiteCategory = 'static' | 'proxy' | 'php' | 'java' | 'python'
-type MainTabKey = 'php' | 'java' | 'python' | 'proxy' | 'static' | 'all' | 'certs' | 'dns'
+type WorkspaceTab = 'sites' | 'certs' | 'dns'
+type SiteFilterKey = 'all' | SiteCategory
 
-const siteTypeLabels: Record<SiteCategory, string> = {
-  php: 'PHP 站点',
-  java: 'Java 项目',
-  python: 'Python 项目',
-  proxy: '反向代理',
-  static: '纯静态网站'
+const siteTypeMeta: Record<
+  SiteCategory,
+  { label: string; short: string; desc: string; icon: ZpIconName; tagType: 'default' | 'success' | 'info' | 'warning' | 'primary' }
+> = {
+  php: {
+    label: 'PHP 动态网站',
+    short: 'PHP',
+    desc: 'WordPress / Laravel · 独立 FPM 隔离池',
+    icon: 'code',
+    tagType: 'success'
+  },
+  proxy: {
+    label: '反向代理',
+    short: '反向代理',
+    desc: 'Node.js / Go / Docker 容器端口映射',
+    icon: 'network',
+    tagType: 'primary'
+  },
+  static: {
+    label: '纯静态网站',
+    short: '纯静态',
+    desc: 'HTML / Vue / React SPA 高速直出',
+    icon: 'globe',
+    tagType: 'default'
+  },
+  java: {
+    label: 'Java 应用项目',
+    short: 'Java',
+    desc: 'Spring Boot / JAR · 原生守护服务',
+    icon: 'box',
+    tagType: 'warning'
+  },
+  python: {
+    label: 'Python 应用项目',
+    short: 'Python',
+    desc: 'FastAPI / Django / Flask + 独立 venv',
+    icon: 'terminal',
+    tagType: 'info'
+  }
 }
 
-// --- Sites & Runtime / Site Users State ---
-const activeMainTab = ref<MainTabKey>('php')
-const initialTabPicked = ref(false)
+const siteTypeOrder: SiteCategory[] = ['php', 'proxy', 'static', 'java', 'python']
+
+// --- Workspace & Filter State ---
+const activeWorkspace = ref<WorkspaceTab>('sites')
+const siteFilter = ref<SiteFilterKey>('all')
 const searchKeyword = ref('')
-const modalLockedType = ref(false)
+const certSearchKeyword = ref('')
 
 const sites = ref<SiteItem[]>([])
 const loadingSites = ref(false)
@@ -147,10 +184,31 @@ const tarballRtURL = ref('')
 const tarballRtSHA256 = ref('')
 const submittingRuntime = ref(false)
 
-function filterByKeyword(list: SiteItem[]): SiteItem[] {
+// --- Computed Counts & Filtered Lists ---
+const phpSites = computed(() => sites.value.filter((s) => s.site_type === 'php'))
+const javaSites = computed(() => sites.value.filter((s) => s.site_type === 'java'))
+const pythonSites = computed(() => sites.value.filter((s) => s.site_type === 'python'))
+const proxySites = computed(() => sites.value.filter((s) => s.site_type === 'proxy'))
+const staticSites = computed(() => sites.value.filter((s) => s.site_type === 'static'))
+
+const enabledSitesCount = computed(() => sites.value.filter((s) => s.enabled).length)
+const httpsSitesCount = computed(() => sites.value.filter((s) => s.cert_id > 0).length)
+
+const siteFilterOptions = computed<Array<{ key: SiteFilterKey; label: string; count: number }>>(() => [
+  { key: 'all', label: '全部站点', count: sites.value.length },
+  { key: 'php', label: 'PHP', count: phpSites.value.length },
+  { key: 'proxy', label: '反向代理', count: proxySites.value.length },
+  { key: 'static', label: '纯静态', count: staticSites.value.length },
+  { key: 'java', label: 'Java', count: javaSites.value.length },
+  { key: 'python', label: 'Python', count: pythonSites.value.length }
+])
+
+const displayedSites = computed(() => {
+  const base =
+    siteFilter.value === 'all' ? sites.value : sites.value.filter((s) => s.site_type === siteFilter.value)
   const kw = searchKeyword.value.trim().toLowerCase()
-  if (!kw) return list
-  return list.filter(
+  if (!kw) return base
+  return base.filter(
     (s) =>
       s.name.toLowerCase().includes(kw) ||
       (s.domains || []).some((d) => d.toLowerCase().includes(kw)) ||
@@ -158,35 +216,16 @@ function filterByKeyword(list: SiteItem[]): SiteItem[] {
       (s.proxy_upstream || '').toLowerCase().includes(kw) ||
       (s.app_entry || '').toLowerCase().includes(kw)
   )
-}
-
-const phpSites = computed(() => sites.value.filter((s) => s.site_type === 'php'))
-const javaSites = computed(() => sites.value.filter((s) => s.site_type === 'java'))
-const pythonSites = computed(() => sites.value.filter((s) => s.site_type === 'python'))
-const proxySites = computed(() => sites.value.filter((s) => s.site_type === 'proxy'))
-const staticSites = computed(() => sites.value.filter((s) => s.site_type === 'static'))
-
-const filteredPHPSites = computed(() => filterByKeyword(phpSites.value))
-const filteredJavaSites = computed(() => filterByKeyword(javaSites.value))
-const filteredPythonSites = computed(() => filterByKeyword(pythonSites.value))
-const filteredProxySites = computed(() => filterByKeyword(proxySites.value))
-const filteredStaticSites = computed(() => filterByKeyword(staticSites.value))
-const filteredAllSites = computed(() => filterByKeyword(sites.value))
+})
 
 const installedPHPList = computed(() => phpVersions.value.filter((v) => v.installed))
 
-const siteModalTitle = computed(() => {
-  if (editingSiteID.value) {
-    return `编辑${siteTypeLabels[siteType.value]}`
-  }
-  return modalLockedType.value ? `新建${siteTypeLabels[siteType.value]}` : '新建网站'
-})
-
+// --- Create / Edit Site State ---
 const showSiteModal = ref(false)
 const editingSiteID = ref<number | null>(null)
 const siteName = ref('')
 const siteDomainsText = ref('')
-const siteType = ref<'static' | 'proxy' | 'php' | 'java' | 'python'>('static')
+const siteType = ref<SiteCategory>('php')
 const siteRootDir = ref('')
 const siteUpstream = ref('http://127.0.0.1:3000')
 const sitePHPVersion = ref('8.3')
@@ -209,6 +248,11 @@ const siteIndexFiles = ref('index.html index.htm')
 const siteCustomConfig = ref('')
 const savingSite = ref(false)
 
+const siteModalTitle = computed(() =>
+  editingSiteID.value ? `编辑站点 · ${siteName.value || siteTypeMeta[siteType.value].short}` : '创建网站或托管项目'
+)
+
+// --- Config Preview & Direct Edit State ---
 const showPreviewModal = ref(false)
 const previewSiteID = ref<number | null>(null)
 const previewSiteName = ref('')
@@ -245,6 +289,31 @@ const fixingPerm = ref(false)
 const certs = ref<CertItem[]>([])
 const loadingCerts = ref(false)
 
+const certMapById = computed(() => {
+  const m = new Map<number, CertItem>()
+  for (const c of certs.value) {
+    m.set(c.id, c)
+  }
+  return m
+})
+
+const expiringSoonCertsCount = computed(() => certs.value.filter((c) => c.days_left <= 14).length)
+
+const filteredCerts = computed(() => {
+  const kw = certSearchKeyword.value.trim().toLowerCase()
+  if (!kw) return certs.value
+  return certs.value.filter(
+    (c) =>
+      c.name.toLowerCase().includes(kw) ||
+      (c.issuer || '').toLowerCase().includes(kw) ||
+      (c.domains || []).some((d) => d.toLowerCase().includes(kw))
+  )
+})
+
+function countBoundSitesForCert(certId: number): number {
+  return sites.value.filter((s) => s.cert_id === certId).length
+}
+
 const showACMEModal = ref(false)
 const acmeDomainsText = ref('')
 const acmeEmail = ref('')
@@ -263,116 +332,239 @@ const selfSignedDomains = ref('')
 // --- DNS Accounts State ---
 const dnsAccounts = ref<DNSAccountItem[]>([])
 const loadingDNS = ref(false)
+const showDNSModal = ref(false)
+const savingDNS = ref(false)
 const dnsName = ref('')
 const dnsProvider = ref<'cloudflare' | 'webhook'>('cloudflare')
 const dnsCFToken = ref('')
 const dnsWebhookURL = ref('')
 const dnsWebhookSecret = ref('')
 
-const colName: DataTableColumns<SiteItem>[number] = {
-  title: '名称',
-  key: 'name',
-  width: 150,
-  ellipsis: { tooltip: true }
-}
+// --- Unified Modern Site Table Columns ---
+const siteColumns = computed<DataTableColumns<SiteItem>>(() => [
+  {
+    title: '站点与绑定域名',
+    key: 'domains',
+    minWidth: 235,
+    render: (row) => {
+      const doms = row.domains || []
+      const primaryDom = doms[0] || row.name || '-'
+      const scheme = row.cert_id > 0 ? 'https' : 'http'
+      const href = primaryDom.includes('*') ? undefined : `${scheme}://${primaryDom}`
+      const extraDoms = doms.slice(1)
+      const showSubName = row.name && row.name !== primaryDom
+      const hasRawOverride = Boolean((row.raw_web_config || '').trim() || (row.raw_service_unit || '').trim())
 
-const colDomains: DataTableColumns<SiteItem>[number] = {
-  title: '绑定域名',
-  key: 'domains',
-  width: 210,
-  render: (row) =>
-    h(
-      NSpace,
-      { size: 4 },
-      {
-        default: () =>
-          (row.domains || []).map((d) =>
-            h(NTag, { size: 'small', bordered: false, type: 'info' }, { default: () => d })
-          )
+      return h('div', { class: 'site-cell-main' }, [
+        h('div', { class: 'site-cell-domain-row' }, [
+          href
+            ? h(
+                'a',
+                {
+                  href,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  class: 'site-primary-link',
+                  title: `在新标签页打开 ${href}`
+                },
+                primaryDom
+              )
+            : h('span', { class: 'site-primary-text' }, primaryDom),
+          extraDoms.length > 0
+            ? h(
+                NTooltip,
+                {},
+                {
+                  trigger: () =>
+                    h('span', { class: 'site-extra-count zp-tabular' }, `+${extraDoms.length}`),
+                  default: () => extraDoms.join(' · ')
+                }
+              )
+            : null,
+          hasRawOverride
+            ? h(
+                NTag,
+                { size: 'tiny', type: 'warning', bordered: false, round: true },
+                { default: () => '自定义接管' }
+              )
+            : null
+        ]),
+        showSubName || extraDoms.length > 0
+          ? h(
+              'div',
+              { class: 'site-cell-sub' },
+              showSubName
+                ? extraDoms.length > 0
+                  ? `${row.name} · ${extraDoms[0]}${extraDoms.length > 1 ? ' …' : ''}`
+                  : row.name
+                : extraDoms.join(', ')
+            )
+          : null
+      ])
+    }
+  },
+  {
+    title: '架构与运行环境',
+    key: 'arch',
+    width: 190,
+    render: (row) => {
+      let badgeText = siteTypeMeta[row.site_type]?.short || row.site_type
+      const tagType = siteTypeMeta[row.site_type]?.tagType || 'default'
+      let subDetail = ''
+
+      if (row.site_type === 'php') {
+        badgeText = `PHP ${row.php_version || '8.3'}`
+        subDetail = row.site_user ? `隔离池 · ${row.site_user}` : '独立 FPM 池'
+      } else if (row.site_type === 'java') {
+        const matched = javaRuntimes.value.find((j) => j.id === row.app_runtime || j.binary === row.app_runtime)
+        const verLabel = matched?.version ? `JDK ${matched.version}` : 'Java'
+        badgeText = `${verLabel} · :${row.app_port}`
+        subDetail = row.app_entry || 'app.jar'
+      } else if (row.site_type === 'python') {
+        badgeText = `${row.app_runtime || 'uvicorn'} · :${row.app_port}`
+        subDetail = row.app_entry || 'main:app'
+      } else if (row.site_type === 'proxy') {
+        badgeText = '反向代理'
+        subDetail = 'HTTP / WebSocket 转发'
+      } else {
+        badgeText = '纯静态'
+        subDetail = row.index_files ? row.index_files.split(/\s+/)[0] : 'index.html'
       }
-    )
-}
 
-const colSiteUser: DataTableColumns<SiteItem>[number] = {
-  title: '运行用户',
-  key: 'site_user',
-  width: 135,
-  ellipsis: { tooltip: true },
-  render: (row) =>
-    (row.site_type === 'php' || row.site_type === 'java' || row.site_type === 'python') && row.site_user
-      ? h('code', { style: 'font-size: 12px' }, row.site_user)
-      : h('span', { style: 'opacity: 0.45' }, '-')
-}
-
-const colHTTPS: DataTableColumns<SiteItem>[number] = {
-  title: 'HTTPS',
-  key: 'cert_id',
-  width: 110,
-  render: (row) =>
-    row.cert_id > 0
-      ? h(
-          NTag,
-          { size: 'small', type: 'success' },
-          { default: () => (row.force_https ? '强制 HTTPS' : '已启用 SSL') }
-        )
-      : h(NTag, { size: 'small', type: 'default' }, { default: () => '仅 HTTP' })
-}
-
-const colEnabled: DataTableColumns<SiteItem>[number] = {
-  title: '启用',
-  key: 'enabled',
-  width: 70,
-  render: (row) =>
-    h(NSwitch, {
-      size: 'small',
-      value: row.enabled,
-      onUpdateValue: (val: boolean) => toggleSite(row.id, val)
-    })
-}
-
-function makeActionsCol(width = 270): DataTableColumns<SiteItem>[number] {
-  return {
+      return h('div', { class: 'site-cell-stack' }, [
+        h('div', [h(NTag, { size: 'small', type: tagType, bordered: false }, { default: () => badgeText })]),
+        subDetail ? h('span', { class: 'site-cell-sub zp-mono' }, subDetail) : null
+      ])
+    }
+  },
+  {
+    title: '根目录 / 上游目标',
+    key: 'target',
+    minWidth: 215,
+    render: (row) => {
+      if (row.site_type === 'proxy') {
+        const up = row.proxy_upstream || '-'
+        return h('div', { class: 'site-target-box', title: up }, [
+          h('span', { class: 'site-target-arrow' }, '→'),
+          h('code', { class: 'site-target-code' }, up)
+        ])
+      }
+      const dir = row.root_dir || '-'
+      return h('div', { class: 'site-cell-stack', title: dir }, [
+        h('code', { class: 'site-target-code' }, dir),
+        row.site_user && row.site_type !== 'php'
+          ? h('span', { class: 'site-cell-sub' }, `运行账号 · ${row.site_user}`)
+          : null
+      ])
+    }
+  },
+  {
+    title: 'HTTPS / 证书',
+    key: 'cert_id',
+    width: 138,
+    render: (row) => {
+      if (row.cert_id > 0) {
+        const boundCert = certMapById.value.get(row.cert_id)
+        const daysLeft = boundCert?.days_left
+        const urgent = daysLeft !== undefined && daysLeft <= 14
+        return h('div', { class: 'site-cell-stack' }, [
+          h('div', [
+            h(
+              NTag,
+              {
+                size: 'small',
+                type: urgent ? 'warning' : 'success',
+                bordered: false
+              },
+              { default: () => (row.force_https ? '强制 HTTPS' : 'SSL 已开启') }
+            )
+          ]),
+          boundCert
+            ? h(
+                'span',
+                { class: ['site-cell-sub zp-tabular', urgent ? 'is-warn-text' : ''] },
+                daysLeft !== undefined ? `剩余 ${daysLeft} 天` : boundCert.name
+              )
+            : null
+        ])
+      }
+      return h(
+        NTooltip,
+        {},
+        {
+          trigger: () =>
+            h(
+              'span',
+              {
+                class: 'site-http-tag-wrap',
+                onClick: () => openEditSite(row)
+              },
+              [
+                h(
+                  NTag,
+                  { size: 'small', bordered: false, class: 'site-http-tag' },
+                  { default: () => '仅 HTTP' }
+                )
+              ]
+            ),
+          default: () => '点击配置并绑定 SSL 证书'
+        }
+      )
+    }
+  },
+  {
+    title: '状态',
+    key: 'enabled',
+    width: 74,
+    render: (row) =>
+      h(NSwitch, {
+        size: 'small',
+        value: row.enabled,
+        onUpdateValue: (val: boolean) => toggleSite(row.id, val)
+      })
+  },
+  {
     title: '操作',
     key: 'actions',
-    width,
+    width: 245,
     render: (row) =>
-      h(NSpace, { size: 4 }, () => [
+      h('div', { class: 'row-actions' }, [
+        h(
+          NButton,
+          { size: 'tiny', secondary: true, onClick: () => openEditSite(row) },
+          { default: () => '设置' }
+        ),
+        h(
+          NButton,
+          {
+            size: 'tiny',
+            secondary: true,
+            type: row.raw_web_config || row.raw_service_unit ? 'warning' : 'default',
+            onClick: () => openPreview(row)
+          },
+          { default: () => '配置' }
+        ),
         row.site_type === 'java' || row.site_type === 'python'
           ? h(
               NButton,
-              { size: 'tiny', type: 'info', secondary: true, onClick: () => openAppLogs(row) },
-              { default: () => '服务与日志' }
+              { size: 'tiny', quaternary: true, onClick: () => openAppLogs(row) },
+              { default: () => '日志' }
             )
           : null,
         row.site_type === 'python'
           ? h(
               NButton,
-              { size: 'tiny', type: 'primary', secondary: true, onClick: () => triggerBuildVenv(row) },
-              { default: () => '构建 venv' }
+              { size: 'tiny', quaternary: true, onClick: () => triggerBuildVenv(row) },
+              { default: () => '.venv' }
             )
           : null,
-        h(
-          NButton,
-          {
-            size: 'tiny',
-            type: row.raw_web_config || row.raw_service_unit ? 'warning' : 'default',
-            secondary: true,
-            onClick: () => openPreview(row)
-          },
-          { default: () => (row.raw_web_config || row.raw_service_unit ? '配置文件(已接管)' : '配置文件') }
-        ),
         row.site_type !== 'proxy'
           ? h(
               NButton,
-              { size: 'tiny', type: 'warning', secondary: true, onClick: () => openPermModal(row) },
-              { default: () => '权限修复' }
+              { size: 'tiny', quaternary: true, onClick: () => openPermModal(row) },
+              { default: () => '权限' }
             )
           : null,
-        h(
-          NButton,
-          { size: 'tiny', quaternary: true, onClick: () => openEditSite(row) },
-          { default: () => '编辑' }
-        ),
         h(
           NButton,
           { size: 'tiny', type: 'error', quaternary: true, onClick: () => deleteSite(row) },
@@ -380,187 +572,94 @@ function makeActionsCol(width = 270): DataTableColumns<SiteItem>[number] {
         )
       ])
   }
-}
+])
 
-const phpColumns: DataTableColumns<SiteItem> = [
-  colName,
-  colDomains,
+const certColumns = computed<DataTableColumns<CertItem>>(() => [
   {
-    title: 'PHP 版本',
-    key: 'php_version',
-    width: 105,
-    render: (row) => h(NTag, { size: 'small', type: 'success' }, { default: () => `PHP ${row.php_version}` })
-  },
-  colSiteUser,
-  { title: '网站根目录', key: 'root_dir', ellipsis: { tooltip: true } },
-  colHTTPS,
-  colEnabled,
-  makeActionsCol(260)
-]
-
-const javaColumns: DataTableColumns<SiteItem> = [
-  colName,
-  colDomains,
-  {
-    title: 'JDK / 监听端口',
-    key: 'java_runtime',
-    width: 175,
-    ellipsis: { tooltip: true },
+    title: '证书名称与覆盖域名',
+    key: 'name',
+    minWidth: 250,
     render: (row) => {
-      const matched = javaRuntimes.value.find((j) => j.id === row.app_runtime || j.binary === row.app_runtime)
-      const verTag = matched?.version ? `JDK ${matched.version}` : row.app_runtime || '默认 Java'
-      return h(
-        NTag,
-        { size: 'small', type: 'warning' },
-        { default: () => `${verTag} · :${row.app_port}` }
-      )
+      const doms = row.domains || []
+      return h('div', { class: 'site-cell-main' }, [
+        h('div', { class: 'site-cell-domain-row' }, [
+          h('strong', { class: 'cert-title-text' }, row.name || doms[0] || `#${row.id}`),
+          row.auto_renew && row.source === 'acme'
+            ? h(NTag, { size: 'tiny', type: 'success', bordered: false }, { default: () => '自动续期' })
+            : null
+        ]),
+        h(
+          'div',
+          { class: 'cert-domains-wrap' },
+          doms.map((d) => h('code', { class: 'cert-domain-chip' }, d))
+        )
+      ])
     }
   },
   {
-    title: 'JAR 入口',
-    key: 'app_entry',
-    width: 140,
-    ellipsis: { tooltip: true },
-    render: (row) => h('code', { style: 'font-size: 12px' }, row.app_entry || 'app.jar')
-  },
-  colSiteUser,
-  { title: '项目根目录', key: 'root_dir', ellipsis: { tooltip: true } },
-  colHTTPS,
-  colEnabled,
-  makeActionsCol(310)
-]
-
-const pythonColumns: DataTableColumns<SiteItem> = [
-  colName,
-  colDomains,
-  {
-    title: '运行模式 / 端口',
-    key: 'py_runtime',
-    width: 150,
-    render: (row) =>
-      h(
-        NTag,
-        { size: 'small', type: 'info' },
-        { default: () => `${row.app_runtime || 'uvicorn'} · :${row.app_port}` }
-      )
-  },
-  {
-    title: '启动入口',
-    key: 'app_entry',
-    width: 145,
-    ellipsis: { tooltip: true },
-    render: (row) => h('code', { style: 'font-size: 12px' }, row.app_entry || 'main:app')
-  },
-  colSiteUser,
-  { title: '项目根目录', key: 'root_dir', ellipsis: { tooltip: true } },
-  colHTTPS,
-  colEnabled,
-  makeActionsCol(365)
-]
-
-const proxyColumns: DataTableColumns<SiteItem> = [
-  colName,
-  colDomains,
-  {
-    title: '反向代理上游目标',
-    key: 'proxy_upstream',
-    ellipsis: { tooltip: true },
-    render: (row) => h('code', { style: 'font-size: 12px' }, row.proxy_upstream)
-  },
-  colHTTPS,
-  colEnabled,
-  makeActionsCol(195)
-]
-
-const staticColumns: DataTableColumns<SiteItem> = [
-  colName,
-  colDomains,
-  { title: '网站根目录', key: 'root_dir', ellipsis: { tooltip: true } },
-  { title: '默认首页', key: 'index_files', width: 170, ellipsis: { tooltip: true } },
-  colHTTPS,
-  colEnabled,
-  makeActionsCol(260)
-]
-
-const allSiteColumns: DataTableColumns<SiteItem> = [
-  colName,
-  colDomains,
-  {
-    title: '类型',
-    key: 'site_type',
-    width: 125,
-    render: (row) => {
-      if (row.site_type === 'php') {
-        return h(NTag, { size: 'small', type: 'success' }, { default: () => `PHP ${row.php_version}` })
-      }
-      if (row.site_type === 'java') {
-        return h(NTag, { size: 'small', type: 'warning' }, { default: () => `Java :${row.app_port}` })
-      }
-      if (row.site_type === 'python') {
-        return h(NTag, { size: 'small', type: 'info' }, { default: () => `Python :${row.app_port}` })
-      }
-      const label = row.site_type === 'proxy' ? '反向代理' : '静态站'
-      return h(NTag, { size: 'small' }, { default: () => label })
-    }
-  },
-  colSiteUser,
-  {
-    title: '根目录 / 上游目标',
-    key: 'target',
-    ellipsis: { tooltip: true },
-    render: (row) => {
-      if (row.site_type === 'proxy') return row.proxy_upstream
-      if (row.site_type === 'java' || row.site_type === 'python') {
-        return `${row.root_dir} (${row.app_entry || ''} -> 127.0.0.1:${row.app_port})`
-      }
-      return row.root_dir
-    }
-  },
-  colHTTPS,
-  colEnabled,
-  makeActionsCol(365)
-]
-
-const certColumns: DataTableColumns<CertItem> = [
-  { title: 'ID', key: 'id', width: 60 },
-  { title: '名称', key: 'name', width: 160 },
-  {
-    title: '覆盖域名',
-    key: 'domains',
-    render: (row) => (row.domains || []).join(', ')
-  },
-  {
-    title: '来源',
+    title: '签发来源与颁发机构',
     key: 'source',
-    width: 110,
+    width: 195,
     render: (row) => {
-      const map: Record<string, string> = { acme: 'ACME 自动', custom: '手动导入', 'self-signed': '自签测试' }
-      return h(NTag, { size: 'small', type: row.source === 'acme' ? 'success' : 'info' }, { default: () => map[row.source] || row.source })
+      const sourceMap: Record<string, { text: string; type: 'success' | 'info' | 'default' }> = {
+        acme: { text: 'ACME 自动签发', type: 'success' },
+        custom: { text: 'PEM 导入', type: 'info' },
+        'self-signed': { text: '自签测试证书', type: 'default' }
+      }
+      const meta = sourceMap[row.source] || { text: row.source, type: 'default' }
+      return h('div', { class: 'site-cell-stack' }, [
+        h('div', [h(NTag, { size: 'small', type: meta.type, bordered: false }, { default: () => meta.text })]),
+        h('span', { class: 'site-cell-sub' }, row.issuer || '-')
+      ])
     }
   },
-  { title: '颁发者', key: 'issuer', width: 160, ellipsis: { tooltip: true } },
   {
-    title: '有效期剩余',
+    title: '关联站点',
+    key: 'bound_sites',
+    width: 115,
+    render: (row) => {
+      const cnt = countBoundSitesForCert(row.id)
+      return cnt > 0
+        ? h(NTag, { size: 'small', type: 'primary', bordered: false }, { default: () => `${cnt} 个站点在用` })
+        : h('span', { class: 'site-cell-sub' }, '暂未绑定')
+    }
+  },
+  {
+    title: '有效期与剩余天数',
     key: 'days_left',
-    width: 140,
-    render: (row) =>
-      h(
-        NTag,
-        { size: 'small', type: row.days_left > 14 ? 'success' : 'warning' },
-        { default: () => `${row.days_left} 天` }
-      )
+    width: 195,
+    render: (row) => {
+      const days = row.days_left ?? 0
+      const pct = Math.max(4, Math.min(100, Math.round((days / 90) * 100)))
+      const color = days <= 7 ? 'var(--zp-rose)' : days <= 21 ? 'var(--zp-amber)' : 'var(--zp-emerald)'
+      const expDate = row.not_after ? new Date(row.not_after).toLocaleDateString() : ''
+      return h('div', { class: 'cert-expiry-cell zp-tabular' }, [
+        h('div', { class: 'cert-expiry-top' }, [
+          h('strong', { style: { color } }, days > 0 ? `剩余 ${days} 天` : '已过期'),
+          expDate ? h('span', { class: 'site-cell-sub' }, `至 ${expDate}`) : null
+        ]),
+        h(NProgress, {
+          type: 'line',
+          percentage: pct,
+          showIndicator: false,
+          height: 5,
+          borderRadius: 99,
+          color
+        })
+      ])
+    }
   },
   {
     title: '操作',
     key: 'actions',
-    width: 150,
+    width: 135,
     render: (row) =>
-      h(NSpace, { size: 4 }, () => [
+      h('div', { class: 'row-actions' }, [
         row.source === 'acme'
           ? h(
               NButton,
               { size: 'tiny', type: 'primary', secondary: true, onClick: () => renewCert(row.id) },
-              { default: () => '续期' }
+              { default: () => '立即续期' }
             )
           : null,
         h(
@@ -570,30 +669,124 @@ const certColumns: DataTableColumns<CertItem> = [
         )
       ])
   }
-]
+])
 
 const dnsColumns: DataTableColumns<DNSAccountItem> = [
-  { title: 'ID', key: 'id', width: 70 },
-  { title: '账户备注', key: 'name', width: 220 },
-  { title: 'DNS 服务商', key: 'provider', width: 160 },
   {
-    title: '创建时间',
+    title: '凭据备注名称',
+    key: 'name',
+    minWidth: 200,
+    render: (row) => h('strong', row.name)
+  },
+  {
+    title: 'DNS 服务商',
+    key: 'provider',
+    width: 170,
+    render: (row) =>
+      h(
+        NTag,
+        { size: 'small', type: row.provider === 'cloudflare' ? 'warning' : 'info', bordered: false },
+        { default: () => (row.provider === 'cloudflare' ? 'Cloudflare DNS API' : '通用 Webhook DNS') }
+      )
+  },
+  {
+    title: '存储安全保护',
+    key: 'encryption',
+    width: 170,
+    render: () =>
+      h(NTag, { size: 'small', type: 'success', bordered: false }, { default: () => 'AES-256-GCM 密封' })
+  },
+  {
+    title: '添加时间',
     key: 'created_at',
-    render: (row) => new Date(row.created_at).toLocaleString()
+    width: 185,
+    render: (row) => h('span', { class: 'site-cell-sub zp-tabular' }, new Date(row.created_at).toLocaleString())
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 95,
+    render: (row) =>
+      h(
+        NButton,
+        { size: 'tiny', type: 'error', quaternary: true, onClick: () => deleteDNSAccount(row.id) },
+        { default: () => '删除' }
+      )
+  }
+]
+
+const runtimeInventoryColumns: DataTableColumns<RuntimeInventoryItem> = [
+  {
+    title: '版本 / 名称',
+    key: 'version',
+    width: 185,
+    ellipsis: { tooltip: true },
+    render: (row) =>
+      h('div', [
+        h('strong', row.version || row.id),
+        row.installed
+          ? null
+          : h(NTag, { size: 'tiny', type: 'warning', style: 'margin-left: 6px' }, { default: () => '文件缺失' })
+      ])
+  },
+  {
+    title: '来源',
+    key: 'source',
+    width: 115,
+    render: (row) => {
+      const map: Record<string, { text: string; type: 'default' | 'success' | 'info' | 'warning' }> = {
+        system: { text: '系统自动发现', type: 'default' },
+        adoptium: { text: 'Temurin 官方', type: 'success' },
+        pkg: { text: '系统软件源', type: 'info' },
+        tarball: { text: '归档安装', type: 'info' },
+        custom: { text: '自定义绑定', type: 'warning' }
+      }
+      const meta = map[row.source] || { text: row.source, type: 'default' }
+      return h(NTag, { size: 'small', type: meta.type, bordered: false }, { default: () => meta.text })
+    }
+  },
+  {
+    title: '可执行文件路径',
+    key: 'binary',
+    ellipsis: { tooltip: true },
+    render: (row) => h('code', { style: 'font-size: 12px' }, row.binary)
+  },
+  {
+    title: '关联站点',
+    key: 'site_count',
+    width: 85,
+    render: (row) => `${row.site_count} 个`
   },
   {
     title: '操作',
     key: 'actions',
     width: 100,
     render: (row) =>
-      h(
-        NButton,
-        { size: 'tiny', type: 'error', secondary: true, onClick: () => deleteDNSAccount(row.id) },
-        { default: () => '删除' }
-      )
+      row.removable
+        ? h(
+            NButton,
+            {
+              size: 'tiny',
+              type: 'error',
+              quaternary: true,
+              disabled: row.site_count > 0,
+              onClick: () => removeManagedRuntime(row)
+            },
+            { default: () => (row.source === 'custom' ? '解绑' : '卸载') }
+          )
+        : h('span', { style: 'font-size: 12px; opacity: 0.45' }, '系统自带')
   }
 ]
 
+const currentRuntimeList = computed(() =>
+  runtimeMgrLang.value === 'java' ? javaRuntimes.value : pythonRuntimes.value
+)
+
+const currentOSPackages = computed(() =>
+  runtimeMgrLang.value === 'java' ? osJavaPackages.value : osPythonPackages.value
+)
+
+// --- Data Loaders ---
 async function loadWebServer() {
   try {
     const res = await apiRequest<{ active_engine: 'nginx' | 'caddy'; engines: WebEngineStatus[] }>(
@@ -606,6 +799,89 @@ async function loadWebServer() {
   }
 }
 
+async function loadSites() {
+  loadingSites.value = true
+  try {
+    const res = await apiRequest<{ active_engine: 'nginx' | 'caddy'; items: SiteItem[] }>('/nodes/local/sites')
+    activeEngine.value = res.active_engine || 'nginx'
+    sites.value = res.items || []
+  } catch (err: any) {
+    message.error(err?.message || '加载网站列表失败')
+  } finally {
+    loadingSites.value = false
+  }
+}
+
+async function loadCerts() {
+  loadingCerts.value = true
+  try {
+    const res = await apiRequest<{ items: CertItem[] }>('/nodes/local/certs')
+    certs.value = res.items || []
+  } catch (err: any) {
+    message.error(err?.message || '加载证书列表失败')
+  } finally {
+    loadingCerts.value = false
+  }
+}
+
+async function loadDNSAccounts() {
+  loadingDNS.value = true
+  try {
+    const res = await apiRequest<{ items: DNSAccountItem[] }>('/nodes/local/dns-accounts')
+    dnsAccounts.value = res.items || []
+  } catch (err: any) {
+    message.error(err?.message || '加载 DNS 账户失败')
+  } finally {
+    loadingDNS.value = false
+  }
+}
+
+async function loadPHPVersions() {
+  try {
+    const res = await apiRequest<PHPVersionListResponse>('/nodes/local/php/versions')
+    phpVersions.value = res.items || []
+  } catch {
+    // ignore
+  }
+}
+
+async function loadSiteUsers() {
+  try {
+    const res = await apiRequest<{ items: SiteUserItem[] }>('/nodes/local/site-users')
+    siteUsers.value = res.items || []
+  } catch {
+    // ignore
+  }
+}
+
+async function loadSiteRuntimes() {
+  try {
+    const res = await apiRequest<SiteRuntimesResponse>('/nodes/local/sites/runtimes')
+    javaRuntimes.value = res.java_runtimes || []
+    pythonRuntimes.value = res.python_runtimes || []
+    osJavaPackages.value = res.os_java_packages || []
+    osPythonPackages.value = res.os_python_packages || []
+    if (res.python_modes?.length) {
+      pythonModes.value = res.python_modes
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function refreshAllData() {
+  await Promise.all([
+    loadWebServer(),
+    loadSites(),
+    loadCerts(),
+    loadDNSAccounts(),
+    loadPHPVersions(),
+    loadSiteRuntimes(),
+    loadAllExternalConfigs()
+  ])
+}
+
+// --- Engine Switch & Install ---
 const showSwitchEngineModal = ref(false)
 const switchTargetEngine = ref<'nginx' | 'caddy'>('caddy')
 
@@ -688,153 +964,7 @@ async function installEngine(engine: 'nginx' | 'caddy', version = '') {
   }
 }
 
-async function loadSites() {
-  loadingSites.value = true
-  try {
-    const res = await apiRequest<{ active_engine: 'nginx' | 'caddy'; items: SiteItem[] }>('/nodes/local/sites')
-    activeEngine.value = res.active_engine || 'nginx'
-    sites.value = res.items || []
-    if (!initialTabPicked.value) {
-      initialTabPicked.value = true
-      if (sites.value.length > 0 && !sites.value.some((s) => s.site_type === 'php')) {
-        activeMainTab.value = sites.value[0].site_type
-      }
-    }
-  } catch (err: any) {
-    message.error(err?.message || '加载网站列表失败')
-  } finally {
-    loadingSites.value = false
-  }
-}
-
-const runtimeInventoryColumns: DataTableColumns<RuntimeInventoryItem> = [
-  {
-    title: '版本 / 名称',
-    key: 'version',
-    width: 185,
-    ellipsis: { tooltip: true },
-    render: (row) =>
-      h('div', [
-        h('strong', row.version || row.id),
-        row.installed
-          ? null
-          : h(NTag, { size: 'tiny', type: 'warning', style: 'margin-left: 6px' }, { default: () => '文件缺失' })
-      ])
-  },
-  {
-    title: '来源',
-    key: 'source',
-    width: 115,
-    render: (row) => {
-      const map: Record<string, { text: string; type: 'default' | 'success' | 'info' | 'warning' }> = {
-        system: { text: '系统自动发现', type: 'default' },
-        adoptium: { text: 'Temurin 官方', type: 'success' },
-        pkg: { text: '系统软件源', type: 'info' },
-        tarball: { text: '归档安装', type: 'info' },
-        custom: { text: '自定义绑定', type: 'warning' }
-      }
-      const meta = map[row.source] || { text: row.source, type: 'default' }
-      return h(NTag, { size: 'small', type: meta.type, bordered: false }, { default: () => meta.text })
-    }
-  },
-  {
-    title: '可执行文件路径',
-    key: 'binary',
-    ellipsis: { tooltip: true },
-    render: (row) => h('code', { style: 'font-size: 12px' }, row.binary)
-  },
-  {
-    title: '关联站点',
-    key: 'site_count',
-    width: 85,
-    render: (row) => `${row.site_count} 个`
-  },
-  {
-    title: '操作',
-    key: 'actions',
-    width: 100,
-    render: (row) =>
-      row.removable
-        ? h(
-            NButton,
-            {
-              size: 'tiny',
-              type: 'error',
-              quaternary: true,
-              disabled: row.site_count > 0,
-              onClick: () => removeManagedRuntime(row)
-            },
-            { default: () => (row.source === 'custom' ? '解绑' : '卸载') }
-          )
-        : h('span', { style: 'font-size: 12px; opacity: 0.45' }, '系统自带')
-  }
-]
-
-const currentRuntimeList = computed(() =>
-  runtimeMgrLang.value === 'java' ? javaRuntimes.value : pythonRuntimes.value
-)
-
-const currentOSPackages = computed(() =>
-  runtimeMgrLang.value === 'java' ? osJavaPackages.value : osPythonPackages.value
-)
-
-async function loadCerts() {
-  loadingCerts.value = true
-  try {
-    const res = await apiRequest<{ items: CertItem[] }>('/nodes/local/certs')
-    certs.value = res.items || []
-  } catch (err: any) {
-    message.error(err?.message || '加载证书列表失败')
-  } finally {
-    loadingCerts.value = false
-  }
-}
-
-async function loadDNSAccounts() {
-  loadingDNS.value = true
-  try {
-    const res = await apiRequest<{ items: DNSAccountItem[] }>('/nodes/local/dns-accounts')
-    dnsAccounts.value = res.items || []
-  } catch (err: any) {
-    message.error(err?.message || '加载 DNS 账户失败')
-  } finally {
-    loadingDNS.value = false
-  }
-}
-
-async function loadPHPVersions() {
-  try {
-    const res = await apiRequest<PHPVersionListResponse>('/nodes/local/php/versions')
-    phpVersions.value = res.items || []
-  } catch {
-    // ignore
-  }
-}
-
-async function loadSiteUsers() {
-  try {
-    const res = await apiRequest<{ items: SiteUserItem[] }>('/nodes/local/site-users')
-    siteUsers.value = res.items || []
-  } catch {
-    // ignore
-  }
-}
-
-async function loadSiteRuntimes() {
-  try {
-    const res = await apiRequest<SiteRuntimesResponse>('/nodes/local/sites/runtimes')
-    javaRuntimes.value = res.java_runtimes || []
-    pythonRuntimes.value = res.python_runtimes || []
-    osJavaPackages.value = res.os_java_packages || []
-    osPythonPackages.value = res.os_python_packages || []
-    if (res.python_modes?.length) {
-      pythonModes.value = res.python_modes
-    }
-  } catch {
-    // ignore
-  }
-}
-
+// --- Runtime Manager ---
 async function openRuntimeManager(lang: 'java' | 'python') {
   runtimeMgrLang.value = lang
   runtimeAddTab.value = lang === 'java' ? 'adoptium' : osPythonPackages.value.length > 0 ? 'pkg' : 'custom'
@@ -1012,7 +1142,6 @@ function onPathPicked(selected: string) {
     customRtPath.value = selected
     return
   }
-  // For JAR / Python entry file: convert to relative path under siteRootDir, or auto-fill siteRootDir if empty/outside
   const cleanRoot = siteRootDir.value.trim().replace(/\/+$/, '')
   if (cleanRoot && selected.startsWith(cleanRoot + '/')) {
     siteAppEntry.value = selected.slice(cleanRoot.length + 1)
@@ -1025,7 +1154,7 @@ function onPathPicked(selected: string) {
   }
 }
 
-function onSiteTypeChange(val: 'static' | 'proxy' | 'php' | 'java' | 'python') {
+function onSiteTypeChange(val: SiteCategory) {
   siteType.value = val
   if (val === 'php') {
     if (!siteIndexFiles.value.includes('index.php')) {
@@ -1074,7 +1203,6 @@ function onPythonModeChange(mode: string) {
 async function openCreateSite(presetType?: SiteCategory) {
   await Promise.all([loadCerts(), loadPHPVersions(), loadSiteUsers(), loadSiteRuntimes()])
   editingSiteID.value = null
-  modalLockedType.value = Boolean(presetType)
   siteName.value = ''
   siteDomainsText.value = ''
   siteRootDir.value = ''
@@ -1093,19 +1221,20 @@ async function openCreateSite(presetType?: SiteCategory) {
   siteAppEnv.value = ''
   siteInitPythonVenv.value = true
   siteCertID.value = 0
-  siteForceHTTPS.value = false
+  siteForceHTTPS.value = true
   siteHTTP2.value = true
   siteGzip.value = true
   siteIndexFiles.value = 'index.html index.htm'
   siteCustomConfig.value = ''
-  onSiteTypeChange(presetType || 'php')
+  const defaultType: SiteCategory =
+    presetType || (siteFilter.value !== 'all' ? siteFilter.value : firstInstalled ? 'php' : 'proxy')
+  onSiteTypeChange(defaultType)
   showSiteModal.value = true
 }
 
 async function openEditSite(row: SiteItem) {
   await Promise.all([loadCerts(), loadPHPVersions(), loadSiteUsers(), loadSiteRuntimes()])
   editingSiteID.value = row.id
-  modalLockedType.value = false
   siteName.value = row.name
   siteDomainsText.value = (row.domains || []).join('\n')
   siteType.value = row.site_type
@@ -1184,8 +1313,9 @@ async function submitSite() {
         body: JSON.stringify(payload)
       })
       message.success('网站已创建并生效')
-      if (activeMainTab.value !== 'all') {
-        activeMainTab.value = siteType.value
+      activeWorkspace.value = 'sites'
+      if (siteFilter.value !== 'all' && siteFilter.value !== siteType.value) {
+        siteFilter.value = 'all'
       }
       if (res.venv_task_id) {
         watchTask(res.venv_task_id, () => loadSites())
@@ -1387,7 +1517,7 @@ async function deleteSite(row: SiteItem) {
   }
 }
 
-// --- Certificate Actions ---
+// --- Certificate & DNS Actions ---
 async function submitSelfSigned() {
   try {
     await apiRequest('/nodes/local/certs/self-signed', {
@@ -1466,10 +1596,15 @@ async function deleteCert(id: number) {
 }
 
 async function createDNSAccount() {
+  if (!dnsName.value.trim()) {
+    message.warning('请填写凭据备注名称')
+    return
+  }
   const creds: Record<string, string> =
     dnsProvider.value === 'cloudflare'
       ? { api_token: dnsCFToken.value.trim() }
       : { endpoint: dnsWebhookURL.value.trim(), secret: dnsWebhookSecret.value.trim() }
+  savingDNS.value = true
   try {
     await apiRequest('/nodes/local/dns-accounts', {
       method: 'POST',
@@ -1483,14 +1618,18 @@ async function createDNSAccount() {
     dnsCFToken.value = ''
     dnsWebhookURL.value = ''
     dnsWebhookSecret.value = ''
+    showDNSModal.value = false
     message.success('DNS API 账户已加密保存')
     loadDNSAccounts()
   } catch (err: any) {
     message.error(err?.message || '保存失败')
+  } finally {
+    savingDNS.value = false
   }
 }
 
 async function deleteDNSAccount(id: number) {
+  if (!window.confirm('确认删除该 DNS 验证凭据吗？')) return
   try {
     await apiRequest(`/nodes/local/dns-accounts/${id}`, { method: 'DELETE' })
     message.success('已删除 DNS 账户')
@@ -1524,6 +1663,7 @@ const adoptingExternal = ref(false)
 const currentExternalFiles = computed(() => externalFilesMap.value[externalModalEngine.value] || [])
 const currentExternalAdoptableCount = computed(() => externalAdoptableMap.value[externalModalEngine.value] || 0)
 const externalModalEngineLabel = computed(() => (externalModalEngine.value === 'caddy' ? 'Caddy' : 'Nginx'))
+const totalExternalAdoptable = computed(() => externalAdoptableMap.value.nginx + externalAdoptableMap.value.caddy)
 
 async function loadExternalForEngine(engine: 'nginx' | 'caddy') {
   try {
@@ -1570,7 +1710,6 @@ async function openExternalWebModal(engine: 'nginx' | 'caddy') {
     activeExtFile.value = null
     activeExtContent.value = ''
     selectedAdoptPaths.value = []
-    // For Nginx default preserve_raw=true (keeps multi-location/upstream); for Caddy default false so sites become engine-agnostic unless complex!
     adoptPreserveRaw.value = engine === 'nginx'
   }
   externalModalEngine.value = engine
@@ -1685,14 +1824,8 @@ async function adoptExternalFiles(paths: string[]) {
 }
 
 onMounted(() => {
-  loadWebServer()
-  loadSites()
-  loadCerts()
-  loadDNSAccounts()
-  loadPHPVersions()
+  refreshAllData()
   loadSiteUsers()
-  loadSiteRuntimes()
-  loadAllExternalConfigs()
 })
 
 onUnmounted(() => {
@@ -1705,45 +1838,119 @@ onUnmounted(() => {
     <PageHeader
       icon="globe"
       title="网站与证书管理"
-      subtitle="按项目类型独立分栏托管，双一等 Web 引擎一键重渲染，统一签发与自动续期 SSL 证书"
+      subtitle="双一等 Web 引擎无损切换，PHP / Java / Python / 反代 / 静态统一托管与 ACME 证书自动续期"
     >
       <template #extra>
-        <n-button size="small" secondary :loading="loadingExternalWeb" @click="loadWebServer(); loadSites(); loadAllExternalConfigs()">
-          <template #icon><ZpIcon name="refresh" :size="14" /></template>
-          同步状态
-        </n-button>
+        <n-space :size="8" align="center">
+          <n-button size="small" secondary :loading="loadingSites || loadingExternalWeb" @click="refreshAllData">
+            <template #icon><ZpIcon name="refresh" :size="14" /></template>
+            刷新
+          </n-button>
+          <n-button
+            v-if="activeWorkspace === 'sites'"
+            size="small"
+            type="primary"
+            @click="openCreateSite(siteFilter === 'all' ? undefined : siteFilter)"
+          >
+            <template #icon><ZpIcon name="plus" :size="15" /></template>
+            新建网站
+          </n-button>
+          <n-button
+            v-else-if="activeWorkspace === 'certs'"
+            size="small"
+            type="primary"
+            @click="loadDNSAccounts(); showACMEModal = true"
+          >
+            <template #icon><ZpIcon name="plus" :size="15" /></template>
+            申请免费证书
+          </n-button>
+          <n-button
+            v-else
+            size="small"
+            type="primary"
+            @click="showDNSModal = true"
+          >
+            <template #icon><ZpIcon name="plus" :size="15" /></template>
+            添加 DNS 凭据
+          </n-button>
+        </n-space>
       </template>
     </PageHeader>
 
-    <!-- Modern Engine & Site KPI Strip -->
-    <div class="zp-stat-strip">
+    <!-- Redesigned Dual-Engine Workbench & Health Overview -->
+    <div class="web-workbench-grid">
       <div
         v-for="eng in engines"
         :key="eng.id"
-        class="zp-stat-pill"
-        :style="activeEngine === eng.id ? 'border-color: var(--zp-accent); background: var(--zp-bg-surface)' : ''"
+        class="engine-card"
+        :class="{ 'is-active': activeEngine === eng.id }"
       >
-        <div class="zp-stat-icon" :class="activeEngine === eng.id ? '' : 'is-sky'">
-          <ZpIcon name="server" :size="19" />
-        </div>
-        <div style="flex: 1; min-width: 0">
-          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
-            <strong style="font-size: 14.5px">{{ eng.name }}</strong>
-            <template v-if="activeEngine === eng.id">
-              <n-tag v-if="eng.installed" size="tiny" type="primary" :bordered="false">当前启用</n-tag>
-              <n-tag v-else size="tiny" type="info" :bordered="false">默认引擎</n-tag>
-            </template>
-            <n-tag v-if="eng.installed && activeEngine === eng.id" size="tiny" :type="eng.running ? 'success' : 'warning'" :bordered="false">
-              {{ eng.version || '' }} · {{ eng.running ? '运行中' : '未启动' }}
-            </n-tag>
-            <n-tag v-else-if="eng.installed" size="tiny" type="info" :bordered="false">
-              {{ eng.version ? `${eng.version} · 待命` : '已安装 · 待命' }}
-            </n-tag>
-            <n-tag v-else size="tiny" :bordered="false">未安装</n-tag>
+        <div class="engine-card-top">
+          <div class="engine-brand-group">
+            <div class="engine-monogram" :class="eng.id === 'nginx' ? 'is-nginx' : 'is-caddy'">
+              {{ eng.id === 'nginx' ? 'N' : 'C' }}
+            </div>
+            <div>
+              <div class="engine-title-row">
+                <span class="engine-name">{{ eng.name }}</span>
+                <span v-if="eng.version" class="engine-ver-chip zp-mono">v{{ eng.version.replace(/^v/i, '') }}</span>
+              </div>
+              <div class="engine-status-row">
+                <template v-if="eng.installed && activeEngine === eng.id">
+                  <span class="live-dot" :class="eng.running ? 'is-up' : 'is-warn'"></span>
+                  <span>{{ eng.running ? '主用网关运行中 · 接管 80/443' : '当前主用引擎 · 服务未启动' }}</span>
+                </template>
+                <template v-else-if="eng.installed">
+                  <span class="live-dot is-standby"></span>
+                  <span>已安装就绪 · 随时预检无损切换</span>
+                </template>
+                <template v-else>
+                  <span class="live-dot is-off"></span>
+                  <span>尚未安装 · 支持官方源与发行版源</span>
+                </template>
+              </div>
+            </div>
           </div>
-          <div style="margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap">
+
+          <span v-if="activeEngine === eng.id" class="engine-active-badge">
+            {{ eng.installed ? '当前主用' : '默认首选' }}
+          </span>
+        </div>
+
+        <div class="engine-card-foot">
+          <div class="engine-foot-left">
             <n-button
-              v-if="eng.installed && activeEngine !== eng.id"
+              v-if="eng.installed || externalFilesMap[eng.id].length > 0"
+              size="tiny"
+              :type="externalAdoptableMap[eng.id] > 0 ? 'warning' : 'default'"
+              :secondary="externalAdoptableMap[eng.id] > 0"
+              :quaternary="externalAdoptableMap[eng.id] === 0"
+              @click="openExternalWebModal(eng.id)"
+            >
+              <template #icon><ZpIcon name="file" :size="13" /></template>
+              本机配置
+              <span v-if="externalAdoptableMap[eng.id] > 0" class="adopt-count-pill">
+                待纳管 {{ externalAdoptableMap[eng.id] }}
+              </span>
+              <span v-else-if="externalFilesMap[eng.id].length > 0" style="margin-left: 4px; opacity: 0.7">
+                ({{ externalFilesMap[eng.id].length }})
+              </span>
+            </n-button>
+            <span v-else class="engine-foot-hint">按需一键拉取并自动注册系统服务</span>
+          </div>
+
+          <div class="engine-foot-actions">
+            <n-button
+              v-if="!eng.installed"
+              size="tiny"
+              type="primary"
+              secondary
+              @click="openInstallEngineModal(eng.id)"
+            >
+              选择版本安装
+            </n-button>
+            <n-button
+              v-else-if="activeEngine !== eng.id"
               size="tiny"
               type="primary"
               secondary
@@ -1752,301 +1959,407 @@ onUnmounted(() => {
             >
               切换为 {{ eng.name }}
             </n-button>
-            <n-button
-              v-if="!eng.installed"
-              size="tiny"
-              type="primary"
-              secondary
-              @click="openInstallEngineModal(eng.id)"
-            >
-              选版本安装
-            </n-button>
-            <n-button
-              v-if="eng.installed || externalFilesMap[eng.id].length > 0"
-              size="tiny"
-              :type="externalAdoptableMap[eng.id] > 0 ? 'warning' : 'default'"
-              secondary
-              @click="openExternalWebModal(eng.id)"
-            >
-              本机配置{{ externalAdoptableMap[eng.id] > 0 ? ` (待纳管 ${externalAdoptableMap[eng.id]})` : externalFilesMap[eng.id].length > 0 ? ` (${externalFilesMap[eng.id].length})` : '' }}
-            </n-button>
           </div>
         </div>
       </div>
 
-      <div class="zp-stat-pill">
-        <div class="zp-stat-icon is-emerald">
-          <ZpIcon name="globe" :size="19" />
-        </div>
-        <div>
-          <div class="zp-stat-label">托管项目总数</div>
-          <div class="zp-stat-value">{{ sites.length }} <small style="font-size: 12px; font-weight: 500; color: var(--zp-text-muted)">个站点</small></div>
-        </div>
-      </div>
+      <!-- Compact Hosting & SSL Health Summary Card -->
+      <div class="summary-duo-card">
+        <button
+          type="button"
+          class="summary-row-btn"
+          :class="{ 'is-selected': activeWorkspace === 'sites' }"
+          @click="activeWorkspace = 'sites'"
+        >
+          <div class="zp-stat-icon is-emerald">
+            <ZpIcon name="globe" :size="18" />
+          </div>
+          <div class="summary-row-meta">
+            <div class="summary-row-label">托管网站项目</div>
+            <div class="summary-row-sub">
+              <span>{{ enabledSitesCount }} 运行中</span>
+              <span>·</span>
+              <span>{{ httpsSitesCount }} 已开 HTTPS</span>
+            </div>
+          </div>
+          <div class="summary-row-num zp-tabular">{{ sites.length }}</div>
+        </button>
 
-      <div class="zp-stat-pill">
-        <div class="zp-stat-icon is-amber">
-          <ZpIcon name="lock" :size="19" />
-        </div>
-        <div>
-          <div class="zp-stat-label">SSL 证书库</div>
-          <div class="zp-stat-value">{{ certs.length }} <small style="font-size: 12px; font-weight: 500; color: var(--zp-text-muted)">张托管证书</small></div>
-        </div>
+        <div class="summary-row-divider"></div>
+
+        <button
+          type="button"
+          class="summary-row-btn"
+          :class="{ 'is-selected': activeWorkspace === 'certs' }"
+          @click="activeWorkspace = 'certs'"
+        >
+          <div class="zp-stat-icon is-amber">
+            <ZpIcon name="lock" :size="18" />
+          </div>
+          <div class="summary-row-meta">
+            <div class="summary-row-label">SSL 证书与续期</div>
+            <div class="summary-row-sub">
+              <span v-if="expiringSoonCertsCount > 0" class="is-warn-text">{{ expiringSoonCertsCount }} 张即将到期</span>
+              <span v-else>{{ certs.length > 0 ? '全部有效期内' : '支持免费自动续期' }}</span>
+              <span>·</span>
+              <span>{{ dnsAccounts.length }} DNS 凭据</span>
+            </div>
+          </div>
+          <div class="summary-row-num zp-tabular">{{ certs.length }}</div>
+        </button>
       </div>
     </div>
 
-    <n-alert
-      v-if="externalAdoptableMap.nginx > 0 || externalAdoptableMap.caddy > 0"
-      type="info"
-      style="margin-bottom: 14px"
-    >
-      <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+    <!-- Unmanaged Local Config Discovery Banner -->
+    <div v-if="totalExternalAdoptable > 0" class="adopt-banner">
+      <div class="adopt-banner-main">
+        <span class="adopt-banner-icon"><ZpIcon name="sparkles" :size="16" /></span>
         <span>
-          检测到本机存在未纳管的存量站点配置文件（<template v-if="externalAdoptableMap.nginx > 0">Nginx <strong>{{ externalAdoptableMap.nginx }}</strong> 个</template><template v-if="externalAdoptableMap.nginx > 0 && externalAdoptableMap.caddy > 0">、</template><template v-if="externalAdoptableMap.caddy > 0">Caddy <strong>{{ externalAdoptableMap.caddy }}</strong> 个</template>），支持直接在面板<strong>原位在线编辑</strong>或<strong>一键无损纳管进网站列表</strong>。
+          检测到本机已有未纳管的存量站点配置（<template v-if="externalAdoptableMap.nginx > 0">Nginx <strong>{{ externalAdoptableMap.nginx }}</strong> 份</template><template v-if="externalAdoptableMap.nginx > 0 && externalAdoptableMap.caddy > 0">、</template><template v-if="externalAdoptableMap.caddy > 0">Caddy <strong>{{ externalAdoptableMap.caddy }}</strong> 份</template>），可直接在面板<strong>原位在线编辑</strong>或<strong>一键导入为受管站点</strong>。
         </span>
-        <n-space :size="8">
-          <n-button
-            v-if="externalAdoptableMap.nginx > 0"
-            size="tiny"
-            type="primary"
-            secondary
-            @click="openExternalWebModal('nginx')"
-          >
-            查看 / 纳管 Nginx ({{ externalAdoptableMap.nginx }})
-          </n-button>
-          <n-button
-            v-if="externalAdoptableMap.caddy > 0"
-            size="tiny"
-            type="primary"
-            secondary
-            @click="openExternalWebModal('caddy')"
-          >
-            查看 / 纳管 Caddy ({{ externalAdoptableMap.caddy }})
-          </n-button>
-        </n-space>
       </div>
-    </n-alert>
+      <n-space :size="8">
+        <n-button
+          v-if="externalAdoptableMap.nginx > 0"
+          size="tiny"
+          type="primary"
+          secondary
+          @click="openExternalWebModal('nginx')"
+        >
+          纳管 Nginx ({{ externalAdoptableMap.nginx }})
+        </n-button>
+        <n-button
+          v-if="externalAdoptableMap.caddy > 0"
+          size="tiny"
+          type="primary"
+          secondary
+          @click="openExternalWebModal('caddy')"
+        >
+          纳管 Caddy ({{ externalAdoptableMap.caddy }})
+        </n-button>
+      </n-space>
+    </div>
 
-    <n-card size="small">
-      <n-tabs v-model:value="activeMainTab" type="line" animated>
-        <!-- Tab 1: PHP 项目 -->
-        <n-tab-pane name="php" :tab="`PHP 项目 (${phpSites.length})`">
-          <div class="zp-toolbar" style="margin-bottom: 12px">
-            <n-space align="center" wrap>
-              <n-button size="small" type="primary" @click="openCreateSite('php')">+ 添加 PHP 站点</n-button>
+    <!-- Main 3-Workspace Card -->
+    <n-card size="small" class="workspace-card">
+      <div class="workspace-header">
+        <div class="workspace-nav" role="tablist">
+          <button
+            type="button"
+            class="workspace-tab"
+            :class="{ 'is-active': activeWorkspace === 'sites' }"
+            @click="activeWorkspace = 'sites'"
+          >
+            <ZpIcon name="globe" :size="15" />
+            <span>托管网站</span>
+            <span class="workspace-count zp-tabular">{{ sites.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="workspace-tab"
+            :class="{ 'is-active': activeWorkspace === 'certs' }"
+            @click="activeWorkspace = 'certs'"
+          >
+            <ZpIcon name="lock" :size="15" />
+            <span>SSL 证书库</span>
+            <span class="workspace-count zp-tabular">{{ certs.length }}</span>
+          </button>
+          <button
+            type="button"
+            class="workspace-tab"
+            :class="{ 'is-active': activeWorkspace === 'dns' }"
+            @click="activeWorkspace = 'dns'"
+          >
+            <ZpIcon name="key" :size="15" />
+            <span>DNS 验证凭据</span>
+            <span class="workspace-count zp-tabular">{{ dnsAccounts.length }}</span>
+          </button>
+        </div>
+
+        <!-- Contextual Runtime Quick Controls -->
+        <div v-if="activeWorkspace === 'sites'" class="workspace-runtimes">
+          <span v-if="installedPHPList.length > 0" class="runtime-chip is-ready">
+            PHP {{ installedPHPList.map((v) => v.version).join(' / ') }}
+          </span>
+          <button type="button" class="runtime-btn" @click="openRuntimeManager('java')">
+            JDK 环境 ({{ javaRuntimes.length }})
+          </button>
+          <button type="button" class="runtime-btn" @click="openRuntimeManager('python')">
+            Python 环境 ({{ pythonRuntimes.length }})
+          </button>
+        </div>
+      </div>
+
+      <!-- WORKSPACE 1: SITES -->
+      <div v-if="activeWorkspace === 'sites'" class="workspace-body">
+        <template v-if="sites.length > 0">
+          <div class="filter-bar">
+            <div class="filter-pills">
+              <button
+                v-for="opt in siteFilterOptions"
+                :key="opt.key"
+                type="button"
+                class="filter-pill"
+                :class="{ 'is-active': siteFilter === opt.key }"
+                @click="siteFilter = opt.key"
+              >
+                <span>{{ opt.label }}</span>
+                <span v-if="opt.count > 0 || opt.key === 'all'" class="filter-pill-count zp-tabular">
+                  {{ opt.count }}
+                </span>
+              </button>
+            </div>
+
+            <div class="filter-actions">
               <n-input
                 v-model:value="searchKeyword"
                 size="small"
                 clearable
-                placeholder="搜索域名 / 名称 / 目录..."
-                style="width: 220px"
+                placeholder="搜索域名、备注、目录或上游..."
+                style="width: 235px"
               />
-            </n-space>
-            <n-space align="center" size="small" wrap>
-              <template v-if="installedPHPList.length > 0">
-                <n-tag v-for="pv in installedPHPList" :key="pv.version" size="small" type="success" :bordered="false">
-                  {{ pv.display_name }} 已就绪
-                </n-tag>
-              </template>
-              <n-tag v-else size="small" type="warning" :bordered="false">
-                尚未安装 PHP（可在左侧「PHP 运行时」按需安装多版本）
-              </n-tag>
-              <n-button size="small" @click="loadSites(); loadPHPVersions()" :loading="loadingSites">刷新</n-button>
-            </n-space>
+            </div>
           </div>
-          <n-data-table :columns="phpColumns" :data="filteredPHPSites" :loading="loadingSites" :bordered="false" size="small" />
-        </n-tab-pane>
 
-        <!-- Tab 2: Java 项目 -->
-        <n-tab-pane name="java" :tab="`Java 项目 (${javaSites.length})`">
-          <div class="zp-toolbar" style="margin-bottom: 12px">
-            <n-space align="center" wrap>
-              <n-button size="small" type="primary" @click="openCreateSite('java')">+ 添加 Java 项目</n-button>
-              <n-button size="small" secondary type="warning" @click="openRuntimeManager('java')">
-                JDK 版本管理 ({{ javaRuntimes.length }})
+          <n-data-table
+            v-if="displayedSites.length > 0"
+            :columns="siteColumns"
+            :data="displayedSites"
+            :loading="loadingSites"
+            :bordered="false"
+            size="small"
+          />
+
+          <!-- Filtered Empty State -->
+          <div v-else class="empty-filter-box">
+            <div class="empty-filter-title">
+              当前筛选条件下没有匹配的网站
+            </div>
+            <div class="empty-filter-sub">
+              您可以清空搜索词查看全部 {{ sites.length }} 个站点，或直接新建一个
+              {{ siteFilter === 'all' ? '网站项目' : siteTypeMeta[siteFilter].label }}。
+            </div>
+            <n-space justify="center" :size="10" style="margin-top: 12px">
+              <n-button size="small" secondary @click="siteFilter = 'all'; searchKeyword = ''">
+                查看全部站点
               </n-button>
-              <n-input
-                v-model:value="searchKeyword"
+              <n-button
                 size="small"
-                clearable
-                placeholder="搜索域名 / JAR / 目录..."
-                style="width: 220px"
-              />
-            </n-space>
-            <n-space align="center" size="small" wrap>
-              <n-tag v-if="javaRuntimes.length > 0" size="small" type="success" :bordered="false">
-                已就绪 {{ javaRuntimes.length }} 个 JDK 环境
-              </n-tag>
-              <n-tag v-else size="small" type="warning" :bordered="false">
-                未检测到 JDK（点击左侧「JDK 版本管理」在线拉取任意版本或绑定本地目录）
-              </n-tag>
-              <n-button size="small" @click="loadSites(); loadSiteRuntimes()" :loading="loadingSites">刷新</n-button>
-            </n-space>
-          </div>
-          <n-data-table :columns="javaColumns" :data="filteredJavaSites" :loading="loadingSites" :bordered="false" size="small" />
-        </n-tab-pane>
-
-        <!-- Tab 3: Python 项目 -->
-        <n-tab-pane name="python" :tab="`Python 项目 (${pythonSites.length})`">
-          <div class="zp-toolbar" style="margin-bottom: 12px">
-            <n-space align="center" wrap>
-              <n-button size="small" type="primary" @click="openCreateSite('python')">+ 添加 Python 项目</n-button>
-              <n-button size="small" secondary type="info" @click="openRuntimeManager('python')">
-                Python 版本管理 ({{ pythonRuntimes.length }})
+                type="primary"
+                @click="openCreateSite(siteFilter === 'all' ? undefined : siteFilter)"
+              >
+                + 新建{{ siteFilter === 'all' ? '网站' : siteTypeMeta[siteFilter].short }}
               </n-button>
-              <n-input
-                v-model:value="searchKeyword"
-                size="small"
-                clearable
-                placeholder="搜索域名 / 入口 / 目录..."
-                style="width: 220px"
-              />
-            </n-space>
-            <n-space align="center" size="small" wrap>
-              <n-tag v-if="pythonRuntimes.length > 0" size="small" type="success" :bordered="false">
-                已识别 {{ pythonRuntimes.length }} 个 Python 解释器 (支持按站点独立 .venv)
-              </n-tag>
-              <n-tag v-else size="small" type="warning" :bordered="false">
-                未检测到 Python 3（点击左侧「Python 版本管理」安装或导入路径）
-              </n-tag>
-              <n-button size="small" @click="loadSites(); loadSiteRuntimes()" :loading="loadingSites">刷新</n-button>
             </n-space>
           </div>
-          <n-data-table :columns="pythonColumns" :data="filteredPythonSites" :loading="loadingSites" :bordered="false" size="small" />
-        </n-tab-pane>
+        </template>
 
-        <!-- Tab 4: 反向代理 -->
-        <n-tab-pane name="proxy" :tab="`反向代理 (${proxySites.length})`">
-          <div class="zp-toolbar" style="margin-bottom: 12px">
-            <n-space align="center" wrap>
-              <n-button size="small" type="primary" @click="openCreateSite('proxy')">+ 添加反向代理</n-button>
-              <n-input
-                v-model:value="searchKeyword"
-                size="small"
-                clearable
-                placeholder="搜索域名 / 上游地址..."
-                style="width: 220px"
-              />
-            </n-space>
-            <n-space align="center" size="small">
-              <span style="font-size: 12px; color: var(--zp-text-secondary)">适用于 Node.js / Go / Docker 容器及任意 HTTP/WS 端口服务</span>
-              <n-button size="small" @click="loadSites" :loading="loadingSites">刷新</n-button>
-            </n-space>
+        <!-- Zero-Sites Onboarding Quick-Start Showcase -->
+        <div v-else class="onboarding-panel">
+          <div class="onboarding-head">
+            <div class="onboarding-icon">
+              <ZpIcon name="globe" :size="24" />
+            </div>
+            <div class="onboarding-title">开始创建第一个网站或托管应用</div>
+            <div class="onboarding-desc">
+              选择任意项目架构一键创建，面板将自动配置 {{ activeEngine === 'caddy' ? 'Caddy' : 'Nginx' }} 虚拟主机、系统级低权限账号隔离与 HTTPS 证书联动。
+            </div>
           </div>
-          <n-data-table :columns="proxyColumns" :data="filteredProxySites" :loading="loadingSites" :bordered="false" size="small" />
-        </n-tab-pane>
 
-        <!-- Tab 5: 纯静态站 -->
-        <n-tab-pane name="static" :tab="`纯静态站 (${staticSites.length})`">
-          <div class="zp-toolbar" style="margin-bottom: 12px">
-            <n-space align="center" wrap>
-              <n-button size="small" type="primary" @click="openCreateSite('static')">+ 添加静态网站</n-button>
-              <n-input
-                v-model:value="searchKeyword"
-                size="small"
-                clearable
-                placeholder="搜索域名 / 根目录..."
-                style="width: 220px"
-              />
-            </n-space>
-            <n-button size="small" @click="loadSites" :loading="loadingSites">刷新</n-button>
+          <div class="quickstart-grid">
+            <button
+              v-for="cat in siteTypeOrder"
+              :key="cat"
+              type="button"
+              class="quickstart-tile"
+              @click="openCreateSite(cat)"
+            >
+              <div class="quickstart-tile-icon">
+                <ZpIcon :name="siteTypeMeta[cat].icon" :size="18" />
+              </div>
+              <div class="quickstart-tile-body">
+                <div class="quickstart-tile-title">{{ siteTypeMeta[cat].label }}</div>
+                <div class="quickstart-tile-desc">{{ siteTypeMeta[cat].desc }}</div>
+              </div>
+            </button>
+
+            <button
+              v-if="totalExternalAdoptable > 0"
+              type="button"
+              class="quickstart-tile is-highlight"
+              @click="openExternalWebModal(externalAdoptableMap.nginx > 0 ? 'nginx' : 'caddy')"
+            >
+              <div class="quickstart-tile-icon">
+                <ZpIcon name="sparkles" :size="18" />
+              </div>
+              <div class="quickstart-tile-body">
+                <div class="quickstart-tile-title">导入本机存量配置 ({{ totalExternalAdoptable }})</div>
+                <div class="quickstart-tile-desc">无损纳管服务器上已运行的 Nginx / Caddy 站点与证书</div>
+              </div>
+            </button>
           </div>
-          <n-data-table :columns="staticColumns" :data="filteredStaticSites" :loading="loadingSites" :bordered="false" size="small" />
-        </n-tab-pane>
+        </div>
+      </div>
 
-        <!-- Tab 6: 全部网站汇总 -->
-        <n-tab-pane name="all" :tab="`全部 (${sites.length})`">
-          <div class="zp-toolbar" style="margin-bottom: 12px">
-            <n-space align="center" wrap>
-              <n-button size="small" type="primary" @click="openCreateSite()">+ 新建网站 (自选类型)</n-button>
-              <n-input
-                v-model:value="searchKeyword"
-                size="small"
-                clearable
-                placeholder="跨全部类型搜索..."
-                style="width: 220px"
-              />
-            </n-space>
-            <n-button size="small" @click="loadSites" :loading="loadingSites">刷新</n-button>
-          </div>
-          <n-data-table :columns="allSiteColumns" :data="filteredAllSites" :loading="loadingSites" :bordered="false" size="small" />
-        </n-tab-pane>
+      <!-- WORKSPACE 2: SSL CERTIFICATES -->
+      <div v-else-if="activeWorkspace === 'certs'" class="workspace-body">
+        <div class="filter-bar">
+          <n-space :size="8" wrap>
+            <n-button size="small" type="primary" @click="loadDNSAccounts(); showACMEModal = true">
+              <template #icon><ZpIcon name="sparkles" :size="14" /></template>
+              申请 Let's Encrypt 免费证书
+            </n-button>
+            <n-button size="small" secondary @click="showImportCertModal = true">
+              导入已有 PEM 证书
+            </n-button>
+            <n-button size="small" quaternary @click="showSelfSignedModal = true">
+              生成自签测试证书
+            </n-button>
+          </n-space>
 
-        <!-- Tab 7: SSL 证书管理 -->
-        <n-tab-pane name="certs" :tab="`SSL 证书 (${certs.length})`">
-          <div class="zp-toolbar" style="margin-bottom: 12px">
-            <n-space wrap>
+          <n-input
+            v-if="certs.length > 0"
+            v-model:value="certSearchKeyword"
+            size="small"
+            clearable
+            placeholder="搜索证书域名或颁发机构..."
+            style="width: 225px"
+          />
+        </div>
+
+        <n-data-table
+          v-if="filteredCerts.length > 0"
+          :columns="certColumns"
+          :data="filteredCerts"
+          :loading="loadingCerts"
+          :bordered="false"
+          size="small"
+        />
+
+        <div v-else class="onboarding-panel is-compact">
+          <div class="onboarding-head">
+            <div class="onboarding-icon is-amber">
+              <ZpIcon name="lock" :size="22" />
+            </div>
+            <div class="onboarding-title">
+              {{ certs.length === 0 ? '证书库暂无托管的 SSL 证书' : '未找到匹配的证书' }}
+            </div>
+            <div class="onboarding-desc">
+              支持通过 HTTP-01 自动验证签发单域名/多域名免费证书，或结合 DNS API 签发 <code>*.domain.com</code> 泛域名证书并在到期前自动续期。
+            </div>
+            <n-space justify="center" :size="10" style="margin-top: 14px">
               <n-button size="small" type="primary" @click="loadDNSAccounts(); showACMEModal = true">
-                申请 ACME 免费证书 (Let's Encrypt)
+                申请免费 ACME 证书
               </n-button>
-              <n-button size="small" secondary @click="showImportCertModal = true">导入已有 PEM 证书</n-button>
-              <n-button size="small" quaternary @click="showSelfSignedModal = true">生成自签测试证书</n-button>
-            </n-space>
-            <n-button size="small" @click="loadCerts" :loading="loadingCerts">刷新</n-button>
-          </div>
-          <n-data-table :columns="certColumns" :data="certs" :loading="loadingCerts" :bordered="false" size="small" />
-        </n-tab-pane>
-
-        <n-tab-pane name="dns" :tab="`DNS 凭据 (${dnsAccounts.length})`">
-          <n-alert type="info" style="margin-bottom: 14px">
-            DNS API 密钥在服务端通过 <code>secret.key</code> 派生的 AES-256-GCM 加密存储，用于自动签发和续期泛域名证书（<code>*.example.com</code>）。
-          </n-alert>
-
-          <div class="zp-toolbar" style="margin-bottom: 14px">
-            <n-space align="center" wrap>
-              <n-input v-model:value="dnsName" size="small" placeholder="账户备注（如 主域名 Cloudflare）" style="width: 210px" />
-              <n-select
-                v-model:value="dnsProvider"
-                size="small"
-                style="width: 150px"
-                :options="[
-                  { label: 'Cloudflare', value: 'cloudflare' },
-                  { label: 'Webhook DNS', value: 'webhook' }
-                ]"
-              />
-              <n-input
-                v-if="dnsProvider === 'cloudflare'"
-                v-model:value="dnsCFToken"
-                size="small"
-                type="password"
-                show-password-on="click"
-                placeholder="Cloudflare API Token (Zone.DNS 编辑权限)"
-                style="width: 290px"
-              />
-              <template v-else>
-                <n-input v-model:value="dnsWebhookURL" size="small" placeholder="Webhook URL" style="width: 230px" />
-                <n-input v-model:value="dnsWebhookSecret" size="small" type="password" placeholder="Secret (选填)" style="width: 140px" />
-              </template>
-              <n-button size="small" type="primary" @click="createDNSAccount">保存凭据</n-button>
+              <n-button size="small" secondary @click="showImportCertModal = true">
+                导入已有 PEM 证书
+              </n-button>
             </n-space>
           </div>
+        </div>
+      </div>
 
-          <n-data-table :columns="dnsColumns" :data="dnsAccounts" :loading="loadingDNS" :bordered="false" size="small" />
-        </n-tab-pane>
-      </n-tabs>
+      <!-- WORKSPACE 3: DNS ACCOUNTS -->
+      <div v-else class="workspace-body">
+        <div class="filter-bar">
+          <div style="font-size: 12.5px; color: var(--zp-text-secondary)">
+            用于自动签发与续期泛域名证书（<code>*.example.com</code>），所有 API Token 在服务端均经由 <code>secret.key</code> 进行 <strong>AES-256-GCM</strong> 密封存储。
+          </div>
+          <n-button size="small" type="primary" secondary @click="showDNSModal = true">
+            + 添加 DNS 验证凭据
+          </n-button>
+        </div>
+
+        <n-data-table
+          v-if="dnsAccounts.length > 0"
+          :columns="dnsColumns"
+          :data="dnsAccounts"
+          :loading="loadingDNS"
+          :bordered="false"
+          size="small"
+        />
+
+        <div v-else class="onboarding-panel is-compact">
+          <div class="onboarding-head">
+            <div class="onboarding-icon is-sky">
+              <ZpIcon name="key" :size="22" />
+            </div>
+            <div class="onboarding-title">尚未配置 DNS 自动验证凭据</div>
+            <div class="onboarding-desc">
+              添加 Cloudflare API Token 或自定义 Webhook DNS 接口后，即可免开放 80 端口全自动申请与续期通配符证书。
+            </div>
+            <div style="margin-top: 14px">
+              <n-button size="small" type="primary" @click="showDNSModal = true">
+                + 添加首个 DNS 凭据
+              </n-button>
+            </div>
+          </div>
+        </div>
+      </div>
     </n-card>
+
+    <!-- Add DNS Account Modal -->
+    <n-modal v-model:show="showDNSModal" preset="card" title="添加 DNS API 验证凭据" style="max-width: 500px">
+      <n-form label-placement="left" label-width="105" @submit.prevent="createDNSAccount">
+        <n-form-item label="凭据备注名">
+          <n-input v-model:value="dnsName" placeholder="如：主域名 Cloudflare" />
+        </n-form-item>
+        <n-form-item label="DNS 服务商">
+          <n-select
+            v-model:value="dnsProvider"
+            :options="[
+              { label: 'Cloudflare DNS (官方 API Token)', value: 'cloudflare' },
+              { label: '通用 Webhook DNS 接口', value: 'webhook' }
+            ]"
+          />
+        </n-form-item>
+        <n-form-item v-if="dnsProvider === 'cloudflare'" label="API Token">
+          <n-input
+            v-model:value="dnsCFToken"
+            type="password"
+            show-password-on="click"
+            placeholder="具备 Zone.DNS 编辑权限的 Cloudflare Token"
+          />
+        </n-form-item>
+        <template v-else>
+          <n-form-item label="Webhook URL">
+            <n-input v-model:value="dnsWebhookURL" placeholder="https://dns-hook.internal/acme" />
+          </n-form-item>
+          <n-form-item label="签名密钥">
+            <n-input v-model:value="dnsWebhookSecret" type="password" show-password-on="click" placeholder="选填 Secret" />
+          </n-form-item>
+        </template>
+        <n-space justify="end">
+          <n-button @click="showDNSModal = false">取消</n-button>
+          <n-button type="primary" :loading="savingDNS" attr-type="submit">加密保存</n-button>
+        </n-space>
+      </n-form>
+    </n-modal>
 
     <!-- Create / Edit Site Modal -->
     <n-modal
       v-model:show="showSiteModal"
       preset="card"
       :title="siteModalTitle"
-      style="max-width: 640px"
+      style="max-width: 680px"
     >
-      <n-form label-placement="left" label-width="115" @submit.prevent="submitSite">
-        <n-form-item v-if="!modalLockedType" label="项目类型">
-          <n-select
-            :value="siteType"
-            :options="[
-              { label: 'PHP 动态网站 (PHP-FPM 独立隔离池)', value: 'php' },
-              { label: 'Java 应用项目 (JAR / Spring Boot 系统服务托管)', value: 'java' },
-              { label: 'Python 应用项目 (FastAPI / Django / Flask + venv 托管)', value: 'python' },
-              { label: '通用反向代理 (Node / Go / Docker / 已有端口服务)', value: 'proxy' },
-              { label: '纯静态网站 (HTML / SPA)', value: 'static' }
-            ]"
-            @update:value="onSiteTypeChange"
-          />
-        </n-form-item>
+      <n-form label-placement="left" label-width="112" @submit.prevent="submitSite">
+        <!-- Visual Architecture Selector -->
+        <div v-if="!editingSiteID" class="modal-arch-picker">
+          <button
+            v-for="cat in siteTypeOrder"
+            :key="cat"
+            type="button"
+            class="arch-chip"
+            :class="{ 'is-active': siteType === cat }"
+            @click="onSiteTypeChange(cat)"
+          >
+            <ZpIcon :name="siteTypeMeta[cat].icon" :size="15" />
+            <span>{{ siteTypeMeta[cat].short }}</span>
+          </button>
+        </div>
+
+        <div class="form-section-label">基础域名与目标路径</div>
         <n-form-item label="绑定域名">
           <n-input
             v-model:value="siteDomainsText"
@@ -2056,7 +2369,7 @@ onUnmounted(() => {
           />
         </n-form-item>
         <n-form-item label="项目备注名">
-          <n-input v-model:value="siteName" placeholder="留空默认使用首个域名" />
+          <n-input v-model:value="siteName" placeholder="选填，留空默认使用主域名" />
         </n-form-item>
         <n-form-item v-if="siteType !== 'proxy'" :label="siteType === 'java' || siteType === 'python' ? '项目根目录' : '网站根目录'">
           <div class="zp-form-inline-row">
@@ -2071,10 +2384,11 @@ onUnmounted(() => {
           <n-input v-model:value="siteUpstream" placeholder="例如 http://127.0.0.1:3000" />
         </n-form-item>
 
+        <template v-if="siteType === 'java' || siteType === 'python' || siteType === 'php'">
+          <div class="form-section-label">运行环境与系统级权限隔离</div>
+        </template>
+
         <template v-if="siteType === 'java'">
-          <n-alert type="info" style="margin-bottom: 14px">
-            ZeroPanel 将为该项目生成原生 <code>systemd</code> / <code>OpenRC</code> 守护服务（以独立低权限账号运行，停止或卸载面板均不会中断业务），并自动联动 {{ activeEngine.toUpperCase() }} 反向代理与 HTTPS。
-          </n-alert>
           <n-form-item label="选择 JDK 环境">
             <div class="zp-form-inline-row">
               <n-select
@@ -2106,10 +2420,10 @@ onUnmounted(() => {
           <n-form-item label="内部监听端口">
             <n-space align="center" wrap>
               <n-input-number v-model:value="siteAppPort" :min="1024" :max="65535" style="width: 150px" />
-              <span style="font-size: 12px; opacity: 0.7">自动注入 <code>-Dserver.port</code>、<code>SERVER_PORT</code> 与 <code>JAVA_HOME</code></span>
+              <span style="font-size: 12px; opacity: 0.7">自动注入 <code>-Dserver.port</code> 与 <code>JAVA_HOME</code></span>
             </n-space>
           </n-form-item>
-          <n-form-item label="JVM 与启动参数">
+          <n-form-item label="JVM 启动参数">
             <n-input
               v-model:value="siteAppArgs"
               placeholder="-Xms128m -Xmx512m --spring.profiles.active=prod"
@@ -2120,16 +2434,13 @@ onUnmounted(() => {
               v-model:value="siteAppEnv"
               type="textarea"
               :rows="2"
-              placeholder="选填，每行一个 KEY=VALUE，例如 SPRING_DATASOURCE_PASSWORD=secret"
+              placeholder="选填，每行一个 KEY=VALUE"
               style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
             />
           </n-form-item>
         </template>
 
         <template v-if="siteType === 'python'">
-          <n-alert type="info" style="margin-bottom: 14px">
-            支持按站点指定不同版本的 Python 基础解释器构建独立 <code>.venv</code> 虚拟环境，并托管为原生系统服务（<code>uvicorn</code> / <code>gunicorn</code> / 脚本直启）。
-          </n-alert>
           <n-form-item label="Python 解释器">
             <div class="zp-form-inline-row">
               <n-select
@@ -2180,7 +2491,7 @@ onUnmounted(() => {
           <n-form-item label="内部监听端口">
             <n-space align="center" wrap>
               <n-input-number v-model:value="siteAppPort" :min="1024" :max="65535" style="width: 150px" />
-              <span style="font-size: 12px; opacity: 0.7">仅绑定 <code>127.0.0.1:{{ siteAppPort }}</code>，由 {{ activeEngine.toUpperCase() }} 对外反代</span>
+              <span style="font-size: 12px; opacity: 0.7">仅绑定本地 <code>127.0.0.1:{{ siteAppPort }}</code></span>
             </n-space>
           </n-form-item>
           <n-form-item label="额外启动参数">
@@ -2194,14 +2505,14 @@ onUnmounted(() => {
               v-model:value="siteAppEnv"
               type="textarea"
               :rows="2"
-              placeholder="选填，每行一个 KEY=VALUE，例如 DJANGO_SETTINGS_MODULE=config.settings"
+              placeholder="选填，每行一个 KEY=VALUE"
               style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
             />
           </n-form-item>
           <n-form-item v-if="!editingSiteID" label="初始化 .venv">
             <n-space align="center">
               <n-switch v-model:value="siteInitPythonVenv" size="small" />
-              <span style="font-size: 12px; opacity: 0.78">创建后自动构建 <code>.venv</code> 并安装框架与 <code>requirements.txt</code></span>
+              <span style="font-size: 12px; opacity: 0.78">自动创建独立 <code>.venv</code> 并安装 <code>requirements.txt</code></span>
             </n-space>
           </n-form-item>
         </template>
@@ -2215,13 +2526,10 @@ onUnmounted(() => {
                   phpVersions.filter((v) => v.installed).length > 0
                     ? phpVersions
                         .filter((v) => v.installed)
-                        .map((v) => ({ label: `${v.display_name} (已安装 · FPM 隔离池)`, value: v.version }))
-                    : [{ label: '暂未安装 PHP，请先前往「PHP 运行时」安装', value: sitePHPVersion, disabled: true }]
+                        .map((v) => ({ label: `${v.display_name} (独立 FPM 隔离池)`, value: v.version }))
+                    : [{ label: '暂未安装 PHP，请先前往左侧「PHP 运行时」安装', value: sitePHPVersion, disabled: true }]
                 "
               />
-              <div style="margin-top: 4px; font-size: 12px; opacity: 0.7">
-                编辑站点切换版本时，系统将自动销毁旧版本 FPM 池、在新版本生成 <code>ondemand</code> 池并重载 Web 服务器。
-              </div>
             </div>
           </n-form-item>
         </template>
@@ -2253,7 +2561,7 @@ onUnmounted(() => {
                 v-else-if="siteUserMode === 'custom'"
                 v-model:value="siteUserValue"
                 style="margin-top: 8px"
-                placeholder="输入已有非特权系统用户名（严禁使用 root / nginx / www-data / caddy / zeropanel）"
+                placeholder="输入已有非特权系统用户名（禁止 root / nginx / www-data / caddy / zeropanel）"
               />
             </div>
           </n-form-item>
@@ -2261,22 +2569,24 @@ onUnmounted(() => {
           <n-form-item v-if="siteType === 'php'" label="FPM 最大子进程">
             <n-space align="center">
               <n-input-number v-model:value="siteFPMMaxChildren" :min="1" :max="500" style="width: 140px" />
-              <span style="font-size: 12px; opacity: 0.7">pm = ondemand，空闲 10s 自动退出释放内存</span>
+              <span style="font-size: 12px; opacity: 0.7">ondemand 按需唤醒，空闲自动释放内存</span>
             </n-space>
           </n-form-item>
 
           <n-form-item label="可写相对目录">
             <n-input
               v-model:value="siteWritableDirsText"
-              placeholder="逗号分隔，如 logs, uploads, storage（SELinux Enforcing 下自动标记读写标签）"
+              placeholder="逗号分隔，如 logs, uploads, storage"
             />
           </n-form-item>
         </template>
+
+        <div class="form-section-label">HTTPS 证书与协议优化</div>
         <n-form-item label="SSL 证书">
           <n-select
             v-model:value="siteCertID"
             :options="[
-              { label: '不启用 HTTPS (仅 HTTP)', value: 0 },
+              { label: '暂不启用 HTTPS (仅 HTTP)', value: 0 },
               ...certs.map((c) => ({
                 label: `#${c.id} ${c.name} (${(c.domains || []).join(', ')})`,
                 value: c.id
@@ -2284,38 +2594,40 @@ onUnmounted(() => {
             ]"
           />
         </n-form-item>
-        <n-form-item v-if="siteCertID > 0" label="HTTPS 选项">
-          <n-space size="large">
-            <n-space align="center" size="small">
+        <n-form-item label="传输与压缩">
+          <n-space size="large" wrap>
+            <n-space v-if="siteCertID > 0" align="center" size="small">
               <n-switch v-model:value="siteForceHTTPS" size="small" />
-              <span>强制跳转 HTTPS (301)</span>
+              <span>强制 HTTPS (301)</span>
+            </n-space>
+            <n-space v-if="siteCertID > 0" align="center" size="small">
+              <n-switch v-model:value="siteHTTP2" size="small" />
+              <span>HTTP/2</span>
             </n-space>
             <n-space align="center" size="small">
-              <n-switch v-model:value="siteHTTP2" size="small" />
-              <span>启用 HTTP/2</span>
+              <n-switch v-model:value="siteGzip" size="small" />
+              <span>Gzip 压缩</span>
             </n-space>
           </n-space>
-        </n-form-item>
-        <n-form-item label="开启 Gzip">
-          <n-switch v-model:value="siteGzip" size="small" />
         </n-form-item>
         <n-form-item v-if="siteType === 'static' || siteType === 'php'" label="默认首页">
           <n-input v-model:value="siteIndexFiles" placeholder="index.php index.html index.htm" />
         </n-form-item>
-        <n-form-item label="自定义配置片段">
-          <div style="width: 100%">
-            <n-input
-              v-model:value="siteCustomConfig"
-              type="textarea"
-              :rows="3"
-              placeholder="选填，Nginx server {} 自定义指令片段（请勿直接修改生成的系统配置文件，以免下次重渲染被覆盖）"
-              style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
-            />
-          </div>
+        <n-form-item label="附加配置片段">
+          <n-input
+            v-model:value="siteCustomConfig"
+            type="textarea"
+            :rows="2"
+            placeholder="选填，嵌入虚拟主机配置块内的附加指令片段"
+            style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
+          />
         </n-form-item>
+
         <n-space justify="end">
           <n-button @click="showSiteModal = false">取消</n-button>
-          <n-button type="primary" :loading="savingSite" attr-type="submit">保存并应用</n-button>
+          <n-button type="primary" :loading="savingSite" attr-type="submit">
+            {{ editingSiteID ? '保存修改' : '立即创建并应用' }}
+          </n-button>
         </n-space>
       </n-form>
     </n-modal>
@@ -2528,7 +2840,6 @@ onUnmounted(() => {
         </n-alert>
 
         <n-tabs type="line" animated>
-          <!-- Tab 1: Web Server Config -->
           <n-tab-pane
             name="web"
             :tab="`Web 虚拟主机配置 (${webEditMode === 'override' ? '整份接管中' : '自动模板 + 片段'})`"
@@ -2595,7 +2906,6 @@ onUnmounted(() => {
             </template>
           </n-tab-pane>
 
-          <!-- Tab 2: Systemd / OpenRC Service Unit (Java & Python sites) -->
           <n-tab-pane
             v-if="generatedServiceUnit || previewServiceUnit"
             name="service"
@@ -2684,9 +2994,7 @@ onUnmounted(() => {
             <n-button size="tiny" :loading="loadingAppLogs" @click="refreshAppLogs">刷新日志</n-button>
           </n-space>
         </n-space>
-        <pre
-          style="max-height: 420px; overflow: auto; padding: 12px; border-radius: 8px; background: #11161d; color: #e6edf3; font-size: 12px; margin: 0"
-        >{{ appLogContent }}</pre>
+        <pre class="zp-log-viewer" style="max-height: 420px">{{ appLogContent }}</pre>
       </n-space>
     </n-modal>
 
@@ -2744,7 +3052,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- ACME Request Modal -->
-    <n-modal v-model:show="showACMEModal" preset="card" title="申请 ACME 免费 SSL 证书 (lego)" style="max-width: 540px">
+    <n-modal v-model:show="showACMEModal" preset="card" title="申请 ACME 免费 SSL 证书 (Let's Encrypt)" style="max-width: 540px">
       <n-form label-placement="left" label-width="105" @submit.prevent="submitACME">
         <n-form-item label="申请域名">
           <n-input v-model:value="acmeDomainsText" type="textarea" :rows="2" placeholder="如 example.com www.example.com 或 *.example.com" />
@@ -2762,16 +3070,20 @@ onUnmounted(() => {
           />
         </n-form-item>
         <n-form-item v-if="acmeChallenge === 'dns-01'" label="DNS API 账户">
-          <n-select
-            v-model:value="acmeDNSAccountID"
-            :options="dnsAccounts.map((a) => ({ label: `${a.name} (${a.provider})`, value: a.id }))"
-            placeholder="请先在「DNS API 凭据」页签添加账户"
-          />
+          <div class="zp-form-inline-row">
+            <n-select
+              v-model:value="acmeDNSAccountID"
+              class="zp-flex-fill"
+              :options="dnsAccounts.map((a) => ({ label: `${a.name} (${a.provider})`, value: a.id }))"
+              placeholder="选择已配置的 DNS 验证凭据"
+            />
+            <n-button class="zp-flex-fixed" secondary @click="showDNSModal = true">+ 新增凭据</n-button>
+          </div>
         </n-form-item>
         <n-form-item label="测试环境">
           <n-space align="center">
             <n-switch v-model:value="acmeStaging" size="small" />
-            <span style="font-size: 12px; opacity: 0.72">使用 Let's Encrypt Staging 环境联调（不消耗正式速率配额）</span>
+            <span style="font-size: 12px; opacity: 0.72">使用 Let's Encrypt Staging 环境联调（不消耗正式配额）</span>
           </n-space>
         </n-form-item>
         <n-space justify="end">
@@ -2830,7 +3142,7 @@ onUnmounted(() => {
 
         <div
           v-if="currentExternalAdoptableCount > 0"
-          style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; background: rgba(99, 102, 241, 0.08)"
+          class="ext-adopt-bar"
         >
           <n-space align="center" wrap>
             <n-button size="tiny" secondary @click="selectAllAdoptableFiles">
@@ -2862,17 +3174,13 @@ onUnmounted(() => {
           未在当前机器检测到未纳管的外部 {{ externalModalEngineLabel }} 配置文件。
         </div>
 
-        <div
-          v-else
-          style="display: grid; grid-template-columns: minmax(290px, 350px) minmax(0, 1fr); gap: 14px; align-items: start"
-        >
-          <!-- Left: Discovered Files List -->
-          <div style="max-height: 480px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px">
+        <div v-else class="ext-split-grid">
+          <div class="ext-file-list">
             <div
               v-for="item in currentExternalFiles"
               :key="item.path"
-              style="padding: 10px 12px; border-radius: 10px; border: 1px solid var(--zp-border); cursor: pointer; transition: border-color 0.15s"
-              :style="activeExtFile?.path === item.path ? 'border-color: var(--zp-accent); background: rgba(99,102,241,0.06)' : ''"
+              class="ext-file-item"
+              :class="{ 'is-selected': activeExtFile?.path === item.path }"
               @click="selectExternalFileForEdit(item)"
             >
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
@@ -2917,8 +3225,7 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <!-- Right: Mode A In-Place Editor -->
-          <div style="border: 1px solid var(--zp-border); border-radius: 10px; padding: 12px">
+          <div class="ext-editor-pane">
             <template v-if="activeExtFile">
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap">
                 <div style="font-size: 12.5px">
@@ -2998,9 +3305,7 @@ onUnmounted(() => {
           :status="watchedTask?.status === 'failed' ? 'error' : watchedTask?.status === 'success' ? 'success' : 'default'"
           :processing="watchedTask?.status === 'running' || watchedTask?.status === 'pending'"
         />
-        <pre
-          style="max-height: 360px; overflow: auto; padding: 12px; border-radius: 8px; background: #11161d; color: #e6edf3; font-size: 12px"
-        >{{ watchedTaskLogs }}</pre>
+        <pre class="zp-log-viewer" style="max-height: 360px">{{ watchedTaskLogs }}</pre>
         <n-space justify="end">
           <n-button @click="showTaskModal = false">关闭窗口</n-button>
         </n-space>
@@ -3018,3 +3323,811 @@ onUnmounted(() => {
     />
   </div>
 </template>
+
+<style scoped>
+/* 1. Dual-Engine Workbench & Summary Duo */
+.web-workbench-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(255px, 0.88fr);
+  gap: 14px;
+}
+
+@media (max-width: 1120px) {
+  .web-workbench-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+  .summary-duo-card {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 720px) {
+  .web-workbench-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.engine-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 15px 17px;
+  border-radius: 14px;
+  background: var(--zp-bg-surface);
+  border: 1px solid var(--zp-border);
+  box-shadow: var(--zp-shadow-sm);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.engine-card:hover {
+  border-color: var(--zp-border-strong);
+}
+
+.engine-card.is-active {
+  border-color: var(--zp-accent);
+  background:
+    radial-gradient(240px 120px at 0% 0%, var(--zp-accent-soft), transparent 72%),
+    var(--zp-bg-surface);
+}
+
+.engine-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.engine-brand-group {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.engine-monogram {
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 17px;
+  letter-spacing: -0.03em;
+  flex-shrink: 0;
+}
+
+.engine-monogram.is-nginx {
+  background: var(--zp-emerald-soft);
+  color: var(--zp-emerald);
+}
+
+.engine-monogram.is-caddy {
+  background: var(--zp-sky-soft);
+  color: var(--zp-sky);
+}
+
+.engine-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.engine-name {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--zp-text-primary);
+  letter-spacing: -0.01em;
+}
+
+.engine-ver-chip {
+  font-size: 11.5px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: var(--zp-code-bg);
+  color: var(--zp-text-secondary);
+}
+
+.engine-status-row {
+  margin-top: 3px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--zp-text-secondary);
+}
+
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.live-dot.is-up {
+  background: var(--zp-emerald);
+  box-shadow: 0 0 0 3px var(--zp-emerald-soft);
+}
+
+.live-dot.is-warn {
+  background: var(--zp-amber);
+  box-shadow: 0 0 0 3px var(--zp-amber-soft);
+}
+
+.live-dot.is-standby {
+  background: var(--zp-sky);
+}
+
+.live-dot.is-off {
+  background: var(--zp-text-muted);
+  opacity: 0.45;
+}
+
+.engine-active-badge {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 2px 9px;
+  border-radius: 99px;
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+}
+
+.engine-card-foot {
+  margin-top: 13px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--zp-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.engine-foot-hint {
+  font-size: 12px;
+  color: var(--zp-text-muted);
+}
+
+.adopt-count-pill {
+  margin-left: 5px;
+  padding: 0 6px;
+  border-radius: 99px;
+  font-size: 11px;
+  font-weight: 600;
+  background: var(--zp-amber-soft);
+  color: var(--zp-amber);
+}
+
+/* Summary Duo Card */
+.summary-duo-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: var(--zp-bg-surface);
+  border: 1px solid var(--zp-border);
+  box-shadow: var(--zp-shadow-sm);
+}
+
+.summary-row-btn {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s ease;
+}
+
+.summary-row-btn:hover {
+  background: var(--zp-bg-elevated);
+}
+
+.summary-row-btn.is-selected {
+  background: var(--zp-accent-soft);
+}
+
+.summary-row-divider {
+  height: 1px;
+  margin: 3px 10px;
+  background: var(--zp-border);
+}
+
+.summary-row-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.summary-row-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--zp-text-primary);
+}
+
+.summary-row-sub {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--zp-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.summary-row-num {
+  font-size: 21px;
+  font-weight: 800;
+  color: var(--zp-text-primary);
+  padding-left: 6px;
+}
+
+/* Unmanaged Config Banner */
+.adopt-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 15px;
+  border-radius: 12px;
+  background: var(--zp-accent-soft);
+  border: 1px solid rgba(99, 102, 241, 0.24);
+  font-size: 13px;
+  color: var(--zp-text-primary);
+}
+
+.adopt-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.adopt-banner-icon {
+  color: var(--zp-accent);
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+/* 2. Workspace Navigation & Filter Bar */
+.workspace-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-bottom: 13px;
+  border-bottom: 1px solid var(--zp-border);
+}
+
+.workspace-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 11px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+}
+
+.workspace-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 13px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--zp-text-secondary);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+
+.workspace-tab:hover {
+  color: var(--zp-text-primary);
+}
+
+.workspace-tab.is-active {
+  background: var(--zp-bg-surface);
+  color: var(--zp-accent);
+  box-shadow: var(--zp-shadow-sm);
+}
+
+.workspace-count {
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 11.5px;
+  background: var(--zp-code-bg);
+  color: var(--zp-text-secondary);
+}
+
+.workspace-tab.is-active .workspace-count {
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+}
+
+.workspace-runtimes {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.runtime-chip {
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 99px;
+  background: var(--zp-emerald-soft);
+  color: var(--zp-emerald);
+}
+
+.runtime-btn {
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--zp-border);
+  background: var(--zp-bg-elevated);
+  color: var(--zp-text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.runtime-btn:hover {
+  border-color: var(--zp-accent);
+  color: var(--zp-accent);
+}
+
+.workspace-body {
+  padding-top: 14px;
+}
+
+.filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 99px;
+  border: 1px solid var(--zp-border);
+  background: var(--zp-bg-surface);
+  color: var(--zp-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.filter-pill:hover {
+  border-color: var(--zp-border-strong);
+  color: var(--zp-text-primary);
+}
+
+.filter-pill.is-active {
+  border-color: var(--zp-accent);
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+  font-weight: 600;
+}
+
+.filter-pill-count {
+  font-size: 11px;
+  opacity: 0.78;
+}
+
+/* 3. Refined Table Cells (:deep required for VNodes rendered inside NDataTable) */
+:deep(.site-cell-main) {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0;
+  min-width: 0;
+}
+
+:deep(.site-cell-stack) {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+:deep(.site-cell-domain-row) {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+:deep(.site-primary-link) {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--zp-text-primary);
+  text-decoration: none;
+  transition: color 0.14s ease;
+}
+
+:deep(.site-primary-link:hover) {
+  color: var(--zp-accent);
+  text-decoration: underline;
+}
+
+:deep(.site-primary-text),
+:deep(.cert-title-text) {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--zp-text-primary);
+}
+
+:deep(.site-extra-count) {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--zp-code-bg);
+  color: var(--zp-text-secondary);
+  cursor: default;
+}
+
+:deep(.site-cell-sub) {
+  font-size: 11.5px;
+  color: var(--zp-text-muted);
+  line-height: 1.35;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.is-warn-text,
+:deep(.is-warn-text) {
+  color: var(--zp-amber) !important;
+  font-weight: 600;
+}
+
+:deep(.site-target-box) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+:deep(.site-target-arrow) {
+  color: var(--zp-accent);
+  font-weight: 700;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+:deep(.site-target-code) {
+  display: inline-block;
+  max-width: 100%;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+:deep(.site-http-tag-wrap) {
+  display: inline-flex;
+  cursor: pointer;
+}
+
+:deep(.site-http-tag) {
+  color: var(--zp-text-muted);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+:deep(.site-http-tag-wrap:hover .site-http-tag) {
+  background-color: var(--zp-accent-soft);
+  color: var(--zp-accent);
+}
+
+:deep(.row-actions) {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+:deep(.cert-domains-wrap) {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+:deep(.cert-domain-chip) {
+  font-size: 11.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+
+:deep(.cert-expiry-cell) {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-right: 12px;
+}
+
+:deep(.cert-expiry-top) {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-size: 12.5px;
+}
+
+/* 4. Onboarding Quick-Start & Empty States */
+.onboarding-panel {
+  padding: 28px 20px 22px;
+  border-radius: 12px;
+  background: var(--zp-bg-elevated);
+  border: 1px dashed var(--zp-border-strong);
+}
+
+.onboarding-panel.is-compact {
+  padding: 34px 20px;
+}
+
+.onboarding-head {
+  max-width: 540px;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.onboarding-icon {
+  width: 46px;
+  height: 46px;
+  margin: 0 auto 12px;
+  border-radius: 13px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+}
+
+.onboarding-icon.is-amber {
+  background: var(--zp-amber-soft);
+  color: var(--zp-amber);
+}
+
+.onboarding-icon.is-sky {
+  background: var(--zp-sky-soft);
+  color: var(--zp-sky);
+}
+
+.onboarding-title {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--zp-text-primary);
+}
+
+.onboarding-desc {
+  margin-top: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--zp-text-secondary);
+}
+
+.quickstart-grid {
+  margin-top: 22px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(225px, 1fr));
+  gap: 10px;
+}
+
+.quickstart-tile {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 13px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--zp-border);
+  background: var(--zp-bg-surface);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.16s ease, transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.quickstart-tile:hover {
+  border-color: var(--zp-accent);
+  transform: translateY(-1px);
+  box-shadow: var(--zp-shadow-sm);
+}
+
+.quickstart-tile.is-highlight {
+  border-color: rgba(99, 102, 241, 0.35);
+  background:
+    radial-gradient(180px 90px at 100% 0%, var(--zp-accent-soft), transparent 75%),
+    var(--zp-bg-surface);
+}
+
+.quickstart-tile-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+}
+
+.quickstart-tile-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--zp-text-primary);
+}
+
+.quickstart-tile-desc {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--zp-text-muted);
+}
+
+.empty-filter-box {
+  padding: 36px 16px;
+  text-align: center;
+  border-radius: 11px;
+  background: var(--zp-bg-elevated);
+  border: 1px dashed var(--zp-border);
+}
+
+.empty-filter-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--zp-text-primary);
+}
+
+.empty-filter-sub {
+  margin-top: 5px;
+  font-size: 12.5px;
+  color: var(--zp-text-muted);
+}
+
+/* 5. Create Site Modal Architecture Picker & Form Sections */
+.modal-arch-picker {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 7px;
+  margin-bottom: 16px;
+}
+
+@media (max-width: 620px) {
+  .modal-arch-picker {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.arch-chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--zp-border-strong);
+  background: var(--zp-bg-elevated);
+  color: var(--zp-text-secondary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.arch-chip:hover {
+  border-color: var(--zp-accent);
+  color: var(--zp-text-primary);
+}
+
+.arch-chip.is-active {
+  border-color: var(--zp-accent);
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+  box-shadow: 0 0 0 1px var(--zp-accent) inset;
+}
+
+.form-section-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--zp-text-muted);
+  margin: 6px 0 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--zp-border);
+}
+
+/* 6. External Config Modal Split Grid */
+.ext-adopt-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  border-radius: 10px;
+  background: var(--zp-accent-soft);
+}
+
+.ext-split-grid {
+  display: grid;
+  grid-template-columns: minmax(280px, 345px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+@media (max-width: 780px) {
+  .ext-split-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ext-file-list {
+  max-height: 480px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 4px;
+}
+
+.ext-file-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--zp-border);
+  background: var(--zp-bg-surface);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.ext-file-item:hover {
+  border-color: var(--zp-border-strong);
+}
+
+.ext-file-item.is-selected {
+  border-color: var(--zp-accent);
+  background: var(--zp-accent-soft);
+}
+
+.ext-editor-pane {
+  border: 1px solid var(--zp-border);
+  border-radius: 10px;
+  padding: 12px;
+  background: var(--zp-bg-surface);
+}
+</style>

@@ -50,3 +50,30 @@ func TestCheckAPIKeyScopeForRequest(t *testing.T) {
 		t.Fatalf("* key should allow panel settings, got: %v", err)
 	}
 }
+
+func TestValidatePanelLogoValue(t *testing.T) {
+	validCases := []string{
+		"",
+		"https://cdn.example.com/brand/logo.png",
+		"data:image/png;base64,iVBORw0KGgo=",
+		"data:image/svg+xml;base64,PHN2Zy8+",
+	}
+	for _, tc := range validCases {
+		if _, err := validatePanelLogoValue(tc); err != nil {
+			t.Fatalf("expected %q to be valid logo, got err: %v", tc, err)
+		}
+	}
+
+	invalidCases := []string{
+		"javascript:alert(1)",
+		"data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+		"data:image/png;base64,!!!not-base64!!!",
+		"https://evil.example.com/\"><script>",
+		"/etc/passwd",
+	}
+	for _, tc := range invalidCases {
+		if _, err := validatePanelLogoValue(tc); err == nil {
+			t.Fatalf("expected %q to be rejected as unsafe panel logo", tc)
+		}
+	}
+}

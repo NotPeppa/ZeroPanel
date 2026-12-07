@@ -5,14 +5,17 @@ import { NCard, NForm, NFormItem, NInput, NButton, NAlert, NSpace, NTag } from '
 import { apiRequest, getEntryBase, setCSRFToken, type PublicAuthProviders, type UserInfo } from '../api'
 import ZpIcon from '../components/ZpIcon.vue'
 import ZpLogo from '../components/ZpLogo.vue'
+import { setCustomPanelLogo } from '../brand'
 
-defineProps<{
+const props = defineProps<{
   dark?: boolean
+  panelName?: string
 }>()
 
 const emit = defineEmits<{
   (e: 'logged-in', user: UserInfo): void
   (e: 'toggle-theme'): void
+  (e: 'panel-name-changed', name: string): void
 }>()
 
 const router = useRouter()
@@ -27,6 +30,7 @@ const errorMsg = ref('')
 const passwordEnabled = ref(true)
 const oidcEnabled = ref(false)
 const oidcProviderName = ref('SSO 单点登录')
+const loadedPanelName = ref('')
 
 function startOIDCLogin() {
   redirectOIDCLoading.value = true
@@ -45,6 +49,13 @@ onMounted(async () => {
     passwordEnabled.value = prov.password_enabled !== false
     oidcEnabled.value = Boolean(prov.oidc_enabled)
     oidcProviderName.value = prov.provider_name || 'SSO 单点登录'
+    if (prov.panel_name) {
+      loadedPanelName.value = prov.panel_name
+      emit('panel-name-changed', prov.panel_name)
+    }
+    if (prov.panel_logo !== undefined) {
+      setCustomPanelLogo(prov.panel_logo)
+    }
     if (prov.oidc_enabled && prov.auto_redirect && !oidcErr && !noRedirect) {
       startOIDCLogin()
     }
@@ -109,7 +120,7 @@ async function onSubmit() {
         <ZpLogo :size="48" />
         <div>
           <div class="brand-title">
-            ZeroPanel
+            {{ loadedPanelName || props.panelName || 'ZeroPanel' }}
             <n-tag size="tiny" type="primary" :bordered="false" round style="margin-left: 8px">
               Native Ops
             </n-tag>

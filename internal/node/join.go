@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,6 +38,7 @@ type EnrollResponse struct {
 	CACertPEM            string `json:"ca_cert_pem"`
 	MasterIdentityPubB64 string `json:"master_identity_pub_b64"`
 	ProtocolVersion      int    `json:"protocol_version"`
+	StripEntryFromURL    bool   `json:"strip_entry_from_url,omitempty"`
 }
 
 // JoinMaster enrolls the current server into a Master node via CSR + 15m single-use token (§15.2).
@@ -53,7 +55,7 @@ func JoinMaster(ctx context.Context, cfgPath, masterURL, token string, insecureT
 		return nil, errors.New("master URL 和接入 token 不能为空")
 	}
 	if !strings.HasPrefix(masterURL, "http://") && !strings.HasPrefix(masterURL, "https://") {
-		return nil, errors.New("master URL 必须包含协议与安全入口（如 https://1.2.3.4:9800/a8f3k2x9q7）")
+		return nil, errors.New("master URL 必须包含协议与端口（如 https://1.2.3.4:9800）")
 	}
 
 	host, _ := os.Hostname()
@@ -104,6 +106,7 @@ func JoinMaster(ctx context.Context, cfgPath, masterURL, token string, insecureT
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(HeaderEnrollToken, token)
 
 	resp, err := httpCli.Do(req)
 	if err != nil {
@@ -152,9 +155,14 @@ func JoinMaster(ctx context.Context, cfgPath, masterURL, token string, insecureT
 		return nil, err
 	}
 
+	persistedMasterURL := masterURL
+	if enrollRes.StripEntryFromURL {
+		persistedMasterURL = stripLastURLPathSegment(masterURL)
+	}
+
 	cfg.Node.Role = "agent"
 	cfg.Node.ID = enrollRes.NodeID
-	cfg.Node.MasterURL = masterURL
+	cfg.Node.MasterURL = persistedMasterURL
 	cfg.Node.MasterInsecureTLS = insecureTLS
 	if err := cfg.Save(cfgPath); err != nil {
 		return nil, err
@@ -195,4 +203,19 @@ func LoadSavedMasterIdentityPub(cfg *config.Config) ed25519.PublicKey {
 		return nil
 	}
 	return ed25519.PublicKey(pub)
+}
+
+func stripLastURLPathSegment(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	trimmed := strings.TrimRight(u.Path, "/")
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		u.Path = trimmed[:idx]
+	} else {
+		u.Path = ""
+	}
+	u.RawPath = ""
+	return strings.TrimRight(u.String(), "/")
 }
