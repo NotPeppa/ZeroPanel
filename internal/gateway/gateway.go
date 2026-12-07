@@ -227,7 +227,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		g.tunnelHub.HandleIncomingWSWithMode(w, r, extractRemoteIP(r.RemoteAddr), true)
+		g.tunnelHub.HandleIncomingWSWithMode(w, r, security.ExtractRealClientIP(r), true)
 		return
 	}
 	if reqPath == "/api/v1/nodes/enroll" {
@@ -235,7 +235,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		g.handleStealthEnroll(w, r, extractRemoteIP(r.RemoteAddr))
+		g.handleStealthEnroll(w, r, security.ExtractRealClientIP(r))
 		return
 	}
 
@@ -265,7 +265,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if subPath == "" {
 		subPath = "/"
 	}
-	clientIP := extractRemoteIP(r.RemoteAddr)
+	clientIP := security.ExtractRealClientIP(r)
 
 	// Agent mTLS/cert-authenticated reverse tunnel endpoint (§15.2)
 	if subPath == "/_tunnel/ws" {
@@ -508,14 +508,6 @@ func extractNodeID(subPath string) string {
 		}
 	}
 	return "local"
-}
-
-func extractRemoteIP(remoteAddr string) string {
-	host, _, err := net.SplitHostPort(remoteAddr)
-	if err == nil && host != "" {
-		return host
-	}
-	return remoteAddr
 }
 
 func sameOriginHost(originURL, reqHost string) bool {

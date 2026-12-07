@@ -64,6 +64,11 @@ type CoreServer struct {
 	nodesMu       sync.RWMutex
 	onlineNodes   map[string]time.Time
 	nodeTelemetry map[string]node.AgentTelemetrySnapshot
+
+	localAddrMu   sync.Mutex
+	localAddrHost string
+	localAddrIP   string
+	localAddrExp  time.Time
 }
 
 func NewCoreServer(opts Options) *CoreServer {

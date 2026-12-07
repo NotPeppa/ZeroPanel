@@ -188,7 +188,7 @@ const repoColumns: DataTableColumns<RepoCatalogItem> = [
   }
 ]
 
-async function loadFirewall() {
+async function loadFirewall(notifySynced = false) {
   loadingFW.value = true
   try {
     const res = await apiRequest<FirewallStateResponse>('/nodes/local/firewall')
@@ -200,6 +200,9 @@ async function loadFirewall() {
     sshPorts.value = res.ssh_ports?.length ? res.ssh_ports : [22]
     candidates.value = res.candidates || []
     rules.value = res.rules || []
+    if (notifySynced) {
+      message.success(`已同步本机防火墙规则（共 ${rules.value.length} 条）`)
+    }
   } catch (err: any) {
     message.error(err?.message || '加载防火墙状态失败')
   } finally {
@@ -465,6 +468,11 @@ onMounted(() => {
               <n-input v-model:value="ruleRemark" size="small" placeholder="备注说明" style="width: 150px" />
               <n-button size="small" type="primary" :loading="addingRule" @click="addRule">+ 添加规则</n-button>
             </n-space>
+
+            <n-button size="small" secondary :loading="loadingFW" @click="loadFirewall(true)">
+              <template #icon><ZpIcon name="refresh" :size="14" /></template>
+              同步系统规则
+            </n-button>
           </div>
 
           <n-data-table :columns="fwColumns" :data="rules" :loading="loadingFW" :bordered="false" size="small" />

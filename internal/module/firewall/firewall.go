@@ -77,6 +77,13 @@ func (m *Module) handleGetFirewall(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	backendName := m.plat.Firewall().Name()
+	sshPorts := detectSSHPorts()
+
+	if info.OS == "linux" && os.Geteuid() == 0 && backendName != "" && backendName != "none" {
+		m.syncLiveOSRules(r.Context(), backendName, sshPorts)
+	}
+
 	rules, err := m.store.ListFirewallRules(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
@@ -86,12 +93,12 @@ func (m *Module) handleGetFirewall(w http.ResponseWriter, r *http.Request) {
 		rules = []store.FirewallRule{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"backend":       m.plat.Firewall().Name(),
+		"backend":       backendName,
 		"os":            info.OS,
 		"distro_family": info.Family,
 		"node_role":     m.cfg.Node.Role,
 		"panel_port":    m.cfg.Server.Port,
-		"ssh_ports":     detectSSHPorts(),
+		"ssh_ports":     sshPorts,
 		"candidates":    fw.ListCandidates(info),
 		"rules":         rules,
 	})
@@ -342,6 +349,33 @@ func (m *Module) handleDeleteRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "RULE_NOT_FOUND", "防火墙规则不存在", nil)
 		return
 	}
+
+	// Self-lockout guard on delete: when firewall is active, prevent deleting the last global allow rule covering Panel or SSH TCP ports.
+	if os.Geteuid() == 0 && m.plat.Firewall().Name() != "none" &&
+		rule.RuleType == "port" && rule.Action == "allow" && rule.SourceIP == "" && fw.ProtoIncludesTCP(rule.Proto) {
+		allRules, _ := m.store.ListFirewallRules(r.Context())
+		var remaining []store.FirewallRule
+		for _, er := range allRules {
+			if er.ID != rule.ID {
+				remaining = append(remaining, er)
+			}
+		}
+		if m.cfg.Node.Role != "agent" && m.cfg.Server.Port > 0 &&
+			portRangeContains(rule.PortRange, m.cfg.Server.Port) &&
+			!hasAllowRuleForTCPPort(remaining, m.cfg.Server.Port) {
+			writeErr(w, http.StatusBadRequest, "SELF_LOCKOUT_PREVENTED",
+				fmt.Sprintf("当前防火墙正在运行，禁止删除唯一的面板端口 (%d/tcp) 放行规则，以免面板失联", m.cfg.Server.Port), nil)
+			return
+		}
+		for _, sp := range detectSSHPorts() {
+			if portRangeContains(rule.PortRange, sp) && !hasAllowRuleForTCPPort(remaining, sp) {
+				writeErr(w, http.StatusBadRequest, "SELF_LOCKOUT_PREVENTED",
+					fmt.Sprintf("当前防火墙正在运行，禁止删除唯一的 SSH 端口 (%d/tcp) 放行规则，以免服务器失联", sp), nil)
+				return
+			}
+		}
+	}
+
 	if os.Geteuid() == 0 {
 		_ = m.plat.Firewall().RemoveRule(system.FirewallRuleSpec{
 			RuleType:  rule.RuleType,
@@ -558,6 +592,151 @@ func hasAllowRuleForTCPPort(rules []store.FirewallRule, port int) bool {
 		}
 	}
 	return false
+}
+
+// syncLiveOSRules discovers pre-existing or out-of-band CLI rules from the active OS firewall,
+// imports any uncovered rules into SQLite, and prunes stale rows that were removed out-of-band via CLI.
+func (m *Module) syncLiveOSRules(ctx context.Context, backendName string, sshPorts []int) {
+	discovered, err := fw.DiscoverLiveRules(ctx, backendName, nil)
+	if err != nil {
+		return
+	}
+	existing, err := m.store.ListFirewallRules(ctx)
+	if err != nil {
+		return
+	}
+
+	makeKey := func(ruleType, action, singleProto, portRange, sourceIP string) string {
+		if ruleType != "port" {
+			singleProto = "ip"
+			portRange = ""
+		}
+		return fmt.Sprintf("%s|%s|%s|%s|%s",
+			strings.ToLower(ruleType),
+			strings.ToLower(action),
+			strings.ToLower(singleProto),
+			strings.TrimSpace(portRange),
+			strings.TrimSpace(sourceIP),
+		)
+	}
+
+	liveSet := make(map[string]struct{}, len(discovered)*2)
+	for _, d := range discovered {
+		sp := d.Spec
+		if sp.RuleType == "port" {
+			for _, p := range fw.ExpandProtos(sp.Proto) {
+				liveSet[makeKey("port", sp.Action, p, sp.PortRange, sp.SourceIP)] = struct{}{}
+			}
+		} else if sp.RuleType == "ip" && sp.SourceIP != "" {
+			liveSet[makeKey("ip", sp.Action, "ip", "", sp.SourceIP)] = struct{}{}
+		}
+	}
+
+	// Prune SQLite rows that were deleted out-of-band via CLI while the firewall daemon is active.
+	var retained []store.FirewallRule
+	for _, er := range existing {
+		if backendName == "iptables" && strings.Contains(er.SourceIP, ":") {
+			retained = append(retained, er)
+			continue
+		}
+		stillAlive := false
+		if er.RuleType == "port" {
+			for _, p := range fw.ExpandProtos(er.Proto) {
+				if _, ok := liveSet[makeKey(er.RuleType, er.Action, p, er.PortRange, er.SourceIP)]; ok {
+					stillAlive = true
+					break
+				}
+			}
+		} else {
+			_, stillAlive = liveSet[makeKey(er.RuleType, er.Action, "ip", "", er.SourceIP)]
+		}
+		if stillAlive {
+			retained = append(retained, er)
+		} else {
+			_ = m.store.DeleteFirewallRule(ctx, er.ID)
+		}
+	}
+	existing = retained
+
+	covered := make(map[string]struct{}, len(existing)*2)
+	for _, er := range existing {
+		if er.RuleType == "port" {
+			for _, p := range fw.ExpandProtos(er.Proto) {
+				covered[makeKey(er.RuleType, er.Action, p, er.PortRange, er.SourceIP)] = struct{}{}
+			}
+		} else {
+			covered[makeKey(er.RuleType, er.Action, "ip", "", er.SourceIP)] = struct{}{}
+		}
+	}
+
+	upperBackend := strings.ToUpper(backendName)
+	for _, d := range discovered {
+		sp := d.Spec
+		if sp.RuleType == "port" {
+			var missingProtos []string
+			for _, p := range fw.ExpandProtos(sp.Proto) {
+				if _, ok := covered[makeKey("port", sp.Action, p, sp.PortRange, sp.SourceIP)]; !ok {
+					missingProtos = append(missingProtos, p)
+				}
+			}
+			if len(missingProtos) == 0 {
+				continue
+			}
+			finalProto := missingProtos[0]
+			if len(missingProtos) >= 2 {
+				finalProto = "tcp+udp"
+			}
+
+			remark := strings.TrimSpace(d.Remark)
+			isGenericRemark := remark == "" || strings.HasPrefix(remark, "系统已有规则")
+			if isGenericRemark && sp.Action == "allow" && sp.SourceIP == "" && fw.ProtoIncludesTCP(finalProto) {
+				if m.cfg.Node.Role != "agent" && m.cfg.Server.Port > 0 && portRangeContains(sp.PortRange, m.cfg.Server.Port) {
+					remark = fmt.Sprintf("ZeroPanel 面板端口 (%s 同步)", upperBackend)
+				} else {
+					for _, sshP := range sshPorts {
+						if portRangeContains(sp.PortRange, sshP) {
+							remark = fmt.Sprintf("SSH 远程连接端口 (%s 同步)", upperBackend)
+							break
+						}
+					}
+				}
+			}
+			if remark == "" {
+				remark = fmt.Sprintf("系统已有规则 (%s)", upperBackend)
+			}
+
+			if _, err := m.store.CreateFirewallRule(ctx, &store.FirewallRule{
+				RuleType:  "port",
+				Action:    sp.Action,
+				Proto:     finalProto,
+				PortRange: sp.PortRange,
+				SourceIP:  sp.SourceIP,
+				Remark:    remark,
+			}); err == nil {
+				for _, p := range missingProtos {
+					covered[makeKey("port", sp.Action, p, sp.PortRange, sp.SourceIP)] = struct{}{}
+				}
+			}
+		} else if sp.RuleType == "ip" && sp.SourceIP != "" {
+			k := makeKey("ip", sp.Action, "ip", "", sp.SourceIP)
+			if _, ok := covered[k]; ok {
+				continue
+			}
+			remark := strings.TrimSpace(d.Remark)
+			if remark == "" {
+				remark = fmt.Sprintf("系统已有规则 (%s)", upperBackend)
+			}
+			if _, err := m.store.CreateFirewallRule(ctx, &store.FirewallRule{
+				RuleType: "ip",
+				Action:   sp.Action,
+				Proto:    "tcp",
+				SourceIP: sp.SourceIP,
+				Remark:   remark,
+			}); err == nil {
+				covered[k] = struct{}{}
+			}
+		}
+	}
 }
 
 // detectSSHPorts inspects sshd_config (+ sshd_config.d) and live sshd listening sockets, falling back to 22.

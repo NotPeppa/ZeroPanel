@@ -496,13 +496,50 @@ func (f *ufwBackend) ApplyRule(rule system.FirewallRuleSpec) error {
 func (f *ufwBackend) RemoveRule(rule system.FirewallRuleSpec) error {
 	bin := f.cmdBin()
 	var lastErr error
+	anySucceeded := false
 	for _, sub := range expandRuleSpecs(rule) {
 		args := buildUFWArgs(true, sub)
 		if _, err := f.runner.Run(context.Background(), 15*time.Second, bin, args...); err != nil {
 			lastErr = err
+		} else {
+			anySucceeded = true
 		}
 	}
+	// Also clean up bare dual-proto UFW rules added via CLI (`ufw allow 443` without `/tcp` or `/udp`).
+	if rule.RuleType == "port" && (rule.Proto == "tcp+udp" || !anySucceeded) {
+		bareArgs := buildUFWBarePortArgs(true, rule)
+		if len(bareArgs) > 0 {
+			if _, err := f.runner.Run(context.Background(), 15*time.Second, bin, bareArgs...); err == nil {
+				anySucceeded = true
+			}
+		}
+	}
+	if anySucceeded {
+		return nil
+	}
 	return lastErr
+}
+
+func buildUFWBarePortArgs(del bool, rule system.FirewallRuleSpec) []string {
+	if rule.RuleType != "port" || rule.PortRange == "" {
+		return nil
+	}
+	verb := "allow"
+	if rule.Action == "drop" {
+		verb = "deny"
+	}
+	var args []string
+	if del {
+		args = append(args, "delete")
+	}
+	args = append(args, verb)
+	portExpr := strings.ReplaceAll(rule.PortRange, "-", ":")
+	if rule.SourceIP != "" {
+		args = append(args, "from", rule.SourceIP, "to", "any", "port", portExpr)
+	} else {
+		args = append(args, portExpr)
+	}
+	return args
 }
 
 func buildUFWArgs(del bool, rule system.FirewallRuleSpec) []string {

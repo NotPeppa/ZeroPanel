@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
 
+	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/lifecycle"
 	"github.com/NotPeppa/ZeroPanel/internal/node"
 	"github.com/NotPeppa/ZeroPanel/internal/notify"
@@ -77,6 +79,87 @@ func (s *CoreServer) EvaluateClusterNodesHealth(ctx context.Context) {
 	}
 }
 
+// resolveLocalNodeAddress determines a real display IP for the `local` node in Cluster Nodes view:
+// 1. If accessed via or configured with a public IP literal, uses that IP directly;
+// 2. If accessed via or configured with a public domain that resolves to a non-Cloudflare global IP (e.g. NAT cloud VM with EIP), caches and uses that resolved public IP;
+// 3. Otherwise falls back to the host's primary non-loopback network interface IP.
+func (s *CoreServer) resolveLocalNodeAddress(r *http.Request, cfg config.Config) string {
+	candidates := []string{strings.TrimSpace(cfg.Server.Domain)}
+	if r != nil && strings.TrimSpace(r.Host) != "" {
+		candidates = append(candidates, security.ExtractRemoteHost(r.Host))
+	}
+
+	for _, cand := range candidates {
+		cand = strings.ToLower(strings.Trim(cand, "[] "))
+		if cand == "" || cand == "localhost" {
+			continue
+		}
+		if ip := net.ParseIP(cand); ip != nil {
+			if !ip.IsLoopback() && ip.IsGlobalUnicast() && !ip.IsPrivate() {
+				if ip4 := ip.To4(); ip4 != nil {
+					return ip4.String()
+				}
+				return ip.String()
+			}
+			continue
+		}
+		if !strings.Contains(cand, ".") ||
+			strings.HasSuffix(cand, ".local") ||
+			strings.HasSuffix(cand, ".internal") ||
+			strings.HasSuffix(cand, ".openstacklocal") {
+			continue
+		}
+
+		s.localAddrMu.Lock()
+		if s.localAddrHost == cand && time.Now().Before(s.localAddrExp) {
+			cached := s.localAddrIP
+			s.localAddrMu.Unlock()
+			if cached != "" {
+				return cached
+			}
+			continue
+		}
+		s.localAddrMu.Unlock()
+
+		lookupCtx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		addrs, err := net.DefaultResolver.LookupIPAddr(lookupCtx, cand)
+		cancel()
+
+		resolvedPublic := ""
+		if err == nil {
+			var v6Fallback string
+			for _, a := range addrs {
+				ip := a.IP
+				if ip == nil || ip.IsLoopback() || ip.IsPrivate() || !ip.IsGlobalUnicast() || security.IsCloudflareIP(ip) {
+					continue
+				}
+				if ip4 := ip.To4(); ip4 != nil {
+					resolvedPublic = ip4.String()
+					break
+				}
+				if v6Fallback == "" {
+					v6Fallback = ip.String()
+				}
+			}
+			if resolvedPublic == "" {
+				resolvedPublic = v6Fallback
+			}
+		}
+
+		s.localAddrMu.Lock()
+		s.localAddrHost = cand
+		s.localAddrIP = resolvedPublic
+		s.localAddrExp = time.Now().Add(10 * time.Minute)
+		s.localAddrMu.Unlock()
+
+		if resolvedPublic != "" {
+			return resolvedPublic
+		}
+	}
+
+	return config.DetectPrimaryIP()
+}
+
 // handleListNodes returns the local node + all enrolled Agent nodes and their online tunnel status (§15.4).
 func (s *CoreServer) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -111,7 +194,7 @@ func (s *CoreServer) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		Arch:            info.Arch,
 		Version:         version.Short(),
 		ProtocolVersion: node.ProtocolVersion,
-		Address:         "127.0.0.1",
+		Address:         s.resolveLocalNodeAddress(r, cfgSnap),
 		LastSeenAt:      &now,
 		MetricsReady:    localTel.Sampled,
 		CPUPercent:      localTel.CPUPercent,
@@ -497,6 +580,9 @@ func (s *CoreServer) handleInternalAuthorizeNode(w http.ResponseWriter, r *http.
 	}
 	serialHex, err := node.VerifyTunnelHandshake(req.NodeID, req.CertB64, req.Proof, caCertPEM, time.Now())
 	if err != nil {
+		if s.opts.Logger != nil {
+			s.opts.Logger.Warn("rejected agent tunnel handshake", "node", req.NodeID, "ip", req.RemoteAddr, "err", err)
+		}
 		WriteError(w, http.StatusUnauthorized, "TUNNEL_AUTH_FAILED", err.Error(), nil)
 		return
 	}
