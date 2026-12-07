@@ -10,6 +10,10 @@ on:
         description: 'Release tag to publish (e.g. v0.1.0 or v0.2.0-beta.1)'
         required: true
         type: string
+      notes:
+        description: 'Optional release highlights prepended to auto-generated changelog'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -136,24 +140,68 @@ jobs:
             fi
           done
 
-      - name: Generate update manifest.json
+      - name: Generate update manifest.json & release notes
         env:
           REPO: ${{ github.repository }}
           TAG: ${{ steps.meta.outputs.tag }}
           VER: ${{ steps.meta.outputs.version }}
           PUBLISHED_AT: ${{ steps.meta.outputs.built }}
           IS_PRE: ${{ steps.meta.outputs.prerelease }}
+          EXTRA_NOTES: ${{ inputs.notes }}
         shell: bash
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib
+          import hashlib, json, os, pathlib, subprocess, urllib.request
 
           repo = os.environ["REPO"]
           tag = os.environ["TAG"]
           ver = os.environ["VER"]
           pub_at = os.environ["PUBLISHED_AT"]
           is_pre = os.environ["IS_PRE"] == "true"
+          extra_notes = (os.environ.get("EXTRA_NOTES") or "").strip()
           dl_base = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def git_out(args: list[str]) -> str:
+              res = subprocess.run(["git", *args], capture_output=True, text=True)
+              return res.stdout.strip() if res.returncode == 0 else ""
+
+          def build_changelog() -> str:
+              sections: list[str] = []
+              if extra_notes:
+                  sections.append(extra_notes)
+
+              # Include annotated tag body if tag object exists and carries release notes
+              if git_out(["cat-file", "-t", tag]) == "tag":
+                  tag_body = git_out(["for-each-ref", f"refs/tags/{tag}", "--format=%(contents)"])
+                  if "-----BEGIN" in tag_body:
+                      tag_body = tag_body.split("-----BEGIN", 1)[0].strip()
+                  if tag_body and tag_body != tag and tag_body != f"ZeroPanel {tag}":
+                      sections.append(tag_body)
+
+              # Discover previous tag to compute commit range
+              all_tags_raw = git_out(["tag", "--list", "v*", "--sort=-creatordate"])
+              all_tags = [t.strip() for t in all_tags_raw.splitlines() if t.strip() and t.strip() != tag]
+              prev_tag = ""
+              for cand in all_tags:
+                  if not is_pre and "-" in cand:
+                      continue
+                  # Ensure candidate is an ancestor of HEAD
+                  anc = subprocess.run(["git", "merge-base", "--is-ancestor", cand, "HEAD"])
+                  if anc.returncode == 0:
+                      prev_tag = cand
+                      break
+
+              if prev_tag:
+                  commits = git_out(["log", "--no-merges", "--pretty=format:• %s (%h)", f"{prev_tag}..HEAD"])
+                  if commits:
+                      sections.append(f"主要变更（{prev_tag} → {tag}）：\n{commits}")
+              else:
+                  commits = git_out(["log", "--no-merges", "-n", "15", "--pretty=format:• %s (%h)"])
+                  if commits:
+                      sections.append(f"主要变更：\n{commits}")
+
+              text = "\n\n".join(s for s in sections if s.strip()).strip()
+              return text or f"ZeroPanel {tag} 正式发布"
 
           def build_asset(arch: str) -> dict:
               bin_name = f"zp-linux-{arch}"
@@ -167,22 +215,34 @@ jobs:
                   "minisig": minisig_val,
               }
 
+          notes_text = build_changelog()
           channel_obj = {
               "version": ver,
               "published_at": pub_at,
-              "notes": f"ZeroPanel {tag}",
+              "notes": notes_text,
               "assets": {
                   "linux-amd64": build_asset("amd64"),
                   "linux-arm64": build_asset("arm64"),
               },
           }
 
+          stable_obj: dict = {} if is_pre else channel_obj
+          if is_pre:
+              try:
+                  latest_url = f"https://github.com/{repo}/releases/latest/download/manifest.json"
+                  with urllib.request.urlopen(latest_url, timeout=5) as resp:
+                      prev_mf = json.loads(resp.read().decode("utf-8"))
+                      if isinstance(prev_mf.get("stable"), dict) and prev_mf["stable"].get("version"):
+                          stable_obj = prev_mf["stable"]
+              except Exception:
+                  pass
+
           manifest = {
-              "stable": {} if is_pre else channel_obj,
+              "stable": stable_obj,
               "beta": channel_obj,
           }
           out_path = pathlib.Path("dist/manifest.json")
-          out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          out_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
           print(out_path.read_text())
           PY
 

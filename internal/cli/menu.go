@@ -326,7 +326,11 @@ func (a *Actions) dispatchMenuChoice(ctx context.Context, reader *bufio.Reader, 
 			return
 		}
 		fmt.Fprintf(a.Out, "发现新版本 v%s (当前 v%s):\n%s\n", res.LatestVersion, res.CurrentVersion, res.Notes)
-		fmt.Fprint(a.Out, "确认校验 Minisign 签名并自动升级吗？[y/N]: ")
+		if strings.TrimSpace(res.Asset.Minisig) != "" {
+			fmt.Fprint(a.Out, "确认校验 SHA-256 与 Minisign 签名并自动升级吗？[y/N]: ")
+		} else {
+			fmt.Fprint(a.Out, "确认通过 HTTPS 校验 SHA-256 并自动升级吗？[y/N]: ")
+		}
 		ans, _ := readLine(reader)
 		if !strings.EqualFold(strings.TrimSpace(ans), "y") {
 			fmt.Fprintln(a.Out, "已取消更新。")

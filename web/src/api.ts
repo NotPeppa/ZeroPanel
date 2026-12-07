@@ -374,6 +374,56 @@ export interface WebEngineStatus {
   version_options?: WebEngineVersionOption[]
 }
 
+export interface ExternalNginxServerBlock {
+  index: number
+  domains: string[]
+  listen_ports: string[]
+  site_type: 'proxy' | 'php' | 'static'
+  root_dir: string
+  index_files: string
+  proxy_upstream: string
+  fastcgi_pass: string
+  ssl_cert_path: string
+  ssl_key_path: string
+  force_https: boolean
+  is_https_redirect_only: boolean
+  raw_block: string
+}
+
+export interface ExternalNginxCandidateItem {
+  name: string
+  domains: string[]
+  site_type: 'proxy' | 'php' | 'static'
+  root_dir: string
+  index_files: string
+  proxy_upstream: string
+  ssl_cert_path: string
+  ssl_key_path: string
+  force_https: boolean
+  raw_config: string
+  conflict_domains?: string[]
+}
+
+export interface ExternalNginxFileItem {
+  engine?: 'nginx' | 'caddy'
+  format?: string
+  path: string
+  real_path: string
+  is_symlink: boolean
+  is_main_config: boolean
+  size: number
+  mod_time: string
+  servers: ExternalNginxServerBlock[]
+  candidates: ExternalNginxCandidateItem[]
+  adoptable: boolean
+  adopt_note?: string
+}
+
+export interface ExternalNginxListResponse {
+  items: ExternalNginxFileItem[]
+  adoptable_count: number
+}
+
 export interface SiteItem {
   id: number
   name: string

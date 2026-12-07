@@ -30,23 +30,27 @@ import (
 var domainSyntaxRe = regexp.MustCompile(`^(\*\.)?[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
 type Module struct {
-	plat    system.Platform
-	cfg     *config.Config
-	store   *store.Store
-	tasks   *task.Manager
-	runner  *sysExec.Runner
-	engines map[string]webserver.WebServer
+	plat     system.Platform
+	cfg      *config.Config
+	store    *store.Store
+	tasks    *task.Manager
+	runner   *sysExec.Runner
+	ngEngine *nginx.Engine
+	cdEngine *caddy.Engine
+	engines  map[string]webserver.WebServer
 }
 
 func New(plat system.Platform, cfg *config.Config, st *store.Store, tasks *task.Manager, runner *sysExec.Runner) *Module {
 	ng := nginx.New(plat, runner, cfg.Paths.DataDir, cfg.Paths.RunDir)
 	cd := caddy.New(plat, runner, cfg.Paths.DataDir, cfg.Paths.RunDir)
 	return &Module{
-		plat:   plat,
-		cfg:    cfg,
-		store:  st,
-		tasks:  tasks,
-		runner: runner,
+		plat:     plat,
+		cfg:      cfg,
+		store:    st,
+		tasks:    tasks,
+		runner:   runner,
+		ngEngine: ng,
+		cdEngine: cd,
 		engines: map[string]webserver.WebServer{
 			"nginx": ng,
 			"caddy": cd,
@@ -129,6 +133,10 @@ func (m *Module) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/nodes/{node}/webserver/select", m.handleSelectWebServer)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/webserver/install", m.handleInstallWebServer)
 	mux.HandleFunc("DELETE /api/v1/nodes/{node}/webserver/{engine}", m.handleUninstallWebServer)
+	mux.HandleFunc("GET /api/v1/nodes/{node}/webserver/{engine}/external", m.handleListExternalWebConfigs)
+	mux.HandleFunc("GET /api/v1/nodes/{node}/webserver/{engine}/external/file", m.handleReadExternalWebFile)
+	mux.HandleFunc("PUT /api/v1/nodes/{node}/webserver/{engine}/external/file", m.handleSaveExternalWebFile)
+	mux.HandleFunc("POST /api/v1/nodes/{node}/webserver/{engine}/external/adopt", m.handleAdoptExternalWebFiles)
 
 	// Websites CRUD, Dynamic Language Runtimes & Site Users / Permissions (§9.3.1 & §9.3.2)
 	mux.HandleFunc("GET /api/v1/nodes/{node}/site-users", m.handleListSiteUsers)

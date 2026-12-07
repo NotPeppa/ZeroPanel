@@ -279,6 +279,49 @@ func TestExecuteUpgradeSignatureAutoRollbackAndManualRollback(t *testing.T) {
 	if string(rolledBackBin) != "binary-v0.1.0" {
 		t.Fatalf("expected manual rollback to restore binary-v0.1.0, got %q", string(rolledBackBin))
 	}
+
+	// 4. Zero-config unsigned mode: non-HTTPS remote URL must be rejected, mismatched SHA-256 rejected, and valid HTTPS + SHA-256 accepted
+	err = ExecuteUpgrade(ctx, plat, UpgradeSpec{
+		ConfigPath:     cfgPath,
+		TargetBinPath:  targetBin,
+		TargetVersion:  "0.2.1",
+		DownloadURL:    "http://insecure.example.com/zp-0.2.1",
+		ExpectedSHA256: newBinSHA,
+	}, UpgradeHooks{HTTPClient: mockHTTP})
+	if !errors.Is(err, ErrInsecureDownloadURL) {
+		t.Fatalf("expected ErrInsecureDownloadURL on plain HTTP unsigned upgrade, got %v", err)
+	}
+
+	err = ExecuteUpgrade(ctx, plat, UpgradeSpec{
+		ConfigPath:     cfgPath,
+		TargetBinPath:  targetBin,
+		TargetVersion:  "0.2.1",
+		DownloadURL:    "https://github.com/NotPeppa/ZeroPanel/releases/download/v0.2.1/zp-linux-amd64",
+		ExpectedSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
+	}, UpgradeHooks{HTTPClient: mockHTTP})
+	if !errors.Is(err, ErrHashMismatch) {
+		t.Fatalf("expected ErrHashMismatch on wrong SHA-256, got %v", err)
+	}
+
+	err = ExecuteUpgrade(ctx, plat, UpgradeSpec{
+		ConfigPath:     cfgPath,
+		TargetBinPath:  targetBin,
+		TargetVersion:  "0.2.1",
+		DownloadURL:    "https://github.com/NotPeppa/ZeroPanel/releases/download/v0.2.1/zp-linux-amd64",
+		ExpectedSHA256: newBinSHA,
+		Actor:          "admin",
+	}, UpgradeHooks{
+		HTTPClient:      mockHTTP,
+		RestartService:  func() error { return nil },
+		WaitHealthyFunc: func(context.Context) error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("expected valid HTTPS + SHA-256 unsigned upgrade to succeed, got %v", err)
+	}
+	unsignedUpgraded, _ := os.ReadFile(targetBin)
+	if string(unsignedUpgraded) != string(newBinPayload) {
+		t.Fatalf("expected binary upgraded via HTTPS + SHA-256, got %q", string(unsignedUpgraded))
+	}
 }
 
 func TestUninstallPreservesSitesAndHandlesCronModes(t *testing.T) {

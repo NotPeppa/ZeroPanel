@@ -425,23 +425,6 @@ func (e *Engine) Render(sites []store.Site, certs map[int64]store.Certificate, a
 		if !site.Enabled || len(site.Domains) == 0 {
 			continue
 		}
-		if rawTrim := strings.TrimSpace(site.RawWebConfig); rawTrim != "" {
-			if !strings.HasPrefix(rawTrim, "{") {
-				return nil, fmt.Errorf("站点 %q 当前锁定了 Nginx「完整配置覆盖」，切换至 Caddy 前请先在该站点的【配置预览】切回「标准模板生成」模式", site.Name)
-			}
-			var customDoc map[string]any
-			if err := json.Unmarshal([]byte(rawTrim), &customDoc); err != nil {
-				return nil, fmt.Errorf("站点 %q 自定义 Caddy JSON 解析失败: %w", site.Name, err)
-			}
-			if _, isFullApps := customDoc["apps"]; isFullApps && len(sites) == 1 {
-				pretty, _ := json.MarshalIndent(customDoc, "", "  ")
-				return &webserver.Bundle{Engine: "caddy", RawJSON: append(pretty, '\n')}, nil
-			}
-			if _, isRoute := customDoc["handle"]; isRoute {
-				routes = append(routes, customDoc)
-				continue
-			}
-		}
 		var hasCert bool
 		if site.CertID > 0 {
 			if c, ok := certs[site.CertID]; ok && c.CertPath != "" && c.KeyPath != "" {
@@ -470,6 +453,24 @@ func (e *Engine) Render(sites []store.Site, certs map[int64]store.Certificate, a
 				},
 				"terminal": true,
 			})
+		}
+
+		if rawTrim := strings.TrimSpace(site.RawWebConfig); rawTrim != "" {
+			if !strings.HasPrefix(rawTrim, "{") {
+				return nil, fmt.Errorf("站点 %q 当前锁定了 Nginx「完整配置覆盖」，切换至 Caddy 前请先在该站点的【配置预览】切回「标准模板生成」模式", site.Name)
+			}
+			var customDoc map[string]any
+			if err := json.Unmarshal([]byte(rawTrim), &customDoc); err != nil {
+				return nil, fmt.Errorf("站点 %q 自定义 Caddy JSON 解析失败: %w", site.Name, err)
+			}
+			if _, isFullApps := customDoc["apps"]; isFullApps && len(sites) == 1 {
+				pretty, _ := json.MarshalIndent(customDoc, "", "  ")
+				return &webserver.Bundle{Engine: "caddy", RawJSON: append(pretty, '\n')}, nil
+			}
+			if _, isRoute := customDoc["handle"]; isRoute {
+				routes = append(routes, customDoc)
+				continue
+			}
 		}
 
 		var handlers []map[string]any

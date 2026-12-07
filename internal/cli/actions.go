@@ -653,8 +653,8 @@ func (a *Actions) UpdatePanel(ctx context.Context, channel, manifestURL string) 
 		fmt.Fprintf(a.Out, "当前版本 v%s 已是 %s 通道最新版本。\n", res.CurrentVersion, res.Channel)
 		return nil
 	}
-	if res.Asset.URL == "" || res.Asset.SHA256 == "" || res.Asset.Minisig == "" {
-		return fmt.Errorf("未找到适配当前架构 (%s) 的签名更新包", res.PlatformKey)
+	if res.Asset.URL == "" || res.Asset.SHA256 == "" {
+		return fmt.Errorf("未找到适配当前架构 (%s) 的更新包", res.PlatformKey)
 	}
 	spec := lifecycle.UpgradeSpec{
 		ConfigPath:     a.ConfigPath,

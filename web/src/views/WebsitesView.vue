@@ -19,12 +19,15 @@ import {
   NProgress,
   NDescriptions,
   NDescriptionsItem,
+  NCheckbox,
   useMessage,
   type DataTableColumns
 } from 'naive-ui'
 import {
   apiRequest,
   type WebEngineStatus,
+  type ExternalNginxFileItem,
+  type ExternalNginxListResponse,
   type SiteItem,
   type CertItem,
   type DNSAccountItem,
@@ -1497,6 +1500,190 @@ async function deleteDNSAccount(id: number) {
   }
 }
 
+// --- External Pre-existing Web Config Discovery, In-Place Edit & Adoption (Nginx + Caddy) ---
+const externalModalEngine = ref<'nginx' | 'caddy'>('nginx')
+const externalFilesMap = ref<Record<'nginx' | 'caddy', ExternalNginxFileItem[]>>({
+  nginx: [],
+  caddy: []
+})
+const externalAdoptableMap = ref<Record<'nginx' | 'caddy', number>>({
+  nginx: 0,
+  caddy: 0
+})
+const loadingExternalWeb = ref(false)
+const showExternalWebModal = ref(false)
+const activeExtFile = ref<ExternalNginxFileItem | null>(null)
+const activeExtContent = ref('')
+const loadingExtFileContent = ref(false)
+const savingExtFileContent = ref(false)
+const extSaveError = ref('')
+const selectedAdoptPaths = ref<string[]>([])
+const adoptPreserveRaw = ref(true)
+const adoptingExternal = ref(false)
+
+const currentExternalFiles = computed(() => externalFilesMap.value[externalModalEngine.value] || [])
+const currentExternalAdoptableCount = computed(() => externalAdoptableMap.value[externalModalEngine.value] || 0)
+const externalModalEngineLabel = computed(() => (externalModalEngine.value === 'caddy' ? 'Caddy' : 'Nginx'))
+
+async function loadExternalForEngine(engine: 'nginx' | 'caddy') {
+  try {
+    const res = await apiRequest<ExternalNginxListResponse>(`/nodes/local/webserver/${engine}/external`)
+    externalFilesMap.value = {
+      ...externalFilesMap.value,
+      [engine]: res.items || []
+    }
+    externalAdoptableMap.value = {
+      ...externalAdoptableMap.value,
+      [engine]: res.adoptable_count || 0
+    }
+    if (externalModalEngine.value === engine) {
+      const list = res.items || []
+      selectedAdoptPaths.value = selectedAdoptPaths.value.filter((p) =>
+        list.some((f) => f.path === p && f.adoptable)
+      )
+      if (activeExtFile.value) {
+        const updated = list.find((f) => f.path === activeExtFile.value?.path)
+        if (updated) {
+          activeExtFile.value = updated
+        } else {
+          activeExtFile.value = null
+          activeExtContent.value = ''
+        }
+      }
+    }
+  } catch {
+    // ignore if none
+  }
+}
+
+async function loadAllExternalConfigs() {
+  loadingExternalWeb.value = true
+  try {
+    await Promise.all([loadExternalForEngine('nginx'), loadExternalForEngine('caddy')])
+  } finally {
+    loadingExternalWeb.value = false
+  }
+}
+
+async function openExternalWebModal(engine: 'nginx' | 'caddy') {
+  if (externalModalEngine.value !== engine) {
+    activeExtFile.value = null
+    activeExtContent.value = ''
+    selectedAdoptPaths.value = []
+    // For Nginx default preserve_raw=true (keeps multi-location/upstream); for Caddy default false so sites become engine-agnostic unless complex!
+    adoptPreserveRaw.value = engine === 'nginx'
+  }
+  externalModalEngine.value = engine
+  showExternalWebModal.value = true
+  extSaveError.value = ''
+  await loadExternalForEngine(engine)
+  const list = currentExternalFiles.value
+  if (!activeExtFile.value && list.length > 0) {
+    const preferred = list.find((f) => f.adoptable) || list[0]
+    await selectExternalFileForEdit(preferred)
+  }
+}
+
+async function selectExternalFileForEdit(item: ExternalNginxFileItem) {
+  const eng = externalModalEngine.value
+  activeExtFile.value = item
+  extSaveError.value = ''
+  loadingExtFileContent.value = true
+  try {
+    const res = await apiRequest<{ content: string }>(
+      `/nodes/local/webserver/${eng}/external/file?path=${encodeURIComponent(item.path)}`
+    )
+    activeExtContent.value = res.content || ''
+  } catch (err: any) {
+    message.error(err?.message || `读取外部 ${externalModalEngineLabel.value} 配置失败`)
+  } finally {
+    loadingExtFileContent.value = false
+  }
+}
+
+async function saveExternalWebFile() {
+  if (!activeExtFile.value) return
+  const eng = externalModalEngine.value
+  savingExtFileContent.value = true
+  extSaveError.value = ''
+  try {
+    await apiRequest(`/nodes/local/webserver/${eng}/external/file`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        path: activeExtFile.value.path,
+        content: activeExtContent.value
+      })
+    })
+    message.success(
+      eng === 'caddy'
+        ? 'Caddy 配置已通过语法校验并保存'
+        : 'Nginx 配置已通过 nginx -t 校验并热重载生效'
+    )
+    await loadExternalForEngine(eng)
+  } catch (err: any) {
+    extSaveError.value = err?.message || '配置语法校验未通过，已自动还原原配置文件'
+  } finally {
+    savingExtFileContent.value = false
+  }
+}
+
+function toggleSelectAdoptPath(path: string, checked: boolean) {
+  if (checked) {
+    if (!selectedAdoptPaths.value.includes(path)) {
+      selectedAdoptPaths.value = [...selectedAdoptPaths.value, path]
+    }
+  } else {
+    selectedAdoptPaths.value = selectedAdoptPaths.value.filter((p) => p !== path)
+  }
+}
+
+function selectAllAdoptableFiles() {
+  const allAdoptable = currentExternalFiles.value.filter((f) => f.adoptable).map((f) => f.path)
+  if (selectedAdoptPaths.value.length === allAdoptable.length) {
+    selectedAdoptPaths.value = []
+  } else {
+    selectedAdoptPaths.value = allAdoptable
+  }
+}
+
+async function adoptExternalFiles(paths: string[]) {
+  if (!paths.length) {
+    message.warning('请先勾选要纳管的配置文件')
+    return
+  }
+  const eng = externalModalEngine.value
+  adoptingExternal.value = true
+  try {
+    const res = await apiRequest<{
+      adopted_sites_count: number
+      imported_certs: number
+      backup_files: string[]
+      warnings?: string[]
+    }>(`/nodes/local/webserver/${eng}/external/adopt`, {
+      method: 'POST',
+      body: JSON.stringify({
+        paths,
+        preserve_raw: adoptPreserveRaw.value
+      })
+    })
+    message.success(
+      `成功从 ${externalModalEngineLabel.value} 纳管 ${res.adopted_sites_count} 个站点${res.imported_certs ? `（同步导入 ${res.imported_certs} 张本地 SSL 证书）` : ''}，原配置已自动备份为 .bak`
+    )
+    if (res.warnings && res.warnings.length > 0) {
+      message.warning(res.warnings.join('；'))
+    }
+    selectedAdoptPaths.value = []
+    await Promise.all([loadWebServer(), loadSites(), loadCerts(), loadExternalForEngine(eng)])
+    if (currentExternalFiles.value.length > 0 && !activeExtFile.value) {
+      await selectExternalFileForEdit(currentExternalFiles.value[0])
+    }
+  } catch (err: any) {
+    message.error(err?.message || '纳管失败（原配置文件已自动无损还原）')
+  } finally {
+    adoptingExternal.value = false
+  }
+}
+
 onMounted(() => {
   loadWebServer()
   loadSites()
@@ -1505,6 +1692,7 @@ onMounted(() => {
   loadPHPVersions()
   loadSiteUsers()
   loadSiteRuntimes()
+  loadAllExternalConfigs()
 })
 
 onUnmounted(() => {
@@ -1520,7 +1708,7 @@ onUnmounted(() => {
       subtitle="按项目类型独立分栏托管，双一等 Web 引擎一键重渲染，统一签发与自动续期 SSL 证书"
     >
       <template #extra>
-        <n-button size="small" secondary @click="loadWebServer(); loadSites()">
+        <n-button size="small" secondary :loading="loadingExternalWeb" @click="loadWebServer(); loadSites(); loadAllExternalConfigs()">
           <template #icon><ZpIcon name="refresh" :size="14" /></template>
           同步状态
         </n-button>
@@ -1553,7 +1741,7 @@ onUnmounted(() => {
             </n-tag>
             <n-tag v-else size="tiny" :bordered="false">未安装</n-tag>
           </div>
-          <div style="margin-top: 6px; display: flex; gap: 6px">
+          <div style="margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap">
             <n-button
               v-if="eng.installed && activeEngine !== eng.id"
               size="tiny"
@@ -1572,6 +1760,15 @@ onUnmounted(() => {
               @click="openInstallEngineModal(eng.id)"
             >
               选版本安装
+            </n-button>
+            <n-button
+              v-if="eng.installed || externalFilesMap[eng.id].length > 0"
+              size="tiny"
+              :type="externalAdoptableMap[eng.id] > 0 ? 'warning' : 'default'"
+              secondary
+              @click="openExternalWebModal(eng.id)"
+            >
+              本机配置{{ externalAdoptableMap[eng.id] > 0 ? ` (待纳管 ${externalAdoptableMap[eng.id]})` : externalFilesMap[eng.id].length > 0 ? ` (${externalFilesMap[eng.id].length})` : '' }}
             </n-button>
           </div>
         </div>
@@ -1597,6 +1794,38 @@ onUnmounted(() => {
         </div>
       </div>
     </div>
+
+    <n-alert
+      v-if="externalAdoptableMap.nginx > 0 || externalAdoptableMap.caddy > 0"
+      type="info"
+      style="margin-bottom: 14px"
+    >
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap">
+        <span>
+          检测到本机存在未纳管的存量站点配置文件（<template v-if="externalAdoptableMap.nginx > 0">Nginx <strong>{{ externalAdoptableMap.nginx }}</strong> 个</template><template v-if="externalAdoptableMap.nginx > 0 && externalAdoptableMap.caddy > 0">、</template><template v-if="externalAdoptableMap.caddy > 0">Caddy <strong>{{ externalAdoptableMap.caddy }}</strong> 个</template>），支持直接在面板<strong>原位在线编辑</strong>或<strong>一键无损纳管进网站列表</strong>。
+        </span>
+        <n-space :size="8">
+          <n-button
+            v-if="externalAdoptableMap.nginx > 0"
+            size="tiny"
+            type="primary"
+            secondary
+            @click="openExternalWebModal('nginx')"
+          >
+            查看 / 纳管 Nginx ({{ externalAdoptableMap.nginx }})
+          </n-button>
+          <n-button
+            v-if="externalAdoptableMap.caddy > 0"
+            size="tiny"
+            type="primary"
+            secondary
+            @click="openExternalWebModal('caddy')"
+          >
+            查看 / 纳管 Caddy ({{ externalAdoptableMap.caddy }})
+          </n-button>
+        </n-space>
+      </div>
+    </n-alert>
 
     <n-card size="small">
       <n-tabs v-model:value="activeMainTab" type="line" animated>
@@ -2582,6 +2811,151 @@ onUnmounted(() => {
           <n-button type="primary" attr-type="submit">立即生成</n-button>
         </n-space>
       </n-form>
+    </n-modal>
+
+    <!-- External Pre-existing Web Configs Modal (Nginx + Caddy: Mode A In-Place Edit & Mode B One-Click Adopt) -->
+    <n-modal
+      v-model:show="showExternalWebModal"
+      preset="card"
+      :title="`本机存量 ${externalModalEngineLabel} 配置（原位编辑 & 一键纳管）`"
+      style="max-width: 980px"
+    >
+      <n-space vertical size="medium">
+        <n-alert v-if="externalModalEngine === 'nginx'" type="info">
+          扫描范围涵盖 <code>/etc/nginx/nginx.conf</code>、<code>conf.d</code>、<code>sites-enabled</code>、<code>http.d</code> 及自定义 <code>include</code> 目录。<strong>原位编辑</strong>直接修改原文件并自动执行 <code>nginx -t</code> 校验重载；<strong>一键纳管</strong>自动导入站点与本地 SSL 证书并将原外部配置改名为 <code>.bak</code> 安全备份（异常自动无损回滚）。
+        </n-alert>
+        <n-alert v-else type="info">
+          扫描范围涵盖 <code>/etc/caddy/Caddyfile</code>、<code>conf.d</code>、<code>sites-enabled</code> 及未托管 <code>*.json</code> 配置。<strong>原位编辑</strong>自动调用 <code>caddy validate</code> 语法校验；<strong>一键纳管</strong>自动解析站点并检索 Caddy 本地已签发的 Let's Encrypt 证书导入证书库，原配置自动备份为 <code>.bak</code>（异常自动无损回滚）。
+        </n-alert>
+
+        <div
+          v-if="currentExternalAdoptableCount > 0"
+          style="display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 8px 12px; border-radius: 8px; background: rgba(99, 102, 241, 0.08)"
+        >
+          <n-space align="center" wrap>
+            <n-button size="tiny" secondary @click="selectAllAdoptableFiles">
+              {{ selectedAdoptPaths.length === currentExternalAdoptableCount ? '取消全选' : `全选可纳管项 (${currentExternalAdoptableCount})` }}
+            </n-button>
+            <n-space align="center" :size="6">
+              <n-switch v-model:value="adoptPreserveRaw" size="small" />
+              <span style="font-size: 12px; color: var(--zp-text-secondary)">
+                {{
+                  externalModalEngine === 'nginx'
+                    ? '保留原完整 Nginx 指令块（推荐，100% 兼容复杂 rewrite / upstream / location）'
+                    : '保留编译后的 Caddy JSON 路由对象（关闭则转为标准跨引擎模板，方便日后双向切换 Nginx）'
+                }}
+              </span>
+            </n-space>
+          </n-space>
+          <n-button
+            size="small"
+            type="primary"
+            :disabled="selectedAdoptPaths.length === 0"
+            :loading="adoptingExternal"
+            @click="adoptExternalFiles(selectedAdoptPaths)"
+          >
+            一键纳管选中配置 ({{ selectedAdoptPaths.length }})
+          </n-button>
+        </div>
+
+        <div v-if="currentExternalFiles.length === 0" style="padding: 36px 12px; text-align: center; color: var(--zp-text-muted)">
+          未在当前机器检测到未纳管的外部 {{ externalModalEngineLabel }} 配置文件。
+        </div>
+
+        <div
+          v-else
+          style="display: grid; grid-template-columns: minmax(290px, 350px) minmax(0, 1fr); gap: 14px; align-items: start"
+        >
+          <!-- Left: Discovered Files List -->
+          <div style="max-height: 480px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px">
+            <div
+              v-for="item in currentExternalFiles"
+              :key="item.path"
+              style="padding: 10px 12px; border-radius: 10px; border: 1px solid var(--zp-border); cursor: pointer; transition: border-color 0.15s"
+              :style="activeExtFile?.path === item.path ? 'border-color: var(--zp-accent); background: rgba(99,102,241,0.06)' : ''"
+              @click="selectExternalFileForEdit(item)"
+            >
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+                <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
+                  <n-checkbox
+                    v-if="item.adoptable"
+                    :checked="selectedAdoptPaths.includes(item.path)"
+                    @click.stop
+                    @update:checked="(v) => toggleSelectAdoptPath(item.path, v)"
+                  />
+                  <code style="font-size: 12px; font-weight: 600; word-break: break-all">{{ item.path }}</code>
+                </div>
+                <n-tag v-if="item.is_main_config" size="tiny" type="info" :bordered="false">主配置</n-tag>
+                <n-tag v-else-if="item.is_symlink" size="tiny" :bordered="false">软链</n-tag>
+              </div>
+
+              <div v-if="item.candidates && item.candidates.length > 0" style="margin-top: 6px; display: flex; flex-direction: column; gap: 4px">
+                <div v-for="(cand, cIdx) in item.candidates" :key="cIdx" style="display: flex; align-items: center; gap: 5px; flex-wrap: wrap">
+                  <n-tag size="tiny" type="primary" :bordered="false">
+                    {{ cand.site_type === 'proxy' ? '反向代理' : cand.site_type === 'php' ? 'PHP' : '静态站' }}
+                  </n-tag>
+                  <n-tag v-if="cand.ssl_cert_path" size="tiny" type="success" :bordered="false">HTTPS</n-tag>
+                  <span style="font-size: 12px; color: var(--zp-text-secondary)">{{ cand.domains.join(', ') }}</span>
+                </div>
+              </div>
+
+              <div v-if="item.adopt_note" style="margin-top: 5px; font-size: 11.5px; color: var(--zp-text-muted)">
+                {{ item.adopt_note }}
+              </div>
+
+              <div v-if="item.adoptable" style="margin-top: 8px; display: flex; justify-content: flex-end">
+                <n-button
+                  size="tiny"
+                  type="primary"
+                  secondary
+                  :loading="adoptingExternal"
+                  @click.stop="adoptExternalFiles([item.path])"
+                >
+                  一键纳管进面板
+                </n-button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Mode A In-Place Editor -->
+          <div style="border: 1px solid var(--zp-border); border-radius: 10px; padding: 12px">
+            <template v-if="activeExtFile">
+              <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap">
+                <div style="font-size: 12.5px">
+                  <strong>原位编辑：</strong><code>{{ activeExtFile.path }}</code>
+                  <span v-if="activeExtFile.is_symlink" style="font-size: 11.5px; color: var(--zp-text-muted); margin-left: 6px">
+                    (指向 {{ activeExtFile.real_path }})
+                  </span>
+                </div>
+                <n-space :size="8">
+                  <n-button size="small" :loading="loadingExtFileContent" @click="selectExternalFileForEdit(activeExtFile)">
+                    重新读取
+                  </n-button>
+                  <n-button size="small" type="primary" :loading="savingExtFileContent" @click="saveExternalWebFile">
+                    {{ externalModalEngine === 'caddy' ? '校验语法并保存' : '校验 nginx -t 并热重载保存' }}
+                  </n-button>
+                </n-space>
+              </div>
+
+              <n-alert v-if="extSaveError" type="error" style="margin-bottom: 10px">
+                {{ extSaveError }}
+              </n-alert>
+
+              <n-input
+                v-model:value="activeExtContent"
+                type="textarea"
+                :rows="18"
+                :disabled="loadingExtFileContent"
+                style="font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12.5px"
+                :placeholder="`${externalModalEngineLabel} 配置文件内容...`"
+              />
+            </template>
+            <div v-else style="padding: 48px 12px; text-align: center; color: var(--zp-text-muted); font-size: 13px">
+              请从左侧选择一个配置文件进行查看、原位编辑或一键纳管。
+            </div>
+          </div>
+        </div>
+      </n-space>
     </n-modal>
 
     <!-- Switch Web Engine Pre-check Confirmation Modal -->

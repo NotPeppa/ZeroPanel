@@ -348,8 +348,8 @@ func (s *CoreServer) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, "INVALID_JSON", "请求格式无效", nil)
 		return
 	}
-	if strings.TrimSpace(req.DownloadURL) == "" || strings.TrimSpace(req.SHA256) == "" || strings.TrimSpace(req.Minisig) == "" {
-		WriteError(w, http.StatusBadRequest, "MISSING_UPDATE_SPEC", "更新参数不完整（必须包含下载地址、SHA256 与 Minisign 签名）", nil)
+	if strings.TrimSpace(req.DownloadURL) == "" || strings.TrimSpace(req.SHA256) == "" {
+		WriteError(w, http.StatusBadRequest, "MISSING_UPDATE_SPEC", "更新参数不完整（必须包含 HTTPS 下载地址与 SHA-256 校验值）", nil)
 		return
 	}
 

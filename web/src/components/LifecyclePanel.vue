@@ -96,8 +96,28 @@ const updateStatus = ref<UpdateStatusResponse | null>(null)
 const updateChannel = ref<'stable' | 'beta'>('stable')
 const checkingUpdate = ref(false)
 const checkResult = ref<UpdateCheckResponse | null>(null)
+const showUpdateModal = ref(false)
 const applyingUpdate = ref(false)
+const upgradePolling = ref(false)
+const upgradeLiveHint = ref('')
 const rollingBack = ref(false)
+let upgradePollTimer: number | undefined
+
+const hasInstallableUpdateAsset = computed(() => {
+  const a = checkResult.value?.asset
+  return Boolean(a?.url && a?.sha256)
+})
+
+const hasSignedUpdateAsset = computed(() => {
+  const a = checkResult.value?.asset
+  return Boolean(a?.url && a?.sha256 && a?.minisig)
+})
+
+function formatPublishedAt(raw?: string): string {
+  if (!raw) return ''
+  const d = new Date(raw)
+  return Number.isNaN(d.getTime()) ? raw : d.toLocaleString()
+}
 
 // --- Uninstall State (§10.7) ---
 const showUninstallModal = ref(false)
@@ -288,7 +308,10 @@ async function checkUpdates() {
       body: JSON.stringify({ channel: updateChannel.value })
     })
     checkResult.value = res
-    if (!res.has_update) {
+    upgradeLiveHint.value = ''
+    if (res.has_update) {
+      showUpdateModal.value = true
+    } else {
       message.success(`当前版本 v${res.current_version} 已是 ${res.channel} 通道最新版本`)
     }
   } catch (err: any) {
@@ -298,25 +321,77 @@ async function checkUpdates() {
   }
 }
 
+function startUpgradeStatusPolling(targetVersion: string) {
+  if (upgradePollTimer) window.clearInterval(upgradePollTimer)
+  upgradePolling.value = true
+  const modeHint = hasSignedUpdateAsset.value ? '校验 SHA-256 与 Minisign 签名' : '通过 HTTPS 校验 SHA-256'
+  upgradeLiveHint.value = `独立升级进程 (zp _upgrade) 已启动，正在下载 v${targetVersion}、${modeHint}并原子重启服务...`
+  let attempts = 0
+
+  upgradePollTimer = window.setInterval(async () => {
+    attempts++
+    try {
+      const st = await apiRequest<UpdateStatusResponse>('/lifecycle/update/status')
+      updateStatus.value = st
+      const rec = st.last_upgrade_status
+      if (rec?.message) {
+        upgradeLiveHint.value = rec.message
+      }
+      if (st.current_version === targetVersion || (rec?.target_version === targetVersion && rec?.status === 'success')) {
+        if (upgradePollTimer) window.clearInterval(upgradePollTimer)
+        upgradePollTimer = undefined
+        upgradePolling.value = false
+        showUpdateModal.value = false
+        message.success(`已成功升级至 v${targetVersion}，即将刷新界面...`)
+        window.setTimeout(() => window.location.reload(), 900)
+        return
+      }
+      if (rec?.target_version === targetVersion && (rec.status === 'failed' || rec.status === 'rolled_back')) {
+        if (upgradePollTimer) window.clearInterval(upgradePollTimer)
+        upgradePollTimer = undefined
+        upgradePolling.value = false
+        message.error(rec.message || '升级未通过校验或已自动回滚')
+        return
+      }
+    } catch {
+      // Service is restarting; keep polling until it comes back up
+      upgradeLiveHint.value = '面板服务正在原子重启并进行 30 秒健康探活检查，请稍候...'
+    }
+
+    if (attempts >= 30) {
+      if (upgradePollTimer) window.clearInterval(upgradePollTimer)
+      upgradePollTimer = undefined
+      upgradePolling.value = false
+      loadUpdateStatus()
+    }
+  }, 1500)
+}
+
 async function applySignedUpdate() {
   if (!checkResult.value?.asset) return
+  const targetVer = checkResult.value.latest_version
   applyingUpdate.value = true
   try {
     await apiRequest('/lifecycle/update/apply', {
       method: 'POST',
       body: JSON.stringify({
-        target_version: checkResult.value.latest_version,
+        target_version: targetVer,
         download_url: checkResult.value.asset.url,
         sha256: checkResult.value.asset.sha256,
         minisig: checkResult.value.asset.minisig
       })
     })
-    message.info('已启动独立升级进程 (zp _upgrade)，正在校验 Minisign 签名并原子重启服务；若 30s 健康检查未通过将自动回滚。')
+    startUpgradeStatusPolling(targetVer)
   } catch (err: any) {
     message.error(err?.message || '发起自更新失败')
   } finally {
     applyingUpdate.value = false
   }
+}
+
+function backupBeforeUpgrade() {
+  showUpdateModal.value = false
+  createBackupNow()
 }
 
 async function rollbackPrevious() {
@@ -449,6 +524,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   if (taskPollTimer) window.clearInterval(taskPollTimer)
+  if (upgradePollTimer) window.clearInterval(upgradePollTimer)
 })
 </script>
 
@@ -499,7 +575,7 @@ onUnmounted(() => {
     </n-card>
 
     <!-- 2. Self-Update & Rollback (§10.5) -->
-    <n-card title="在线更新与上一版本回滚 (Minisign 强制验签)" size="small">
+    <n-card title="在线更新与上一版本回滚" size="small">
       <n-space justify="space-between" align="center" wrap>
         <n-space align="center">
           <span>当前版本：<strong>v{{ updateStatus?.current_version || '0.1.0' }}</strong></span>
@@ -514,6 +590,14 @@ onUnmounted(() => {
           />
           <n-button size="small" type="primary" secondary :loading="checkingUpdate" @click="checkUpdates">
             检查更新
+          </n-button>
+          <n-button
+            v-if="checkResult && !checkResult.has_update && checkResult.notes"
+            size="small"
+            quaternary
+            @click="showUpdateModal = true"
+          >
+            查看当前版本说明
           </n-button>
           <span style="font-size: 12px; opacity: 0.65">（仅在手动点击时联网查询，零后台遥测）</span>
         </n-space>
@@ -537,14 +621,16 @@ onUnmounted(() => {
       </n-alert>
 
       <n-card v-if="checkResult?.has_update" size="small" embedded style="margin-top: 12px">
-        <n-space justify="space-between" align="center">
-          <div>
-            <strong>发现新版本 v{{ checkResult.latest_version }}</strong>
-            <span style="margin-left: 8px; font-size: 12px; opacity: 0.7">{{ checkResult.published_at }}</span>
-            <div style="margin-top: 6px; font-size: 13px; white-space: pre-wrap">{{ checkResult.notes }}</div>
-          </div>
-          <n-button type="primary" :loading="applyingUpdate" @click="applySignedUpdate">
-            验签并执行原子升级
+        <n-space justify="space-between" align="center" wrap>
+          <n-space align="center" :size="8">
+            <n-tag size="small" type="success">新版本可用</n-tag>
+            <strong>v{{ checkResult.current_version }} → v{{ checkResult.latest_version }}</strong>
+            <span v-if="checkResult.published_at" style="font-size: 12px; opacity: 0.7">
+              ({{ formatPublishedAt(checkResult.published_at) }})
+            </span>
+          </n-space>
+          <n-button size="small" type="primary" @click="showUpdateModal = true">
+            查看更新内容与升级
           </n-button>
         </n-space>
       </n-card>
@@ -707,6 +793,94 @@ onUnmounted(() => {
           <n-button type="error" :loading="uninstalling" @click="confirmUninstall">
             {{ hasDestructiveWorkloads ? '确认清理选中业务并卸载面板' : '确认仅卸载面板' }}
           </n-button>
+        </n-space>
+      </n-space>
+    </n-modal>
+
+    <!-- Update Changelog & Atomic Upgrade Confirmation Modal -->
+    <n-modal
+      v-model:show="showUpdateModal"
+      preset="card"
+      :mask-closable="!applyingUpdate && !upgradePolling"
+      :closable="!applyingUpdate && !upgradePolling"
+      :title="checkResult?.has_update ? `发现新版本 v${checkResult.latest_version}` : `版本说明 v${checkResult?.latest_version || updateStatus?.current_version || ''}`"
+      style="max-width: 600px"
+    >
+      <n-space v-if="checkResult" vertical :size="12">
+        <n-space align="center" wrap :size="8">
+          <n-tag size="small" :type="checkResult.has_update ? 'primary' : 'default'">
+            {{ checkResult.has_update ? `v${checkResult.current_version} → v${checkResult.latest_version}` : `当前已是最新版 v${checkResult.current_version}` }}
+          </n-tag>
+          <n-tag size="small" :type="checkResult.channel === 'beta' ? 'warning' : 'success'">
+            {{ checkResult.channel === 'beta' ? 'Beta 预览通道' : 'Stable 稳定通道' }}
+          </n-tag>
+          <n-tag v-if="checkResult.platform_key" size="small" :bordered="false">
+            {{ checkResult.platform_key }}
+          </n-tag>
+          <n-tag
+            v-if="checkResult.has_update && hasInstallableUpdateAsset"
+            size="small"
+            :type="hasSignedUpdateAsset ? 'success' : 'info'"
+          >
+            {{ hasSignedUpdateAsset ? 'Minisign + SHA-256 双重校验' : 'HTTPS + SHA-256 完整性校验' }}
+          </n-tag>
+          <span v-if="checkResult.published_at" style="font-size: 12px; opacity: 0.68">
+            发布于 {{ formatPublishedAt(checkResult.published_at) }}
+          </span>
+        </n-space>
+
+        <div>
+          <div style="margin-bottom: 6px; font-size: 13px; font-weight: 600">更新内容（Changelog）：</div>
+          <div
+            style="max-height: 280px; overflow-y: auto; padding: 12px 14px; border-radius: 8px; border: 1px solid var(--zp-border, rgba(128, 128, 128, 0.2)); background: rgba(128, 128, 128, 0.06); font-size: 13px; line-height: 1.68; white-space: pre-wrap; word-break: break-word"
+          >{{ checkResult.notes || '暂无详细版本更新说明。' }}</div>
+        </div>
+
+        <div
+          v-if="checkResult.asset?.sha256"
+          style="padding: 8px 10px; border-radius: 6px; background: rgba(128, 128, 128, 0.05); font-size: 12px; opacity: 0.82; word-break: break-all"
+        >
+          <strong>SHA-256：</strong><code>{{ checkResult.asset.sha256 }}</code>
+        </div>
+
+        <n-alert v-if="checkResult.has_update && hasInstallableUpdateAsset" type="info">
+          升级前将自动创建 <code>panel.db</code> 一致性快照并保留上一版二进制（<code>zp.prev</code>）；重启后若 30 秒健康探活未通过将自动无损回滚。
+        </n-alert>
+
+        <n-alert v-else-if="checkResult.has_update && !hasInstallableUpdateAsset" type="warning" title="未找到当前架构对应的发布包">
+          远端更新清单中暂未包含当前系统架构（<code>{{ checkResult.platform_key }}</code>）的二进制下载地址或 SHA-256 校验值。
+        </n-alert>
+
+        <n-alert v-if="upgradeLiveHint" type="info">
+          {{ upgradeLiveHint }}
+        </n-alert>
+
+        <n-space justify="space-between" align="center">
+          <n-button
+            v-if="checkResult.has_update"
+            size="small"
+            secondary
+            :disabled="applyingUpdate || upgradePolling"
+            @click="backupBeforeUpgrade"
+          >
+            先创建完整备份
+          </n-button>
+          <span v-else />
+
+          <n-space>
+            <n-button :disabled="applyingUpdate || upgradePolling" @click="showUpdateModal = false">
+              {{ checkResult.has_update ? '稍后升级' : '关闭' }}
+            </n-button>
+            <n-button
+              v-if="checkResult.has_update"
+              type="primary"
+              :disabled="!hasInstallableUpdateAsset || upgradePolling"
+              :loading="applyingUpdate || upgradePolling"
+              @click="applySignedUpdate"
+            >
+              {{ hasSignedUpdateAsset ? '验签并立即升级' : '校验并立即升级' }}
+            </n-button>
+          </n-space>
         </n-space>
       </n-space>
     </n-modal>

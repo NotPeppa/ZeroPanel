@@ -28,10 +28,11 @@ import (
 )
 
 var (
-	ErrHashMismatch       = errors.New("更新包 SHA-256 校验值不匹配，拒绝替换二进制")
-	ErrSignatureInvalid   = errors.New("更新包 Minisign 签名校验失败，拒绝安装")
-	ErrUpgradeRolledBack  = errors.New("新版启动后健康检查未通过，已自动回滚至上一版本与升级前数据库")
-	ErrNoRollbackSnapshot = errors.New("未找到可回滚的上一版本二进制 (.prev)")
+	ErrHashMismatch        = errors.New("更新包 SHA-256 校验值不匹配，拒绝替换二进制")
+	ErrSignatureInvalid    = errors.New("更新包 Minisign 签名校验失败，拒绝安装")
+	ErrInsecureDownloadURL = errors.New("未签名更新包必须通过 HTTPS 加密通道下载")
+	ErrUpgradeRolledBack   = errors.New("新版启动后健康检查未通过，已自动回滚至上一版本与升级前数据库")
+	ErrNoRollbackSnapshot  = errors.New("未找到可回滚的上一版本二进制 (.prev)")
 )
 
 type ReleaseAsset struct {
@@ -269,8 +270,10 @@ func SpawnDetachedUpgrade(plat system.Platform, spec UpgradeSpec) error {
 	return err
 }
 
-// ExecuteUpgrade performs the full §10.5 atomic self-update with mandatory SHA256 + Minisign verification
-// and automatic binary + SQLite rollback if post-restart health check fails within 30s.
+// ExecuteUpgrade performs the §10.5 atomic self-update:
+// - When a Minisign signature is provided, enforces BOTH SHA-256 and Minisign public-key verification;
+// - When no Minisign signature is provided (zero-config GitHub Release), enforces HTTPS transport + mandatory SHA-256 verification;
+// - Always creates a pre-upgrade SQLite VACUUM INTO snapshot + `.prev` binary backup and auto-rolls back if 30s health check fails.
 func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec, hooks UpgradeHooks) error {
 	cfgPath := config.ResolvePath(spec.ConfigPath)
 	cfg, err := config.Load(cfgPath)
@@ -291,13 +294,22 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 		targetBin = resolved
 	}
 
+	expectedSHA := strings.TrimSpace(spec.ExpectedSHA256)
+	if expectedSHA == "" {
+		return ErrHashMismatch
+	}
+	dlURL := strings.TrimSpace(spec.DownloadURL)
+	sigText := strings.TrimSpace(spec.Minisig)
+
 	pubKey := strings.TrimSpace(spec.PubKey)
 	if pubKey == "" {
 		pubKey = version.ReleaseMinisignPubKey
 	}
-	// §10.5: NEVER allow skipping signature verification!
-	if pubKey == "" {
+	if sigText != "" && pubKey == "" {
 		return ErrSignatureInvalid
+	}
+	if sigText == "" && !isAllowedUnsignedDownloadURL(dlURL) {
+		return ErrInsecureDownloadURL
 	}
 
 	httpCli := hooks.HTTPClient
@@ -310,15 +322,19 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 	}
 
 	prevVer := version.Short()
+	statusHint := "正在通过 HTTPS 下载并校验更新包 SHA-256..."
+	if sigText != "" {
+		statusHint = "正在下载并校验更新包 SHA-256 与 Minisign 签名..."
+	}
 	writeUpgradeStatus(cfg.Paths.DataDir, UpgradeStatusRecord{
 		Status:          "running",
 		TargetVersion:   spec.TargetVersion,
 		PreviousVersion: prevVer,
-		Message:         "正在下载并校验更新包签名...",
+		Message:         statusHint,
 	})
 
-	// 1. Download binary & resolve .minisig
-	binBytes, err := downloadBytes(ctx, httpCli, spec.DownloadURL, 64*1024*1024)
+	// 1. Download binary & resolve optional .minisig
+	binBytes, err := downloadBytes(ctx, httpCli, dlURL, 64*1024*1024)
 	if err != nil {
 		writeUpgradeStatus(cfg.Paths.DataDir, UpgradeStatusRecord{
 			Status:          "failed",
@@ -329,7 +345,6 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 		return err
 	}
 
-	sigText := strings.TrimSpace(spec.Minisig)
 	if strings.HasPrefix(sigText, "http://") || strings.HasPrefix(sigText, "https://") {
 		sigBytes, err := downloadBytes(ctx, httpCli, sigText, 16*1024)
 		if err != nil {
@@ -344,11 +359,11 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 		sigText = string(sigBytes)
 	}
 
-	// 2. Verify SHA-256 & Minisign signature BEFORE touching disk state
+	// 2. Verify mandatory SHA-256 (& Minisign signature when provided) BEFORE touching disk state
 	sum := sha256.Sum256(binBytes)
 	gotHex := hex.EncodeToString(sum[:])
-	if !strings.EqualFold(gotHex, strings.TrimSpace(spec.ExpectedSHA256)) {
-		err := fmt.Errorf("%w: 期望 %s，实际 %s", ErrHashMismatch, spec.ExpectedSHA256, gotHex)
+	if !strings.EqualFold(gotHex, expectedSHA) {
+		err := fmt.Errorf("%w: 期望 %s，实际 %s", ErrHashMismatch, expectedSHA, gotHex)
 		writeUpgradeStatus(cfg.Paths.DataDir, UpgradeStatusRecord{
 			Status:          "failed",
 			TargetVersion:   spec.TargetVersion,
@@ -358,15 +373,17 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 		return err
 	}
 
-	if _, err := security.VerifyMinisign(binBytes, sigText, pubKey); err != nil {
-		sigErr := fmt.Errorf("%w: %v", ErrSignatureInvalid, err)
-		writeUpgradeStatus(cfg.Paths.DataDir, UpgradeStatusRecord{
-			Status:          "failed",
-			TargetVersion:   spec.TargetVersion,
-			PreviousVersion: prevVer,
-			Message:         sigErr.Error(),
-		})
-		return sigErr
+	if sigText != "" {
+		if _, err := security.VerifyMinisign(binBytes, sigText, pubKey); err != nil {
+			sigErr := fmt.Errorf("%w: %v", ErrSignatureInvalid, err)
+			writeUpgradeStatus(cfg.Paths.DataDir, UpgradeStatusRecord{
+				Status:          "failed",
+				TargetVersion:   spec.TargetVersion,
+				PreviousVersion: prevVer,
+				Message:         sigErr.Error(),
+			})
+			return sigErr
+		}
 	}
 
 	// 3. VACUUM INTO pre-upgrade SQLite backup (§10.5: forward-only migrations require DB backup for rollback)
@@ -550,6 +567,17 @@ func pollCoreHealthy(ctx context.Context, sockPath string) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+func isAllowedUnsignedDownloadURL(rawURL string) bool {
+	lower := strings.ToLower(strings.TrimSpace(rawURL))
+	if strings.HasPrefix(lower, "https://") {
+		return true
+	}
+	return strings.HasPrefix(lower, "http://127.0.0.1:") ||
+		strings.HasPrefix(lower, "http://127.0.0.1/") ||
+		strings.HasPrefix(lower, "http://localhost:") ||
+		strings.HasPrefix(lower, "http://localhost/")
 }
 
 func downloadBytes(ctx context.Context, cli *http.Client, url string, maxBytes int64) ([]byte, error) {

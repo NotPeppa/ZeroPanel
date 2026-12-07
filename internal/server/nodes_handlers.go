@@ -687,8 +687,8 @@ func (s *CoreServer) handleAgentUpgradeTrigger(w http.ResponseWriter, r *http.Re
 		WriteJSON(w, http.StatusOK, map[string]any{"status": "up_to_date", "version": chk.CurrentVersion})
 		return
 	}
-	if chk.Asset.URL == "" || chk.Asset.SHA256 == "" || chk.Asset.Minisig == "" {
-		WriteError(w, http.StatusBadRequest, "MISSING_ASSET", "no signed asset for "+chk.PlatformKey, nil)
+	if chk.Asset.URL == "" || chk.Asset.SHA256 == "" {
+		WriteError(w, http.StatusBadRequest, "MISSING_ASSET", "no release asset for "+chk.PlatformKey, nil)
 		return
 	}
 	if err := lifecycle.SpawnDetachedUpgrade(s.opts.Platform, lifecycle.UpgradeSpec{
