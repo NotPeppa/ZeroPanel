@@ -347,7 +347,59 @@ func (c *Client) ListContainers(ctx context.Context, all bool) ([]ContainerSumma
 			ComposeConfigFiles: rc.Labels["com.docker.compose.project.config_files"],
 		})
 	}
+	SortContainersByCompose(out)
 	return out, nil
+}
+
+// SortContainersByCompose groups containers belonging to the same Compose file/project adjacently,
+// ordered by project -> config file/working dir -> service -> container name, followed by standalone containers.
+func SortContainersByCompose(items []ContainerSummary) {
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		aHas := strings.TrimSpace(a.ComposeProject) != "" || strings.TrimSpace(a.ComposeConfigFiles) != ""
+		bHas := strings.TrimSpace(b.ComposeProject) != "" || strings.TrimSpace(b.ComposeConfigFiles) != ""
+		if aHas != bHas {
+			return aHas
+		}
+		if aHas {
+			ap := strings.ToLower(strings.TrimSpace(a.ComposeProject))
+			bp := strings.ToLower(strings.TrimSpace(b.ComposeProject))
+			if ap != bp {
+				return ap < bp
+			}
+			af := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(a.ComposeConfigFiles, a.ComposeWorkingDir)))
+			bf := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(b.ComposeConfigFiles, b.ComposeWorkingDir)))
+			if af != bf {
+				return af < bf
+			}
+			as := strings.ToLower(strings.TrimSpace(a.ComposeService))
+			bs := strings.ToLower(strings.TrimSpace(b.ComposeService))
+			if as != bs {
+				return as < bs
+			}
+		} else {
+			aRun := a.State == "running"
+			bRun := b.State == "running"
+			if aRun != bRun {
+				return aRun
+			}
+		}
+		an := strings.ToLower(strings.TrimSpace(a.Name))
+		bn := strings.ToLower(strings.TrimSpace(b.Name))
+		if an != bn {
+			return an < bn
+		}
+		return a.Created > b.Created
+	})
+}
+
+func firstNonEmptyStr(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func (c *Client) GetContainerStats(ctx context.Context, id string) (*ContainerStats, error) {

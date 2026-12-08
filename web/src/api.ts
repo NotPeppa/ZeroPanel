@@ -1035,6 +1035,8 @@ export interface DockerContainerItem {
   network_mode: string
   compose_project?: string
   compose_service?: string
+  compose_working_dir?: string
+  compose_config_files?: string
 }
 
 export interface DockerContainerStats {

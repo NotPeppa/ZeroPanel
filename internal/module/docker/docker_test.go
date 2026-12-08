@@ -253,3 +253,32 @@ func TestExternalComposeDiscoverImportInPlaceEditAndSafeUnadopt(t *testing.T) {
 		t.Fatalf("expected 0 managed records after unadopt, got %+v (err=%v)", remaining, err)
 	}
 }
+
+func TestSortContainersByComposeGroupsSiblingsTogether(t *testing.T) {
+	items := []ContainerSummary{
+		{Name: "standalone-redis", State: "running"},
+		{Name: "netmaker-ui-1", ComposeProject: "netmaker", ComposeService: "netmaker-ui", ComposeConfigFiles: "/opt/netmaker/docker-compose.yml", State: "running"},
+		{Name: "blog-db-1", ComposeProject: "blog", ComposeService: "db", ComposeConfigFiles: "/srv/blog/compose.yaml", State: "running"},
+		{Name: "standalone-old", State: "exited"},
+		{Name: "netmaker-server-1", ComposeProject: "netmaker", ComposeService: "netmaker", ComposeConfigFiles: "/opt/netmaker/docker-compose.yml", State: "running"},
+		{Name: "blog-web-1", ComposeProject: "blog", ComposeService: "web", ComposeConfigFiles: "/srv/blog/compose.yaml", State: "running"},
+	}
+
+	SortContainersByCompose(items)
+
+	gotNames := make([]string, len(items))
+	for i, c := range items {
+		gotNames[i] = c.Name
+	}
+	wantNames := []string{
+		"blog-db-1",
+		"blog-web-1",
+		"netmaker-server-1",
+		"netmaker-ui-1",
+		"standalone-redis",
+		"standalone-old",
+	}
+	if strings.Join(gotNames, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("unexpected container order:\ngot:  %v\nwant: %v", gotNames, wantNames)
+	}
+}

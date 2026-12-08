@@ -29,6 +29,7 @@ import {
   apiRequest,
   type NotifyChannelItem,
   type AlertPolicy,
+  type NodeResourceOverride,
   type ClusterNodeItem,
   type NotificationMessageItem
 } from '../api'
@@ -221,11 +222,46 @@ const editingHints = ref<Record<string, string>>({})
 const previewSeverity = ref<'warning' | 'critical' | 'recovery' | 'info'>('warning')
 const clusterNodeList = ref<ClusterNodeItem[]>([])
 const selectedOverrideNodeId = ref<string>('local')
+const editingOverrideNodes = ref<Record<string, boolean>>({})
+const savingOverrideNodeId = ref<string | null>(null)
+const savedOverridesSnapshot = ref<Record<string, NodeResourceOverride>>({})
+const savedGlobalPolicyJSON = ref('')
+
+function cloneOverride(ov: NodeResourceOverride): NodeResourceOverride {
+  return { ...ov }
+}
+
+function syncSelectedOverrideCandidate() {
+  const nodes = clusterNodeList.value.length ? clusterNodeList.value : [{ id: 'local' } as ClusterNodeItem]
+  const map = policy.value.node_overrides || {}
+  const current = selectedOverrideNodeId.value
+  if (current && !map[current] && nodes.some((n) => n.id === current)) {
+    return
+  }
+  const firstUnconfigured = nodes.find((n) => !map[n.id])
+  if (firstUnconfigured) {
+    selectedOverrideNodeId.value = firstUnconfigured.id
+  } else if (nodes.length > 0 && !nodes.some((n) => n.id === current)) {
+    selectedOverrideNodeId.value = nodes[0].id
+  }
+}
+
+function syncSavedPolicyBaseline() {
+  const snap: Record<string, NodeResourceOverride> = {}
+  for (const [nid, ov] of Object.entries(policy.value.node_overrides || {})) {
+    snap[nid] = cloneOverride(ov)
+  }
+  savedOverridesSnapshot.value = snap
+  editingOverrideNodes.value = {}
+  savedGlobalPolicyJSON.value = JSON.stringify(policy.value)
+  syncSelectedOverrideCandidate()
+}
 
 async function loadClusterNodesForOverrides() {
   try {
     const res = await apiRequest<{ items: ClusterNodeItem[] }>('/nodes')
     clusterNodeList.value = res.items || []
+    syncSelectedOverrideCandidate()
   } catch {
     clusterNodeList.value = []
   }
@@ -250,6 +286,75 @@ function nodeLabelById(id: string): string {
 
 const activeChannelMeta = computed(() => channelTypeMeta(formType.value))
 
+const overrideNodeOptions = computed(() => {
+  const list = clusterNodeList.value.length
+    ? clusterNodeList.value
+    : ([{ id: 'local', name: '本机节点 (Local)', hostname: 'local' }] as ClusterNodeItem[])
+  const map = policy.value.node_overrides || {}
+  return list.map((n) => {
+    const base = `${n.name || n.hostname || n.id} (${n.id})`
+    return {
+      label: map[n.id] ? `${base} · 已配置` : base,
+      value: n.id
+    }
+  })
+})
+
+function isOverrideSaved(nid: string): boolean {
+  return Boolean(savedOverridesSnapshot.value[nid])
+}
+
+function isOverrideDirty(nid: string): boolean {
+  const cur = policy.value.node_overrides?.[nid]
+  const saved = savedOverridesSnapshot.value[nid]
+  if (!cur) return false
+  if (!saved) return true
+  return JSON.stringify(cur) !== JSON.stringify(saved)
+}
+
+function isOverrideEditing(nid: string): boolean {
+  return Boolean(editingOverrideNodes.value[nid]) || !isOverrideSaved(nid)
+}
+
+function isMetricCustomized(
+  kind: 'cpu' | 'mem' | 'disk' | 'tx' | 'rx',
+  cfg: NodeResourceOverride
+): boolean {
+  const p = policy.value
+  switch (kind) {
+    case 'cpu':
+      return (
+        cfg.cpu_enabled !== p.cpu_enabled ||
+        cfg.cpu_threshold !== p.cpu_threshold ||
+        cfg.cpu_sustain_minutes !== p.cpu_sustain_minutes
+      )
+    case 'mem':
+      return (
+        cfg.mem_enabled !== p.mem_enabled ||
+        cfg.mem_threshold !== p.mem_threshold ||
+        cfg.mem_sustain_minutes !== p.mem_sustain_minutes
+      )
+    case 'disk':
+      return cfg.disk_enabled !== p.disk_enabled || cfg.disk_threshold !== p.disk_threshold
+    case 'tx':
+      return (
+        Boolean(cfg.net_tx_enabled) !== Boolean(p.net_tx_enabled) ||
+        (Boolean(cfg.net_tx_enabled) &&
+          (cfg.net_tx_threshold !== p.net_tx_threshold ||
+            cfg.net_tx_sustain_minutes !== p.net_tx_sustain_minutes ||
+            (cfg.net_unit || 'mbps') !== (p.net_unit || 'mbps')))
+      )
+    case 'rx':
+      return (
+        Boolean(cfg.net_rx_enabled) !== Boolean(p.net_rx_enabled) ||
+        (Boolean(cfg.net_rx_enabled) &&
+          (cfg.net_rx_threshold !== p.net_rx_threshold ||
+            cfg.net_rx_sustain_minutes !== p.net_rx_sustain_minutes ||
+            (cfg.net_unit || 'mbps') !== (p.net_unit || 'mbps')))
+      )
+  }
+}
+
 function addNodeOverride() {
   const nid = selectedOverrideNodeId.value.trim()
   if (!nid) return
@@ -257,7 +362,8 @@ function addNodeOverride() {
     policy.value.node_overrides = {}
   }
   if (policy.value.node_overrides[nid]) {
-    message.info(`节点 ${nid} 已存在独立阈值配置`)
+    editingOverrideNodes.value[nid] = true
+    message.info(`节点「${nodeNameById(nid)}」已存在独立阈值，已展开编辑`)
     return
   }
   policy.value.node_overrides[nid] = {
@@ -278,12 +384,100 @@ function addNodeOverride() {
     net_rx_threshold: policy.value.net_rx_threshold ?? 100,
     net_rx_sustain_minutes: policy.value.net_rx_sustain_minutes ?? 3
   }
+  editingOverrideNodes.value[nid] = true
+  syncSelectedOverrideCandidate()
 }
 
-function removeNodeOverride(nid: string) {
-  if (!policy.value.node_overrides) return
-  delete policy.value.node_overrides[nid]
+function startEditNodeOverride(nid: string) {
+  editingOverrideNodes.value[nid] = true
 }
+
+function cancelEditNodeOverride(nid: string) {
+  if (!policy.value.node_overrides) return
+  const saved = savedOverridesSnapshot.value[nid]
+  if (saved) {
+    policy.value.node_overrides[nid] = cloneOverride(saved)
+  } else {
+    delete policy.value.node_overrides[nid]
+  }
+  delete editingOverrideNodes.value[nid]
+  syncSelectedOverrideCandidate()
+}
+
+async function saveSingleNodeOverride(nid: string) {
+  const cfg = policy.value.node_overrides?.[nid]
+  if (!cfg) return
+  savingOverrideNodeId.value = nid
+  try {
+    const res = await apiRequest<{ policy: AlertPolicy }>(
+      `/notify/policy/nodes/${encodeURIComponent(nid)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(cfg)
+      }
+    )
+    const normalized = normalizeLoadedPolicy(res.policy)
+    const savedCfg = normalized.node_overrides?.[nid] || cloneOverride(cfg)
+    if (!policy.value.node_overrides) {
+      policy.value.node_overrides = {}
+    }
+    policy.value.node_overrides[nid] = cloneOverride(savedCfg)
+    savedOverridesSnapshot.value[nid] = cloneOverride(savedCfg)
+    delete editingOverrideNodes.value[nid]
+    if (savedGlobalPolicyJSON.value) {
+      try {
+        const baseObj = JSON.parse(savedGlobalPolicyJSON.value) as AlertPolicy
+        if (!baseObj.node_overrides) baseObj.node_overrides = {}
+        baseObj.node_overrides[nid] = cloneOverride(savedCfg)
+        savedGlobalPolicyJSON.value = JSON.stringify(baseObj)
+      } catch {
+        // ignore snapshot sync error
+      }
+    }
+    syncSelectedOverrideCandidate()
+    message.success(`节点「${nodeNameById(nid)}」独立告警阈值已保存生效`)
+  } catch (err: any) {
+    message.error(err?.message || '保存节点独立阈值失败')
+  } finally {
+    savingOverrideNodeId.value = null
+  }
+}
+
+async function removeNodeOverride(nid: string) {
+  if (!policy.value.node_overrides) return
+  if (!isOverrideSaved(nid)) {
+    delete policy.value.node_overrides[nid]
+    delete editingOverrideNodes.value[nid]
+    syncSelectedOverrideCandidate()
+    return
+  }
+  savingOverrideNodeId.value = nid
+  try {
+    await apiRequest(`/notify/policy/nodes/${encodeURIComponent(nid)}`, { method: 'DELETE' })
+    delete policy.value.node_overrides[nid]
+    delete savedOverridesSnapshot.value[nid]
+    delete editingOverrideNodes.value[nid]
+    if (savedGlobalPolicyJSON.value) {
+      try {
+        const baseObj = JSON.parse(savedGlobalPolicyJSON.value) as AlertPolicy
+        if (baseObj.node_overrides) delete baseObj.node_overrides[nid]
+        savedGlobalPolicyJSON.value = JSON.stringify(baseObj)
+      } catch {
+        // ignore
+      }
+    }
+    syncSelectedOverrideCandidate()
+    message.success(`已移除「${nodeNameById(nid)}」独立阈值，恢复继承全局默认规则`)
+  } catch (err: any) {
+    message.error(err?.message || '移除节点独立阈值失败')
+  } finally {
+    savingOverrideNodeId.value = null
+  }
+}
+
+const isGlobalPolicyDirty = computed(() => {
+  return savedGlobalPolicyJSON.value !== '' && JSON.stringify(policy.value) !== savedGlobalPolicyJSON.value
+})
 
 const overrideEntries = computed(() => {
   const map = policy.value.node_overrides || {}
@@ -475,6 +669,7 @@ async function loadPolicy() {
     const res = await apiRequest<{ policy: AlertPolicy }>('/notify/policy')
     if (res.policy) {
       policy.value = normalizeLoadedPolicy(res.policy)
+      syncSavedPolicyBaseline()
     }
   } catch (err: any) {
     message.error(err?.message || '加载告警策略失败')
@@ -491,6 +686,7 @@ async function savePolicy() {
       body: JSON.stringify(policy.value)
     })
     policy.value = normalizeLoadedPolicy(res.policy)
+    syncSavedPolicyBaseline()
     message.success('告警触发规则已保存生效')
   } catch (err: any) {
     message.error(err?.message || '保存告警策略失败')
@@ -1195,19 +1391,11 @@ onMounted(() => {
                   <n-select
                     v-model:value="selectedOverrideNodeId"
                     size="tiny"
-                    style="width: 220px"
-                    :options="
-                      (clusterNodeList.length
-                        ? clusterNodeList
-                        : [{ id: 'local', name: '本机节点 (Local)', hostname: 'local' } as any]
-                      ).map((n) => ({
-                        label: `${n.name || n.hostname || n.id} (${n.id})`,
-                        value: n.id
-                      }))
-                    "
+                    style="width: 235px"
+                    :options="overrideNodeOptions"
                   />
                   <n-button size="tiny" type="primary" secondary @click="addNodeOverride">
-                    + 添加节点独立阈值
+                    {{ policy.node_overrides?.[selectedOverrideNodeId] ? '编辑该节点阈值' : '+ 添加节点独立阈值' }}
                   </n-button>
                 </n-space>
               </template>
@@ -1220,98 +1408,272 @@ onMounted(() => {
               </div>
 
               <n-space v-else vertical :size="10">
-                <n-card v-for="entry in overrideEntries" :key="entry.nodeId" size="small" embedded>
-                  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px">
-                    <n-space align="center" :size="10">
-                      <strong>{{ nodeLabelById(entry.nodeId) }}</strong>
-                      <n-switch v-model:value="entry.cfg.enabled" size="small" />
-                      <span style="font-size: 12px; color: var(--zp-text-secondary)">
-                        {{ entry.cfg.enabled ? '独立阈值生效中' : '已静默该节点资源告警' }}
+                <div
+                  v-for="entry in overrideEntries"
+                  :key="entry.nodeId"
+                  class="zp-override-card"
+                  :class="{
+                    'is-editing': isOverrideEditing(entry.nodeId),
+                    'is-muted': !isOverrideEditing(entry.nodeId) && !entry.cfg.enabled
+                  }"
+                >
+                  <!-- SAVED COMPACT SUMMARY VIEW -->
+                  <template v-if="!isOverrideEditing(entry.nodeId)">
+                    <div class="zp-override-head">
+                      <n-space align="center" :size="8" wrap>
+                        <strong>{{ nodeLabelById(entry.nodeId) }}</strong>
+                        <n-tag
+                          v-if="entry.cfg.enabled"
+                          size="tiny"
+                          type="success"
+                          :bordered="false"
+                        >
+                          ✓ 已保存生效
+                        </n-tag>
+                        <n-tag
+                          v-else
+                          size="tiny"
+                          type="warning"
+                          :bordered="false"
+                        >
+                          ○ 已静默资源告警（已保存）
+                        </n-tag>
+                      </n-space>
+
+                      <n-space align="center" :size="6">
+                        <n-button
+                          size="tiny"
+                          secondary
+                          :disabled="savingOverrideNodeId === entry.nodeId"
+                          @click="startEditNodeOverride(entry.nodeId)"
+                        >
+                          修改阈值
+                        </n-button>
+                        <n-popconfirm @positive-click="removeNodeOverride(entry.nodeId)">
+                          <template #trigger>
+                            <n-button
+                              size="tiny"
+                              type="error"
+                              quaternary
+                              :loading="savingOverrideNodeId === entry.nodeId"
+                            >
+                              移除并恢复继承全局
+                            </n-button>
+                          </template>
+                          确认移除「{{ nodeNameById(entry.nodeId) }}」的独立阈值并恢复继承全局默认规则？
+                        </n-popconfirm>
+                      </n-space>
+                    </div>
+
+                    <div v-if="entry.cfg.enabled" class="zp-override-pills">
+                      <span
+                        class="zp-ov-pill"
+                        :class="{
+                          'is-off': !entry.cfg.cpu_enabled,
+                          'is-diff': isMetricCustomized('cpu', entry.cfg)
+                        }"
+                      >
+                        <span class="zp-ov-pill-k">CPU</span>
+                        <span v-if="entry.cfg.cpu_enabled" class="zp-tabular">
+                          ≥ {{ entry.cfg.cpu_threshold }}% · {{ entry.cfg.cpu_sustain_minutes }}m
+                        </span>
+                        <span v-else>已关闭</span>
                       </span>
-                    </n-space>
-                    <n-button size="tiny" type="error" quaternary @click="removeNodeOverride(entry.nodeId)">
-                      移除并恢复继承全局
-                    </n-button>
-                  </div>
 
-                  <div
-                    v-if="entry.cfg.enabled"
-                    style="margin-top: 10px; display: flex; flex-wrap: wrap; gap: 16px; align-items: center"
-                  >
-                    <n-space align="center" :size="5">
-                      <n-switch v-model:value="entry.cfg.cpu_enabled" size="small" />
-                      <span class="rule-sub">CPU ≥</span>
-                      <n-input-number v-model:value="entry.cfg.cpu_threshold" size="tiny" :min="10" :max="100" style="width: 78px" />
-                      <span class="rule-sub">% 持续</span>
-                      <n-input-number v-model:value="entry.cfg.cpu_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 68px" />
-                      <span class="rule-sub">m</span>
-                    </n-space>
+                      <span
+                        class="zp-ov-pill"
+                        :class="{
+                          'is-off': !entry.cfg.mem_enabled,
+                          'is-diff': isMetricCustomized('mem', entry.cfg)
+                        }"
+                      >
+                        <span class="zp-ov-pill-k">内存</span>
+                        <span v-if="entry.cfg.mem_enabled" class="zp-tabular">
+                          ≥ {{ entry.cfg.mem_threshold }}% · {{ entry.cfg.mem_sustain_minutes }}m
+                        </span>
+                        <span v-else>已关闭</span>
+                      </span>
 
-                    <n-space align="center" :size="5">
-                      <n-switch v-model:value="entry.cfg.mem_enabled" size="small" />
-                      <span class="rule-sub">内存 ≥</span>
-                      <n-input-number v-model:value="entry.cfg.mem_threshold" size="tiny" :min="10" :max="100" style="width: 78px" />
-                      <span class="rule-sub">% 持续</span>
-                      <n-input-number v-model:value="entry.cfg.mem_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 68px" />
-                      <span class="rule-sub">m</span>
-                    </n-space>
+                      <span
+                        class="zp-ov-pill"
+                        :class="{
+                          'is-off': !entry.cfg.disk_enabled,
+                          'is-diff': isMetricCustomized('disk', entry.cfg)
+                        }"
+                      >
+                        <span class="zp-ov-pill-k">磁盘</span>
+                        <span v-if="entry.cfg.disk_enabled" class="zp-tabular">
+                          ≥ {{ entry.cfg.disk_threshold }}%
+                        </span>
+                        <span v-else>已关闭</span>
+                      </span>
 
-                    <n-space align="center" :size="5">
-                      <n-switch v-model:value="entry.cfg.disk_enabled" size="small" />
-                      <span class="rule-sub">磁盘 ≥</span>
-                      <n-input-number v-model:value="entry.cfg.disk_threshold" size="tiny" :min="10" :max="100" style="width: 78px" />
-                      <span class="rule-sub">%</span>
-                    </n-space>
+                      <span
+                        class="zp-ov-pill"
+                        :class="{
+                          'is-off': !entry.cfg.net_tx_enabled,
+                          'is-diff': isMetricCustomized('tx', entry.cfg)
+                        }"
+                      >
+                        <span class="zp-ov-pill-k">上行 Tx</span>
+                        <span v-if="entry.cfg.net_tx_enabled" class="zp-tabular">
+                          ≥ {{ entry.cfg.net_tx_threshold }} {{ entry.cfg.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} ·
+                          {{ entry.cfg.net_tx_sustain_minutes }}m
+                        </span>
+                        <span v-else>未开启</span>
+                      </span>
 
-                    <n-space align="center" :size="5">
-                      <n-select
-                        v-model:value="entry.cfg.net_unit"
-                        size="tiny"
-                        style="width: 88px"
-                        :options="[
-                          { label: 'Mbps', value: 'mbps' },
-                          { label: 'MB/s', value: 'mbs' }
-                        ]"
-                      />
-                    </n-space>
+                      <span
+                        class="zp-ov-pill"
+                        :class="{
+                          'is-off': !entry.cfg.net_rx_enabled,
+                          'is-diff': isMetricCustomized('rx', entry.cfg)
+                        }"
+                      >
+                        <span class="zp-ov-pill-k">下行 Rx</span>
+                        <span v-if="entry.cfg.net_rx_enabled" class="zp-tabular">
+                          ≥ {{ entry.cfg.net_rx_threshold }} {{ entry.cfg.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} ·
+                          {{ entry.cfg.net_rx_sustain_minutes }}m
+                        </span>
+                        <span v-else>未开启</span>
+                      </span>
+                    </div>
+                  </template>
 
-                    <n-space align="center" :size="5">
-                      <n-switch v-model:value="entry.cfg.net_tx_enabled" size="small" />
-                      <span class="rule-sub">上行 Tx ≥</span>
-                      <n-input-number
-                        v-model:value="entry.cfg.net_tx_threshold"
-                        size="tiny"
-                        :min="0.1"
-                        :max="100000"
-                        :step="entry.cfg.net_unit === 'mbs' ? 1 : 10"
-                        style="width: 84px"
-                      />
-                      <span class="rule-sub">{{ entry.cfg.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} ·</span>
-                      <n-input-number v-model:value="entry.cfg.net_tx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 66px" />
-                      <span class="rule-sub">m</span>
-                    </n-space>
+                  <!-- EDITING / UNSAVED DRAFT VIEW -->
+                  <template v-else>
+                    <div class="zp-override-head">
+                      <n-space align="center" :size="10" wrap>
+                        <strong>{{ nodeLabelById(entry.nodeId) }}</strong>
+                        <n-tag
+                          size="tiny"
+                          :type="!isOverrideSaved(entry.nodeId) || isOverrideDirty(entry.nodeId) ? 'warning' : 'info'"
+                          :bordered="false"
+                        >
+                          {{
+                            !isOverrideSaved(entry.nodeId)
+                              ? '● 新增待保存'
+                              : isOverrideDirty(entry.nodeId)
+                                ? '● 已修改待保存'
+                                : '● 编辑中'
+                          }}
+                        </n-tag>
+                        <n-switch v-model:value="entry.cfg.enabled" size="small" />
+                        <span style="font-size: 12px; color: var(--zp-text-secondary)">
+                          {{ entry.cfg.enabled ? '启用独立阈值' : '静默该节点全部资源告警' }}
+                        </span>
+                      </n-space>
 
-                    <n-space align="center" :size="5">
-                      <n-switch v-model:value="entry.cfg.net_rx_enabled" size="small" />
-                      <span class="rule-sub">下行 Rx ≥</span>
-                      <n-input-number
-                        v-model:value="entry.cfg.net_rx_threshold"
-                        size="tiny"
-                        :min="0.1"
-                        :max="100000"
-                        :step="entry.cfg.net_unit === 'mbs' ? 1 : 10"
-                        style="width: 84px"
-                      />
-                      <span class="rule-sub">{{ entry.cfg.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} ·</span>
-                      <n-input-number v-model:value="entry.cfg.net_rx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 66px" />
-                      <span class="rule-sub">m</span>
-                    </n-space>
-                  </div>
-                </n-card>
+                      <n-space align="center" :size="6">
+                        <n-button
+                          size="tiny"
+                          :disabled="savingOverrideNodeId === entry.nodeId"
+                          @click="cancelEditNodeOverride(entry.nodeId)"
+                        >
+                          取消
+                        </n-button>
+                        <n-button
+                          size="tiny"
+                          type="primary"
+                          :loading="savingOverrideNodeId === entry.nodeId"
+                          @click="saveSingleNodeOverride(entry.nodeId)"
+                        >
+                          保存该节点阈值
+                        </n-button>
+                      </n-space>
+                    </div>
+
+                    <div
+                      v-if="entry.cfg.enabled"
+                      style="margin-top: 12px; display: flex; flex-wrap: wrap; gap: 14px 18px; align-items: center"
+                    >
+                      <n-space align="center" :size="5">
+                        <n-switch v-model:value="entry.cfg.cpu_enabled" size="small" />
+                        <span class="rule-sub">CPU ≥</span>
+                        <n-input-number v-model:value="entry.cfg.cpu_threshold" size="tiny" :min="10" :max="100" style="width: 78px" />
+                        <span class="rule-sub">% 持续</span>
+                        <n-input-number v-model:value="entry.cfg.cpu_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 68px" />
+                        <span class="rule-sub">m</span>
+                      </n-space>
+
+                      <n-space align="center" :size="5">
+                        <n-switch v-model:value="entry.cfg.mem_enabled" size="small" />
+                        <span class="rule-sub">内存 ≥</span>
+                        <n-input-number v-model:value="entry.cfg.mem_threshold" size="tiny" :min="10" :max="100" style="width: 78px" />
+                        <span class="rule-sub">% 持续</span>
+                        <n-input-number v-model:value="entry.cfg.mem_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 68px" />
+                        <span class="rule-sub">m</span>
+                      </n-space>
+
+                      <n-space align="center" :size="5">
+                        <n-switch v-model:value="entry.cfg.disk_enabled" size="small" />
+                        <span class="rule-sub">磁盘 ≥</span>
+                        <n-input-number v-model:value="entry.cfg.disk_threshold" size="tiny" :min="10" :max="100" style="width: 78px" />
+                        <span class="rule-sub">%</span>
+                      </n-space>
+
+                      <n-space align="center" :size="5">
+                        <n-select
+                          v-model:value="entry.cfg.net_unit"
+                          size="tiny"
+                          style="width: 88px"
+                          :options="[
+                            { label: 'Mbps', value: 'mbps' },
+                            { label: 'MB/s', value: 'mbs' }
+                          ]"
+                        />
+                      </n-space>
+
+                      <n-space align="center" :size="5">
+                        <n-switch v-model:value="entry.cfg.net_tx_enabled" size="small" />
+                        <span class="rule-sub">上行 Tx ≥</span>
+                        <n-input-number
+                          v-model:value="entry.cfg.net_tx_threshold"
+                          size="tiny"
+                          :min="0.1"
+                          :max="100000"
+                          :step="entry.cfg.net_unit === 'mbs' ? 1 : 10"
+                          style="width: 84px"
+                        />
+                        <span class="rule-sub">{{ entry.cfg.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} ·</span>
+                        <n-input-number v-model:value="entry.cfg.net_tx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 66px" />
+                        <span class="rule-sub">m</span>
+                      </n-space>
+
+                      <n-space align="center" :size="5">
+                        <n-switch v-model:value="entry.cfg.net_rx_enabled" size="small" />
+                        <span class="rule-sub">下行 Rx ≥</span>
+                        <n-input-number
+                          v-model:value="entry.cfg.net_rx_threshold"
+                          size="tiny"
+                          :min="0.1"
+                          :max="100000"
+                          :step="entry.cfg.net_unit === 'mbs' ? 1 : 10"
+                          style="width: 84px"
+                        />
+                        <span class="rule-sub">{{ entry.cfg.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} ·</span>
+                        <n-input-number v-model:value="entry.cfg.net_rx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 66px" />
+                        <span class="rule-sub">m</span>
+                      </n-space>
+                    </div>
+                  </template>
+                </div>
               </n-space>
             </n-card>
 
-            <div style="display: flex; justify-content: flex-end">
+            <div style="display: flex; align-items: center; justify-content: flex-end; gap: 12px">
+              <span
+                v-if="isGlobalPolicyDirty"
+                style="font-size: 12px; color: #f59e0b; font-weight: 500"
+              >
+                ● 有未保存的规则修改
+              </span>
+              <span
+                v-else
+                style="font-size: 12px; color: var(--zp-text-muted)"
+              >
+                ✓ 当前告警规则已保存生效
+              </span>
               <n-button type="primary" :loading="savingPolicy" @click="savePolicy">
                 保存告警触发规则
               </n-button>
@@ -2298,5 +2660,68 @@ onMounted(() => {
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--zp-text-primary);
+}
+
+.zp-override-card {
+  padding: 11px 14px;
+  border-radius: 9px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.zp-override-card.is-editing {
+  border-color: var(--zp-accent);
+  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.18);
+}
+
+.zp-override-card.is-muted {
+  opacity: 0.82;
+}
+
+.zp-override-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.zp-override-pills {
+  margin-top: 9px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.zp-ov-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  border: 1px solid var(--zp-border);
+  background: var(--zp-bg-surface, rgba(128, 128, 128, 0.05));
+  color: var(--zp-text-primary);
+}
+
+.zp-ov-pill-k {
+  font-weight: 600;
+  color: var(--zp-text-secondary);
+}
+
+.zp-ov-pill.is-diff {
+  border-color: rgba(99, 102, 241, 0.45);
+  background: rgba(99, 102, 241, 0.1);
+}
+
+.zp-ov-pill.is-diff .zp-ov-pill-k {
+  color: var(--zp-accent);
+}
+
+.zp-ov-pill.is-off {
+  opacity: 0.58;
+  color: var(--zp-text-muted);
 }
 </style>

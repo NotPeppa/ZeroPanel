@@ -108,6 +108,7 @@ const containers = ref<DockerContainerItem[]>([])
 const loadingContainers = ref(false)
 const containerSearch = ref('')
 const containerStateFilter = ref('')
+const containerSortMode = ref<'compose' | 'created' | 'name'>('compose')
 
 const composeProjects = ref<DockerComposeProjectItem[]>([])
 const loadingCompose = ref(false)
@@ -252,9 +253,16 @@ volumes:
   }
 }
 
+function containerComposeGroupKey(c: DockerContainerItem): string {
+  const proj = (c.compose_project || '').trim().toLowerCase()
+  const fileOrDir = (c.compose_config_files || c.compose_working_dir || '').trim().toLowerCase()
+  if (!proj && !fileOrDir) return ''
+  return `${proj}::${fileOrDir}`
+}
+
 const filteredContainers = computed(() => {
   const kw = containerSearch.value.trim().toLowerCase()
-  return containers.value.filter((c) => {
+  const matched = containers.value.filter((c) => {
     if (containerStateFilter.value && c.state !== containerStateFilter.value) {
       return false
     }
@@ -263,10 +271,65 @@ const filteredContainers = computed(() => {
       c.name.toLowerCase().includes(kw) ||
       c.image.toLowerCase().includes(kw) ||
       c.short_id.toLowerCase().includes(kw) ||
-      (c.compose_project || '').toLowerCase().includes(kw)
+      (c.compose_project || '').toLowerCase().includes(kw) ||
+      (c.compose_service || '').toLowerCase().includes(kw) ||
+      (c.compose_config_files || '').toLowerCase().includes(kw)
     )
   })
+
+  const list = [...matched]
+  if (containerSortMode.value === 'created') {
+    list.sort((a, b) => (b.created || 0) - (a.created || 0))
+    return list
+  }
+  if (containerSortMode.value === 'name') {
+    list.sort((a, b) => a.name.localeCompare(b.name))
+    return list
+  }
+
+  // Default 'compose': keep containers from the same Compose file/project strictly adjacent
+  list.sort((a, b) => {
+    const ga = containerComposeGroupKey(a)
+    const gb = containerComposeGroupKey(b)
+    const aHas = Boolean(ga)
+    const bHas = Boolean(gb)
+    if (aHas !== bHas) return aHas ? -1 : 1
+    if (aHas && ga !== gb) {
+      return ga.localeCompare(gb)
+    }
+    if (aHas) {
+      const sa = (a.compose_service || '').toLowerCase()
+      const sb = (b.compose_service || '').toLowerCase()
+      if (sa !== sb) return sa.localeCompare(sb)
+    } else {
+      const aRun = a.state === 'running'
+      const bRun = b.state === 'running'
+      if (aRun !== bRun) return aRun ? -1 : 1
+    }
+    return a.name.localeCompare(b.name)
+  })
+  return list
 })
+
+const composeGroupToneMap = computed(() => {
+  const map = new Map<string, number>()
+  let idx = 0
+  for (const c of filteredContainers.value) {
+    const key = containerComposeGroupKey(c)
+    if (key && !map.has(key)) {
+      map.set(key, idx % 2)
+      idx++
+    }
+  }
+  return map
+})
+
+function containerRowClassName(row: DockerContainerItem): string {
+  if (containerSortMode.value !== 'compose') return ''
+  const key = containerComposeGroupKey(row)
+  if (!key) return ''
+  return composeGroupToneMap.value.get(key) === 1 ? 'zp-compose-row-alt' : 'zp-compose-row'
+}
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -994,13 +1057,30 @@ const containerColumns: DataTableColumns<DockerContainerItem> = [
   {
     title: '容器名称 / ID',
     key: 'name',
-    width: 215,
+    width: 235,
     render: (row) =>
       h('div', [
         h('div', { style: 'display: flex; align-items: center; gap: 6px; flex-wrap: wrap' }, [
           h('strong', row.name),
           row.compose_project
-            ? h(NTag, { size: 'tiny', type: 'info', bordered: false }, { default: () => row.compose_project })
+            ? h(
+                NTag,
+                {
+                  size: 'tiny',
+                  type: 'info',
+                  bordered: false,
+                  style: 'cursor: pointer',
+                  title: `Compose: ${row.compose_config_files || row.compose_working_dir || row.compose_project}（点击按该编排栈过滤）`,
+                  onClick: () => {
+                    const proj = row.compose_project || ''
+                    containerSearch.value = containerSearch.value.trim() === proj ? '' : proj
+                  }
+                },
+                {
+                  default: () =>
+                    row.compose_service ? `${row.compose_project} · ${row.compose_service}` : row.compose_project
+                }
+              )
             : null
         ]),
         h('code', { style: 'font-size: 11px; opacity: 0.65' }, row.short_id)
@@ -1454,6 +1534,16 @@ onUnmounted(() => {
                   { label: '已暂停 (paused)', value: 'paused' }
                 ]"
               />
+              <n-select
+                v-model:value="containerSortMode"
+                size="small"
+                style="width: 165px"
+                :options="[
+                  { label: '按 Compose 编排聚合', value: 'compose' },
+                  { label: '按创建时间排序', value: 'created' },
+                  { label: '按容器名称排序', value: 'name' }
+                ]"
+              />
             </n-space>
             <n-button size="small" :loading="loadingContainers" :disabled="!status?.running" @click="loadContainers">
               刷新
@@ -1462,6 +1552,7 @@ onUnmounted(() => {
           <n-data-table
             :columns="containerColumns"
             :data="filteredContainers"
+            :row-class-name="containerRowClassName"
             :loading="loadingContainers"
             :bordered="false"
             size="small"
@@ -2056,5 +2147,13 @@ onUnmounted(() => {
   border-radius: 8px;
   border: 1px solid var(--zp-border);
   background: var(--zp-bg-surface, transparent);
+}
+
+:deep(.zp-compose-row td:first-child) {
+  box-shadow: inset 3px 0 0 var(--zp-accent);
+}
+
+:deep(.zp-compose-row-alt td:first-child) {
+  box-shadow: inset 3px 0 0 #0ea5e9;
 }
 </style>
