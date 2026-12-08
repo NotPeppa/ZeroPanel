@@ -75,6 +75,12 @@ func setupTestHarness(t *testing.T, rollbackTimeout time.Duration) *testHarness 
 	if err != nil {
 		t.Fatal(err)
 	}
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp ephemeral port: %v", err)
+	}
+	cfg.Server.Listen = "127.0.0.1"
+	cfg.Server.Port = tcpLn.Addr().(*net.TCPAddr).Port
 	cfg.Server.TLSMode = "off"
 	cfg.Server.Entry = "/sec99entry"
 	cfg.Paths.DataDir = filepath.Join(shortTmp, "data")
@@ -203,7 +209,9 @@ func setupTestHarness(t *testing.T, rollbackTimeout time.Duration) *testHarness 
 	go func() { _ = coreHTTP.Serve(unixLn) }()
 	t.Cleanup(func() { _ = coreHTTP.Close() })
 
-	ts := httptest.NewServer(gw)
+	ts := httptest.NewUnstartedServer(gw)
+	ts.Listener = tcpLn
+	ts.Start()
 	t.Cleanup(ts.Close)
 
 	sockCli := &http.Client{
@@ -1892,6 +1900,33 @@ func TestM9MultiServerEnrollYamuxTunnelForwardingWSAndRevoke(t *testing.T) {
 	agentAudits, _, err := agent.store.QueryAuditLogs(context.Background(), 1, 10, "site.create", "success")
 	if err != nil || len(agentAudits) == 0 || agentAudits[0].Actor != "admin" {
 		t.Fatalf("expected Master admin identity recorded in Agent local audit_logs (§15.3 Step 5), got %v (err=%v)", agentAudits, err)
+	}
+
+	// 4b. MCP remote Agent tool execution over yamux tunnel via BOTH local CLI (`/_cli/mcp` over core.sock)
+	//     and HTTP `/api/v1/mcp` (including forged internal relay token rejection)!
+	cliMCPPayload := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_text_file","arguments":{"node_id":%q,"path":"/agent-secret-note.txt"}}}`, nodeID)
+	cliMCPReq, _ := http.NewRequest("POST", "http://core/_cli/mcp", strings.NewReader(cliMCPPayload))
+	cliMCPReq.Header.Set("Content-Type", "application/json")
+	cliMCPResp, err := master.sockCli.Do(cliMCPReq)
+	if err != nil {
+		t.Fatalf("local CLI MCP remote node call failed: %v", err)
+	}
+	cliMCPBody, _ := io.ReadAll(cliMCPResp.Body)
+	_ = cliMCPResp.Body.Close()
+	if cliMCPResp.StatusCode != http.StatusOK || !strings.Contains(string(cliMCPBody), "HELLO_FROM_REMOTE_AGENT_NODE") {
+		t.Fatalf("expected local CLI MCP to read file on remote Agent %s, status=%d body=%s", nodeID, cliMCPResp.StatusCode, string(cliMCPBody))
+	}
+
+	// Forged X-ZP-Internal-MCP-Token sent externally to Gateway MUST be rejected with 401
+	forgedRelayReq, _ := http.NewRequest("GET", masterAPI+fmt.Sprintf("/nodes/%s/overview", nodeID), nil)
+	forgedRelayReq.Header.Set(ipc.HeaderInternalMCPToken, "forged.token")
+	forgedRelayResp, err := http.DefaultClient.Do(forgedRelayReq)
+	if err != nil {
+		t.Fatalf("forged relay probe failed: %v", err)
+	}
+	_ = forgedRelayResp.Body.Close()
+	if forgedRelayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected forged %s to return 401, got %d", ipc.HeaderInternalMCPToken, forgedRelayResp.StatusCode)
 	}
 
 	// 5. Transparent WebSocket streaming over yamux tunnel (`/nodes/{nodeID}/ws/monitor`)!

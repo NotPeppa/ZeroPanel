@@ -202,8 +202,10 @@ type ContainerSummary struct {
 	Ports          []string `json:"ports"`
 	Mounts         []string `json:"mounts"`
 	NetworkMode    string   `json:"network_mode"`
-	ComposeProject string   `json:"compose_project,omitempty"`
-	ComposeService string   `json:"compose_service,omitempty"`
+	ComposeProject     string   `json:"compose_project,omitempty"`
+	ComposeService     string   `json:"compose_service,omitempty"`
+	ComposeWorkingDir  string   `json:"compose_working_dir,omitempty"`
+	ComposeConfigFiles string   `json:"compose_config_files,omitempty"`
 }
 
 type ContainerStats struct {
@@ -339,8 +341,10 @@ func (c *Client) ListContainers(ctx context.Context, all bool) ([]ContainerSumma
 			Ports:          ports,
 			Mounts:         mounts,
 			NetworkMode:    rc.HostConfig.NetworkMode,
-			ComposeProject: rc.Labels["com.docker.compose.project"],
-			ComposeService: rc.Labels["com.docker.compose.service"],
+			ComposeProject:     rc.Labels["com.docker.compose.project"],
+			ComposeService:     rc.Labels["com.docker.compose.service"],
+			ComposeWorkingDir:  rc.Labels["com.docker.compose.project.working_dir"],
+			ComposeConfigFiles: rc.Labels["com.docker.compose.project.config_files"],
 		})
 	}
 	return out, nil

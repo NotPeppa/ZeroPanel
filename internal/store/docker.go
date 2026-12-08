@@ -8,20 +8,21 @@ import (
 )
 
 type ComposeProject struct {
-	ID         int64     `json:"id"`
-	Name       string    `json:"name"`
-	DirPath    string    `json:"dir_path"`
-	ComposeYML string    `json:"compose_yml"`
-	EnvContent string    `json:"env_content"`
-	Remark     string    `json:"remark"`
-	AutoStart  bool      `json:"auto_start"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID          int64     `json:"id"`
+	Name        string    `json:"name"`
+	DirPath     string    `json:"dir_path"`
+	ComposeFile string    `json:"compose_file"`
+	ComposeYML  string    `json:"compose_yml"`
+	EnvContent  string    `json:"env_content"`
+	Remark      string    `json:"remark"`
+	AutoStart   bool      `json:"auto_start"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 func (s *Store) ListComposeProjects(ctx context.Context) ([]ComposeProject, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, dir_path, compose_yml, env_content, remark, auto_start, created_at, updated_at
+		SELECT id, name, dir_path, compose_file, compose_yml, env_content, remark, auto_start, created_at, updated_at
 		FROM compose_projects
 		ORDER BY id DESC
 	`)
@@ -36,7 +37,7 @@ func (s *Store) ListComposeProjects(ctx context.Context) ([]ComposeProject, erro
 		var autoInt int
 		var cStr, uStr string
 		if err := rows.Scan(
-			&item.ID, &item.Name, &item.DirPath, &item.ComposeYML, &item.EnvContent,
+			&item.ID, &item.Name, &item.DirPath, &item.ComposeFile, &item.ComposeYML, &item.EnvContent,
 			&item.Remark, &autoInt, &cStr, &uStr,
 		); err != nil {
 			return nil, err
@@ -51,14 +52,14 @@ func (s *Store) ListComposeProjects(ctx context.Context) ([]ComposeProject, erro
 
 func (s *Store) GetComposeProject(ctx context.Context, id int64) (*ComposeProject, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, dir_path, compose_yml, env_content, remark, auto_start, created_at, updated_at
+		SELECT id, name, dir_path, compose_file, compose_yml, env_content, remark, auto_start, created_at, updated_at
 		FROM compose_projects WHERE id = ?
 	`, id)
 	var item ComposeProject
 	var autoInt int
 	var cStr, uStr string
 	if err := row.Scan(
-		&item.ID, &item.Name, &item.DirPath, &item.ComposeYML, &item.EnvContent,
+		&item.ID, &item.Name, &item.DirPath, &item.ComposeFile, &item.ComposeYML, &item.EnvContent,
 		&item.Remark, &autoInt, &cStr, &uStr,
 	); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -79,9 +80,9 @@ func (s *Store) CreateComposeProject(ctx context.Context, p *ComposeProject) (*C
 		autoInt = 1
 	}
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO compose_projects (name, dir_path, compose_yml, env_content, remark, auto_start, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, p.Name, p.DirPath, p.ComposeYML, p.EnvContent, p.Remark, autoInt, now, now)
+		INSERT INTO compose_projects (name, dir_path, compose_file, compose_yml, env_content, remark, auto_start, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, p.Name, p.DirPath, p.ComposeFile, p.ComposeYML, p.EnvContent, p.Remark, autoInt, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -100,9 +101,9 @@ func (s *Store) UpdateComposeProject(ctx context.Context, p *ComposeProject) (*C
 	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE compose_projects
-		SET compose_yml = ?, env_content = ?, remark = ?, auto_start = ?, updated_at = ?
+		SET compose_file = ?, compose_yml = ?, env_content = ?, remark = ?, auto_start = ?, updated_at = ?
 		WHERE id = ?
-	`, p.ComposeYML, p.EnvContent, p.Remark, autoInt, now, p.ID)
+	`, p.ComposeFile, p.ComposeYML, p.EnvContent, p.Remark, autoInt, now, p.ID)
 	if err != nil {
 		return nil, err
 	}

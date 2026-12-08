@@ -33,6 +33,11 @@ const (
 	maxExtractedBytes   = 96 * 1024 * 1024
 	maxRawReportBytes   = 2 * 1024 * 1024
 
+	nt3HandshakeTripThreshold = 3
+	nt3HandshakeGraceTimeout  = 12 * time.Second
+	nt3SingleLocTimeout       = 75 * time.Second
+	nt3AllLocTimeout          = 150 * time.Second
+
 	githubReleaseBase = "https://github.com/oneclickvirt/ecs/releases/latest/download"
 	cdnReleaseBase    = "https://cdn.spiritlhl.net/https://github.com/oneclickvirt/ecs/releases/latest/download"
 )
@@ -478,20 +483,56 @@ func normalizeRunOptions(in RunOptions) RunOptions {
 	}
 }
 
-func buildSupportedCLIArgs(binPath string, opt RunOptions) []string {
+func helpSupportsFlag(helpText, flagName string) bool {
+	if len(helpText) == 0 {
+		return true
+	}
+	clean := ansiEscapeRe.ReplaceAllString(helpText, "")
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	needle := "-" + flagName
+	for offset := 0; offset < len(clean); {
+		idx := strings.Index(clean[offset:], needle)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		prefixOK := pos == 0
+		if !prefixOK {
+			prev := clean[pos-1]
+			if prev == ' ' || prev == '\t' || prev == '\n' || prev == ',' {
+				prefixOK = true
+			} else if prev == '-' && (pos-1 == 0 || clean[pos-2] == ' ' || clean[pos-2] == '\t' || clean[pos-2] == '\n' || clean[pos-2] == ',') {
+				prefixOK = true
+			}
+		}
+		end := pos + len(needle)
+		suffixOK := end == len(clean)
+		if !suffixOK {
+			next := clean[end]
+			suffixOK = next == ' ' || next == '\t' || next == '\n' || next == ',' || next == '=' || next == '\r'
+		}
+		if prefixOK && suffixOK {
+			return true
+		}
+		offset = pos + 1
+	}
+	return false
+}
+
+func probeHelpText(binPath string) string {
 	hCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	helpOut, _ := osexec.CommandContext(hCtx, binPath, "-h").CombinedOutput()
-	helpText := string(helpOut)
+	return string(helpOut)
+}
 
+func buildSupportedCLIArgs(binPath string, opt RunOptions) []string {
+	return buildSupportedCLIArgsFromHelp(probeHelpText(binPath), opt)
+}
+
+func buildSupportedCLIArgsFromHelp(helpText string, opt RunOptions) []string {
 	supports := func(flagName string) bool {
-		if len(helpText) == 0 {
-			return true
-		}
-		return strings.Contains(helpText, "-"+flagName+" ") ||
-			strings.Contains(helpText, "-"+flagName+"\n") ||
-			strings.Contains(helpText, "-"+flagName+"\t") ||
-			strings.Contains(helpText, "-"+flagName+",")
+		return helpSupportsFlag(helpText, flagName)
 	}
 
 	var args []string
@@ -597,31 +638,16 @@ func (m *Module) handleRun(w http.ResponseWriter, r *http.Request) {
 		}
 		defer os.RemoveAll(workDir)
 
-		args := buildSupportedCLIArgs(binPath, opt)
-		fmt.Fprintf(logOut, ">>> 启动融合怪主机综合测评 (模式: %s)\n", opt.Preset)
-		fmt.Fprintf(logOut, ">>> 执行参数: goecs %s\n\n", strings.Join(args, " "))
-		setProgress(8)
-
 		startedAt := time.Now()
-		cmd := osexec.CommandContext(runCtx, binPath, args...)
-		cmd.Dir = workDir
-		cmd.Env = append(os.Environ(), "NONINTERACTIVE=true", "noninteractive=true", "TERM=dumb")
-
-		stream := newLiveStreamCollector(logOut, setProgress)
-		cmd.Stdout = stream
-		cmd.Stderr = stream
-
-		runErr := cmd.Run()
-		stream.Flush()
+		rawCaptured, runErr := m.runGoECSBenchmark(runCtx, binPath, opt, workDir, logOut, setProgress)
 		durationSec := maxInt(1, int(time.Since(startedAt).Seconds()))
 
-		rawCaptured := stream.CapturedString()
 		if errors.Is(runCtx.Err(), context.Canceled) {
 			fmt.Fprintf(logOut, "\n>>> 测评任务已被用户手动中止（已清理临时文件）\n")
 			return fmt.Errorf("测评任务已手动中止")
 		}
-		if runErr != nil && len(strings.TrimSpace(rawCaptured)) < 64 {
-			return fmt.Errorf("goecs 执行异常退出: %w", runErr)
+		if runErr != nil {
+			return runErr
 		}
 
 		setProgress(94)
@@ -783,37 +809,227 @@ func buildFullReportView(rec store.ECSReportRecord) FullReportView {
 	}
 }
 
-// --- Live Output Sanitizer & Progress Tracker ---
+// --- Benchmark Stage Runner & Live Output Sanitizer ---
 
-type liveStreamCollector struct {
-	mu          sync.Mutex
-	logOut      io.Writer
-	setProgress func(int)
-	rawBuf      bytes.Buffer
-	lineBuf     bytes.Buffer
-	curProgress int
+func hasNonNT3Modules(opt RunOptions) bool {
+	return opt.Basic || opt.CPU || opt.Memory || opt.Disk || opt.Unlock ||
+		opt.Security || opt.Email || opt.Backtrace || opt.Speed || opt.Ping
 }
 
-func newLiveStreamCollector(logOut io.Writer, setProgress func(int)) *liveStreamCollector {
+func (m *Module) runGoECSBenchmark(
+	runCtx context.Context,
+	binPath string,
+	opt RunOptions,
+	workDir string,
+	logOut io.Writer,
+	setProgress func(int),
+) (string, error) {
+	helpText := probeHelpText(binPath)
+	hasMain := hasNonNT3Modules(opt)
+
+	var combined strings.Builder
+	if hasMain {
+		mainOpt := opt
+		mainOpt.NT3 = false
+		mainArgs := buildSupportedCLIArgsFromHelp(helpText, mainOpt)
+		fmt.Fprintf(logOut, ">>> 启动融合怪主机综合测评 (模式: %s)\n", opt.Preset)
+		if opt.NT3 {
+			fmt.Fprintf(logOut, ">>> [阶段 1/2] 主体测评参数: goecs %s\n\n", strings.Join(mainArgs, " "))
+		} else {
+			fmt.Fprintf(logOut, ">>> 执行参数: goecs %s\n\n", strings.Join(mainArgs, " "))
+		}
+		setProgress(8)
+
+		stream := newLiveStreamCollector(logOut, setProgress, liveStreamOptions{})
+		runErr := executeGoECS(runCtx, binPath, workDir, mainArgs, nil, stream)
+		mainOut := stream.CapturedString()
+		if errors.Is(runCtx.Err(), context.Canceled) {
+			return "", runCtx.Err()
+		}
+		if runErr != nil && len(strings.TrimSpace(mainOut)) < 64 {
+			return "", fmt.Errorf("goecs 执行异常退出: %w", runErr)
+		}
+		combined.WriteString(mainOut)
+	}
+
+	if opt.NT3 && runCtx.Err() == nil {
+		if hasMain {
+			fmt.Fprintf(logOut, "\n>>> [阶段 2/2] 启动三网详细回程路由 (NT3 · %s/%s，带 WebSocket 握手熔断保护)\n", opt.NT3Location, opt.NT3Type)
+			setProgress(86)
+		} else {
+			fmt.Fprintf(logOut, ">>> 启动三网详细回程路由专项测评 (NT3 · %s/%s)\n", opt.NT3Location, opt.NT3Type)
+			setProgress(15)
+		}
+		nt3Out, nt3Tripped, nt3Err := runIsolatedNT3(runCtx, binPath, helpText, opt, workDir, logOut, setProgress, nt3HandshakeGraceTimeout)
+		if errors.Is(runCtx.Err(), context.Canceled) {
+			return "", runCtx.Err()
+		}
+		if nt3Err == nil && len(strings.TrimSpace(nt3Out)) > 0 {
+			trimmed := trimGoECSStageHeader(nt3Out)
+			if trimmed != "" {
+				if combined.Len() > 0 {
+					combined.WriteString("\n\n")
+				}
+				combined.WriteString(trimmed)
+			}
+		} else if !hasMain {
+			if nt3Tripped {
+				return "", fmt.Errorf("NextTrace 远端地理库接口 WebSocket 握手被拒 (websocket: bad handshake)，通常因当前节点 IP 被 Cloudflare/LeoMoeAPI 限流或网络阻断；请改用「上游回程快速识别 (backtrace)」或关闭「三网详细回程路由 (NT3)」")
+			}
+			if nt3Err != nil {
+				return "", fmt.Errorf("三网详细回程路由 (NT3) 执行失败: %w", nt3Err)
+			}
+		} else {
+			if nt3Tripped {
+				fmt.Fprintf(logOut, ">>> [已自动降级] NextTrace 远端地理库 (LeoMoeAPI) WebSocket 握手持续被拒 (websocket: bad handshake)，已跳过 NT3 详细路由以防卡死，其余测评结果及快速回程识别已完整保留。\n")
+			} else if errors.Is(nt3Err, context.DeadlineExceeded) {
+				fmt.Fprintf(logOut, ">>> [已自动降级] 三网详细回程路由 (NT3) 等待超时，已自动跳过并保留主体测评结果。\n")
+			} else if nt3Err != nil {
+				fmt.Fprintf(logOut, ">>> [已自动降级] 三网详细回程路由 (NT3) 未能完成 (%v)，已自动跳过并保留主体测评结果。\n", nt3Err)
+			}
+		}
+	}
+
+	return combined.String(), nil
+}
+
+func runIsolatedNT3(
+	parentCtx context.Context,
+	binPath string,
+	helpText string,
+	opt RunOptions,
+	workDir string,
+	logOut io.Writer,
+	setProgress func(int),
+	graceTimeout time.Duration,
+) (output string, handshakeTripped bool, err error) {
+	nt3Opt := RunOptions{
+		Preset:      "custom",
+		NT3:         true,
+		NT3Location: opt.NT3Location,
+		NT3Type:     opt.NT3Type,
+		UploadShare: false,
+	}
+	nt3Args := buildSupportedCLIArgsFromHelp(helpText, nt3Opt)
+	timeout := nt3SingleLocTimeout
+	if strings.EqualFold(opt.NT3Location, "ALL") {
+		timeout = nt3AllLocTimeout
+	}
+
+	attempt := func(extraEnv []string) (string, bool, error) {
+		subCtx, cancel := context.WithTimeout(parentCtx, timeout)
+		defer cancel()
+
+		stream := newLiveStreamCollector(logOut, setProgress, liveStreamOptions{
+			maxWSHandshakeErrs: nt3HandshakeTripThreshold,
+			wsGraceTimeout:     graceTimeout,
+			onWSHandshakeTrip:  cancel,
+		})
+		runErr := executeGoECS(subCtx, binPath, workDir, nt3Args, extraEnv, stream)
+		out := stream.CapturedString()
+		tripped := stream.TrippedHandshake()
+		if !tripped && stream.WSHandshakeErrors() > 0 && !hasSubstantiveNT3Output(out) {
+			tripped = true
+		}
+		if tripped {
+			return out, true, fmt.Errorf("websocket: bad handshake")
+		}
+		if errors.Is(subCtx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
+			return out, false, context.DeadlineExceeded
+		}
+		return out, false, runErr
+	}
+
+	out, tripped, runErr := attempt(nil)
+	if tripped && parentCtx.Err() == nil && strings.TrimSpace(os.Getenv("NEXTTRACE_POWPROVIDER")) == "" {
+		fmt.Fprintf(logOut, ">>> 检测到 NextTrace 默认接口握手被拒 (websocket: bad handshake)，自动切换 sakura 备用通道重试一次...\n")
+		out, tripped, runErr = attempt([]string{"NEXTTRACE_POWPROVIDER=sakura"})
+	}
+	return out, tripped, runErr
+}
+
+func executeGoECS(
+	ctx context.Context,
+	binPath string,
+	workDir string,
+	args []string,
+	extraEnv []string,
+	stream *liveStreamCollector,
+) error {
+	cmd := osexec.CommandContext(ctx, binPath, args...)
+	cmd.Dir = workDir
+	cmd.WaitDelay = 3 * time.Second
+	env := append(os.Environ(), "NONINTERACTIVE=true", "noninteractive=true", "TERM=dumb")
+	if len(extraEnv) > 0 {
+		env = append(env, extraEnv...)
+	}
+	cmd.Env = env
+	cmd.Stdout = stream
+	cmd.Stderr = stream
+
+	err := cmd.Run()
+	stream.Close()
+	return err
+}
+
+func hasSubstantiveNT3Output(raw string) bool {
+	for _, ln := range strings.Split(raw, "\n") {
+		if isLikelyRouteHopLine(strings.TrimSpace(ln)) {
+			return true
+		}
+	}
+	return false
+}
+
+func trimGoECSStageHeader(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return ""
+	}
+	lines := strings.Split(cleaned, "\n")
+	for i, ln := range lines {
+		if sectionBannerRe.MatchString(strings.TrimSpace(ln)) {
+			return strings.TrimSpace(strings.Join(lines[i:], "\n"))
+		}
+	}
+	return cleaned
+}
+
+type liveStreamOptions struct {
+	maxWSHandshakeErrs int
+	wsGraceTimeout     time.Duration
+	onWSHandshakeTrip  func()
+}
+
+type liveStreamCollector struct {
+	mu                 sync.Mutex
+	logOut             io.Writer
+	setProgress        func(int)
+	rawBuf             bytes.Buffer
+	lineBuf            bytes.Buffer
+	curProgress        int
+	wsHandshakeErrs    int
+	maxWSHandshakeErrs int
+	wsGraceTimeout     time.Duration
+	wsGraceTimer       *time.Timer
+	wsTripped          bool
+	onWSHandshakeTrip  func()
+}
+
+func newLiveStreamCollector(logOut io.Writer, setProgress func(int), opts liveStreamOptions) *liveStreamCollector {
 	return &liveStreamCollector{
-		logOut:      logOut,
-		setProgress: setProgress,
-		curProgress: 10,
+		logOut:             logOut,
+		setProgress:        setProgress,
+		curProgress:        10,
+		maxWSHandshakeErrs: opts.maxWSHandshakeErrs,
+		wsGraceTimeout:     opts.wsGraceTimeout,
+		onWSHandshakeTrip:  opts.onWSHandshakeTrip,
 	}
 }
 
 func (c *liveStreamCollector) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	if c.rawBuf.Len() < maxRawReportBytes {
-		remain := maxRawReportBytes - c.rawBuf.Len()
-		if len(p) <= remain {
-			c.rawBuf.Write(p)
-		} else {
-			c.rawBuf.Write(p[:remain])
-		}
-	}
 
 	for _, b := range p {
 		if b == '\n' {
@@ -835,6 +1051,64 @@ func (c *liveStreamCollector) Flush() {
 	}
 }
 
+func (c *liveStreamCollector) Close() {
+	c.mu.Lock()
+	if c.lineBuf.Len() > 0 {
+		c.emitLineLocked(c.lineBuf.String())
+		c.lineBuf.Reset()
+	}
+	if c.wsGraceTimer != nil {
+		c.wsGraceTimer.Stop()
+		c.wsGraceTimer = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *liveStreamCollector) TrippedHandshake() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wsTripped
+}
+
+func (c *liveStreamCollector) WSHandshakeErrors() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.wsHandshakeErrs
+}
+
+func (c *liveStreamCollector) tripHandshakeLocked() {
+	if c.wsTripped {
+		return
+	}
+	c.wsTripped = true
+	if c.wsGraceTimer != nil {
+		c.wsGraceTimer.Stop()
+		c.wsGraceTimer = nil
+	}
+	cb := c.onWSHandshakeTrip
+	if cb != nil {
+		go cb()
+	}
+}
+
+func isLikelyRouteHopLine(trim string) bool {
+	if trim == "" {
+		return false
+	}
+	low := strings.ToLower(trim)
+	if strings.Contains(low, " ms") {
+		return true
+	}
+	if strings.Contains(trim, "AS") {
+		for i := 0; i+2 < len(trim); i++ {
+			if trim[i] == 'A' && trim[i+1] == 'S' && trim[i+2] >= '0' && trim[i+2] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (c *liveStreamCollector) emitLineLocked(rawLine string) {
 	clean := ansiEscapeRe.ReplaceAllString(rawLine, "")
 	if idx := strings.LastIndex(clean, "\r"); idx >= 0 {
@@ -849,8 +1123,45 @@ func (c *liveStreamCollector) emitLineLocked(rawLine string) {
 	if isSpinnerNoise(trim) {
 		return
 	}
+	if isWSHandshakeNoise(trim) {
+		c.wsHandshakeErrs++
+		if c.wsHandshakeErrs == 1 && c.logOut != nil {
+			fmt.Fprintln(c.logOut, strings.TrimRight(clean, " \t"))
+		} else if c.wsHandshakeErrs == 2 && c.maxWSHandshakeErrs == 0 && c.logOut != nil {
+			fmt.Fprintln(c.logOut, ">>> [已折叠] 检测到重复的 websocket: bad handshake 报错，后续相同刷屏已自动静默")
+		}
+		if c.maxWSHandshakeErrs > 0 && !c.wsTripped {
+			if c.wsHandshakeErrs >= c.maxWSHandshakeErrs {
+				c.tripHandshakeLocked()
+			} else if c.wsGraceTimeout > 0 && c.wsGraceTimer == nil {
+				c.wsGraceTimer = time.AfterFunc(c.wsGraceTimeout, func() {
+					c.mu.Lock()
+					defer c.mu.Unlock()
+					if !c.wsTripped {
+						c.tripHandshakeLocked()
+					}
+				})
+			}
+		}
+		return
+	}
+
+	lineOut := strings.TrimRight(clean, " \t")
+	if c.rawBuf.Len() < maxRawReportBytes {
+		remain := maxRawReportBytes - c.rawBuf.Len()
+		chunk := lineOut + "\n"
+		if len(chunk) <= remain {
+			c.rawBuf.WriteString(chunk)
+		} else {
+			c.rawBuf.WriteString(chunk[:remain])
+		}
+	}
 	if c.logOut != nil {
-		fmt.Fprintln(c.logOut, strings.TrimRight(clean, " \t"))
+		fmt.Fprintln(c.logOut, lineOut)
+	}
+	if c.wsHandshakeErrs > 0 && c.wsGraceTimer != nil && isLikelyRouteHopLine(trim) {
+		c.wsGraceTimer.Stop()
+		c.wsGraceTimer = nil
 	}
 
 	// Bump progress heuristically when major sections start

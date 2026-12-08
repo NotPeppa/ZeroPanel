@@ -463,14 +463,64 @@ func (s *CoreServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusBadRequest, "BAD_AUTH_CHECK", "invalid auth check payload", nil)
 		return
 	}
-	if !s.checkIPAllowed(r.Context(), req.ClientIP) {
-		WriteError(w, http.StatusForbidden, "IP_NOT_ALLOWED", "当前 IP 不在面板白名单内", nil)
-		return
-	}
 
 	now := time.Now()
 	if req.NodeID == "" {
 		req.NodeID = "local"
+	}
+
+	// 0. Core-signed single-use internal MCP relay token for forwarding Master -> Agent calls via local Gateway.
+	//    The outer caller already passed IP whitelist / SO_PEERCRED and MCP tool scope guardrails;
+	//    Ed25519 signature + single-use JTI + exact method/path binding prevents forgery or replay.
+	if internalTok := strings.TrimSpace(r.Header.Get(ipc.HeaderInternalMCPToken)); internalTok != "" {
+		if req.NodeID == "local" {
+			WriteError(w, http.StatusForbidden, "INVALID_RELAY_TARGET", "internal MCP relay token is only valid for remote nodes", nil)
+			return
+		}
+		claims, err := s.opts.Verifier.Verify(internalTok, req.Method, req.Path, now)
+		if err != nil {
+			WriteError(w, http.StatusUnauthorized, "INVALID_INTERNAL_MCP_TOKEN", "无效或已过期的内部 MCP 转发令牌", nil)
+			return
+		}
+		if strings.HasPrefix(claims.SessionID, "apikey:") {
+			idStr := strings.TrimPrefix(claims.SessionID, "apikey:")
+			keyID, parseErr := strconv.ParseInt(idStr, 10, 64)
+			if parseErr != nil {
+				WriteError(w, http.StatusUnauthorized, "INVALID_API_KEY", "无效 API Key 会话", nil)
+				return
+			}
+			apiKey, kErr := s.opts.Store.GetAPIKeyByID(r.Context(), keyID)
+			if kErr != nil {
+				WriteError(w, http.StatusUnauthorized, "INVALID_API_KEY", "无效或已过期的 API Key", nil)
+				return
+			}
+			if scopeErr := checkAPIKeyScopeForRequest(apiKey.Scopes, req.Method, req.Path); scopeErr != nil {
+				WriteError(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", scopeErr.Error(), nil)
+				return
+			}
+		}
+		tok, err := s.opts.Issuer.Issue(ipc.IdentityClaims{
+			RequestID:  req.RequestID,
+			NodeID:     req.NodeID,
+			UserID:     claims.UserID,
+			Username:   claims.Username,
+			SessionID:  claims.SessionID,
+			Reverified: claims.Reverified,
+			Method:     req.Method,
+			Path:       req.Path,
+			ClientIP:   claims.ClientIP,
+		}, now)
+		if err != nil {
+			WriteError(w, http.StatusInternalServerError, "TOKEN_ISSUE_FAILED", err.Error(), nil)
+			return
+		}
+		WriteJSON(w, http.StatusOK, AuthCheckResponse{Token: tok, Username: claims.Username})
+		return
+	}
+
+	if !s.checkIPAllowed(r.Context(), req.ClientIP) {
+		WriteError(w, http.StatusForbidden, "IP_NOT_ALLOWED", "当前 IP 不在面板白名单内", nil)
+		return
 	}
 
 	// 1. Check Bearer API Key authentication (§11)

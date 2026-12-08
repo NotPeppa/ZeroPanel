@@ -92,13 +92,13 @@ func ResolveLayout(info system.OSInfo, ver string, dataDir string, repoPolicy st
 		if len(alpineAvail) > 0 {
 			if !alpineAvail[fmt.Sprintf("php%s-fpm", compact)] {
 				layout.Supported = false
-				layout.UnsupportedReason = fmt.Sprintf("Alpine %s 官方仓库未提供 PHP %s（详见 Alpine 支持说明 §16）", info.Version, ver)
+				layout.UnsupportedReason = fmt.Sprintf("Alpine %s 官方仓库未提供 PHP %s", info.Version, ver)
 			}
 		} else if ver == "7.4" || ver == "8.0" || ver == "8.1" {
 			// Fallback heuristic when apk query isn't populated: Alpine 3.18+ dropped 7.4/8.0
 			if ver == "7.4" || ver == "8.0" {
 				layout.Supported = false
-				layout.UnsupportedReason = fmt.Sprintf("Alpine %s 官方仓库已移除旧版 PHP %s（详见 Alpine 支持说明 §16）", info.Version, ver)
+				layout.UnsupportedReason = fmt.Sprintf("Alpine %s 官方仓库已移除旧版 PHP %s", info.Version, ver)
 			}
 		}
 

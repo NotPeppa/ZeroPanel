@@ -40,6 +40,7 @@ type TemplateVars struct {
 	Category      string
 	CategoryLabel string
 	NodeID        string
+	NodeName      string
 	Hostname      string
 	NodeDisplay   string
 	Title         string
@@ -63,7 +64,7 @@ type RenderedMessage struct {
 	WebhookJSON []byte
 }
 
-var bareVarRe = regexp.MustCompile(`\{\{\s*(Badge|Emoji|Severity|SeverityLabel|Category|CategoryLabel|NodeID|Hostname|NodeDisplay|Title|Body|EventKey|Time|Timestamp|RenderedTitle|Markdown|Plain)\s*\}\}`)
+var bareVarRe = regexp.MustCompile(`\{\{\s*(Badge|Emoji|Severity|SeverityLabel|Category|CategoryLabel|NodeID|NodeName|Hostname|NodeDisplay|Title|Body|EventKey|Time|Timestamp|RenderedTitle|Markdown|Plain)\s*\}\}`)
 
 // normalizeTemplateShorthand allows users to write either {{.Title}} or {{Title}} interchangeably.
 func normalizeTemplateShorthand(tmplStr string) string {
@@ -105,11 +106,15 @@ func BuildTemplateVars(msg Message) TemplateVars {
 	if nodeID == "" {
 		nodeID = "local"
 	}
-	host := strings.TrimSpace(msg.Hostname)
-	nodeDisp := nodeID
-	if host != "" && host != nodeID {
-		nodeDisp = fmt.Sprintf("%s (%s)", host, nodeID)
+	nodeName := strings.TrimSpace(msg.NodeName)
+	if nodeName == "" {
+		nodeName = strings.TrimSpace(msg.Hostname)
 	}
+	nodeDisp := nodeID
+	if nodeName != "" && nodeName != nodeID {
+		nodeDisp = fmt.Sprintf("%s (%s)", nodeName, nodeID)
+	}
+	resolvedName := defaultStr(nodeName, nodeID)
 	return TemplateVars{
 		Badge:         severityBadge(msg.Severity),
 		Emoji:         severityEmoji(msg.Severity),
@@ -118,7 +123,8 @@ func BuildTemplateVars(msg Message) TemplateVars {
 		Category:      msg.Category,
 		CategoryLabel: categoryLabel(msg.Category),
 		NodeID:        nodeID,
-		Hostname:      defaultStr(host, nodeID),
+		NodeName:      resolvedName,
+		Hostname:      resolvedName,
 		NodeDisplay:   nodeDisp,
 		Title:         msg.Title,
 		Body:          msg.Body,
@@ -134,7 +140,8 @@ func SamplePreviewMessage() Message {
 		Category:  "resource",
 		Severity:  "warning",
 		NodeID:    "node-hk01",
-		Hostname:  "hk-edge-01",
+		NodeName:  "香港边缘节点",
+		Hostname:  "香港边缘节点",
 		Title:     "CPU 使用率持续过高 (92.4%)",
 		Body:      "节点 CPU 使用率已连续 3 分钟达到 92.4%（告警阈值 85%），请检查异常高负载进程。",
 		Timestamp: time.Now(),
@@ -249,6 +256,7 @@ func renderWebhookJSON(tmplStr string, vars TemplateVars, renderedTitle, mdOut, 
 			Category:      jsonEscapeInner(vars.Category),
 			CategoryLabel: jsonEscapeInner(vars.CategoryLabel),
 			NodeID:        jsonEscapeInner(vars.NodeID),
+			NodeName:      jsonEscapeInner(vars.NodeName),
 			Hostname:      jsonEscapeInner(vars.Hostname),
 			NodeDisplay:   jsonEscapeInner(vars.NodeDisplay),
 			Title:         jsonEscapeInner(vars.Title),

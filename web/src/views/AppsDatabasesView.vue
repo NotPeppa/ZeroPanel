@@ -926,8 +926,8 @@ onUnmounted(() => {
       </n-space>
     </n-modal>
 
-    <!-- Import Custom YAML Recipe Modal (§14) -->
-    <n-modal v-model:show="showImportRecipeModal" preset="card" title="导入自定义 YAML 应用配方 (§14)" style="max-width: 640px">
+    <!-- Import Custom YAML Recipe Modal -->
+    <n-modal v-model:show="showImportRecipeModal" preset="card" title="导入自定义 YAML 应用配方" style="max-width: 640px">
       <n-form @submit.prevent="submitImportRecipe">
         <n-form-item label="配方 YAML 定义">
           <n-input

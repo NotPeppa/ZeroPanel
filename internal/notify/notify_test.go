@@ -593,3 +593,129 @@ func TestNetworkBandwidthAlertsUnitsOverridesAndRecovery(t *testing.T) {
 		t.Fatalf("unexpected node-cdn Rx alert body: %s", string(mt.requests[2].Body))
 	}
 }
+
+func TestNotificationsPreferCustomNodeNamesOverHostname(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mk, err := security.LoadOrCreateSecretKey(filepath.Join(tmp, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, err := security.NewSealBox(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure custom local alias and an enrolled Agent node with distinct custom Name vs OS Hostname
+	if err := st.SetSetting(ctx, "local_node_alias", "北京主控机"); err != nil {
+		t.Fatal(err)
+	}
+	pastSeen := time.Now().Add(-5 * time.Minute)
+	agentNode := &store.NodeRecord{
+		ID:         "node-hk01",
+		Name:       "香港生产网关",
+		Hostname:   "ecs-hk-raw-host",
+		Address:    "203.0.113.10",
+		LastSeenAt: &pastSeen,
+	}
+	if err := st.UpsertNode(ctx, agentNode); err != nil {
+		t.Fatal(err)
+	}
+
+	mt := &mockTransport{}
+	eng := NewEngine(st, sb, Hooks{
+		HTTPClient: &http.Client{Transport: mt, Timeout: 5 * time.Second},
+	})
+
+	whSec, _ := eng.EncryptSecrets(map[string]string{"webhook_url": "https://hooks.example.com/notify"})
+	ch, err := st.CreateNotifyChannel(ctx, &store.NotifyChannelRecord{
+		Name:       "标准Webhook",
+		Type:       "webhook",
+		Enabled:    true,
+		Config:     map[string]string{},
+		SecretsEnc: whSec,
+		Events:     []string{"*"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pol := DefaultAlertPolicy()
+	pol.CPUSustainMinutes = 1
+	pol.CPUThreshold = 80
+	pol.NodeOfflineEnabled = true
+	pol.NotifyRecovery = true
+	if err := eng.SavePolicy(ctx, pol); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. TestChannel should use local_node_alias
+	if _, err := eng.TestChannel(ctx, ch.ID); err != nil {
+		t.Fatalf("TestChannel failed: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(mt.requests[0].Body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["node_name"] != "北京主控机" || payload["hostname"] != "北京主控机" {
+		t.Fatalf("expected TestChannel to use local custom alias, got payload: %+v", payload)
+	}
+	if !strings.Contains(payload["markdown"].(string), "北京主控机 (local)") {
+		t.Fatalf("expected TestChannel markdown to show local custom alias, got: %s", payload["markdown"])
+	}
+
+	// 2. Direct Emit without Hostname (like login / backup / cron notifications) should use local_node_alias
+	if _, err := eng.Emit(ctx, Message{
+		EventKey: "security.login_ok.1.2.3.4",
+		Category: "security",
+		Severity: "info",
+		Title:    "管理员登录面板",
+		Body:     "登录成功",
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	payload = map[string]any{}
+	if err := json.Unmarshal(mt.requests[1].Body, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["node_name"] != "北京主控机" || !strings.Contains(payload["markdown"].(string), "北京主控机 (local)") {
+		t.Fatalf("expected local Emit to use custom alias, got: %+v", payload)
+	}
+
+	// 3. ObserveNodeStatus offline & recovery must use custom node.Name, NEVER raw node.Hostname
+	eng.ObserveNodeStatus(ctx, *agentNode, false)
+	eng.ObserveNodeStatus(ctx, *agentNode, true)
+	if len(mt.requests) != 4 {
+		t.Fatalf("expected offline + recovery alerts (total 4 requests), got %d", len(mt.requests))
+	}
+	for _, idx := range []int{2, 3} {
+		raw := string(mt.requests[idx].Body)
+		if strings.Contains(raw, "ecs-hk-raw-host") {
+			t.Fatalf("request %d leaked raw OS hostname instead of custom node name: %s", idx, raw)
+		}
+		if !strings.Contains(raw, "香港生产网关 (node-hk01)") {
+			t.Fatalf("request %d missing custom node name in payload: %s", idx, raw)
+		}
+	}
+
+	// 4. EvaluateResourceSample even when caller passes raw OS hostname still resolves custom node name from store
+	eng.EvaluateResourceSample(ctx, "node-hk01", "ecs-hk-raw-host", 92.0, 40.0, 30.0)
+	if len(mt.requests) != 5 {
+		t.Fatalf("expected resource alert (total 5 requests), got %d", len(mt.requests))
+	}
+	resRaw := string(mt.requests[4].Body)
+	if strings.Contains(resRaw, "ecs-hk-raw-host") || !strings.Contains(resRaw, "香港生产网关 (node-hk01)") {
+		t.Fatalf("expected resource alert to resolve custom node name, got: %s", resRaw)
+	}
+
+	// 5. Custom template using {{.NodeName}} works cleanly
+	if err := ValidateTextTemplate("节点={{.NodeName}} / {{NodeName}}"); err != nil {
+		t.Fatalf("expected {{.NodeName}} template variable to be valid, got: %v", err)
+	}
+}

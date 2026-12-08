@@ -418,6 +418,41 @@ func maskToken(raw string) string {
 	return raw[:4] + "••••••" + raw[len(raw)-3:]
 }
 
+// resolveNodeName resolves the panel-configured custom display name for nodeID
+// (settings["local_node_alias"] for "local", or nodes.name for enrolled Agent nodes),
+// falling back to fallback, then nodes.hostname / OS hostname, then nodeID.
+func (e *Engine) resolveNodeName(ctx context.Context, nodeID, fallback string) string {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" {
+		nodeID = "local"
+	}
+	if e != nil && e.store != nil {
+		if nodeID == "local" {
+			if alias, err := e.store.GetSetting(ctx, "local_node_alias"); err == nil && strings.TrimSpace(alias) != "" {
+				return strings.TrimSpace(alias)
+			}
+		} else {
+			if rec, err := e.store.GetNode(ctx, nodeID); err == nil && rec != nil {
+				if name := strings.TrimSpace(rec.Name); name != "" {
+					return name
+				}
+				if strings.TrimSpace(fallback) == "" && strings.TrimSpace(rec.Hostname) != "" {
+					return strings.TrimSpace(rec.Hostname)
+				}
+			}
+		}
+	}
+	if fb := strings.TrimSpace(fallback); fb != "" {
+		return fb
+	}
+	if nodeID == "local" {
+		if host, err := os.Hostname(); err == nil && strings.TrimSpace(host) != "" {
+			return strings.TrimSpace(host)
+		}
+	}
+	return nodeID
+}
+
 // TestChannel sends a diagnostic test message to a single channel and updates its delivery status.
 func (e *Engine) TestChannel(ctx context.Context, chID int64) (*store.NotificationRecord, error) {
 	ch, err := e.store.GetNotifyChannel(ctx, chID)
@@ -428,14 +463,15 @@ func (e *Engine) TestChannel(ctx context.Context, chID int64) (*store.Notificati
 	if err != nil {
 		return nil, fmt.Errorf("解密渠道密钥失败: %w", err)
 	}
-	host, _ := os.Hostname()
+	nodeName := e.resolveNodeName(ctx, "local", "")
 	now := time.Now()
 	msg := Message{
 		EventKey:  fmt.Sprintf("test.channel.%d", ch.ID),
 		Category:  "test",
 		Severity:  "info",
 		NodeID:    "local",
-		Hostname:  host,
+		NodeName:  nodeName,
+		Hostname:  nodeName,
 		Title:     fmt.Sprintf("通知渠道连通性测试 (%s)", ch.Name),
 		Body:      fmt.Sprintf("这是一条来自 ZeroPanel 的测试通知消息，当前渠道「%s (%s)」配置正常。", ch.Name, ch.Type),
 		Timestamp: now,
@@ -487,12 +523,17 @@ func (e *Engine) Emit(ctx context.Context, msg Message, bypassCooldown bool) (*s
 		return nil, nil
 	}
 
+	msg.NodeID = strings.TrimSpace(msg.NodeID)
 	if msg.NodeID == "" {
 		msg.NodeID = "local"
 	}
-	if msg.Hostname == "" {
-		msg.Hostname, _ = os.Hostname()
+	fallbackName := strings.TrimSpace(msg.NodeName)
+	if fallbackName == "" {
+		fallbackName = strings.TrimSpace(msg.Hostname)
 	}
+	resolvedName := e.resolveNodeName(ctx, msg.NodeID, fallbackName)
+	msg.NodeName = resolvedName
+	msg.Hostname = resolvedName
 	if msg.Timestamp.IsZero() {
 		msg.Timestamp = time.Now()
 	}
@@ -846,9 +887,9 @@ func (e *Engine) EvaluateCertificatesExpiring(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	host, _ := os.Hostname()
+	nodeName := e.resolveNodeName(ctx, "local", "")
 	for _, c := range certs {
-		e.checkSingleCertExpiry(ctx, "local", host, c.ID, c.Name, c.Domains, c.NotAfter)
+		e.checkSingleCertExpiry(ctx, "local", nodeName, c.ID, c.Name, c.Domains, c.NotAfter)
 	}
 }
 
@@ -924,15 +965,21 @@ func (e *Engine) ObserveNodeStatus(ctx context.Context, node store.NodeRecord, i
 	}
 	e.mu.Unlock()
 
+	nodeName := strings.TrimSpace(node.Name)
+	if nodeName == "" {
+		nodeName = e.resolveNodeName(ctx, node.ID, node.Hostname)
+	}
+
 	if fireOffline {
 		_, _ = e.Emit(ctx, Message{
 			EventKey: evKey,
 			Category: "cluster",
 			Severity: "critical",
 			NodeID:   node.ID,
-			Hostname: node.Hostname,
-			Title:    fmt.Sprintf("集群子节点离线 (%s)", node.Name),
-			Body:     fmt.Sprintf("受控节点「%s」(%s) 反向长连接心跳已超时中断，请检查目标机器网络或 zeropanel 服务状态。", node.Name, node.Address),
+			NodeName: nodeName,
+			Hostname: nodeName,
+			Title:    fmt.Sprintf("集群子节点离线 (%s)", nodeName),
+			Body:     fmt.Sprintf("受控节点「%s」(%s) 反向长连接心跳已超时中断，请检查目标机器网络或 zeropanel 服务状态。", nodeName, node.Address),
 		}, false)
 	} else if fireRecover {
 		_, _ = e.Emit(ctx, Message{
@@ -940,9 +987,10 @@ func (e *Engine) ObserveNodeStatus(ctx context.Context, node store.NodeRecord, i
 			Category: "cluster",
 			Severity: "recovery",
 			NodeID:   node.ID,
-			Hostname: node.Hostname,
-			Title:    fmt.Sprintf("集群子节点已恢复在线 (%s)", node.Name),
-			Body:     fmt.Sprintf("受控节点「%s」已重新建立安全反向连接。", node.Name),
+			NodeName: nodeName,
+			Hostname: nodeName,
+			Title:    fmt.Sprintf("集群子节点已恢复在线 (%s)", nodeName),
+			Body:     fmt.Sprintf("受控节点「%s」已重新建立安全反向连接。", nodeName),
 		}, true)
 	}
 }

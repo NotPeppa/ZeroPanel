@@ -346,6 +346,22 @@ func (s *Store) reconcilePreReleaseSchema() error {
 			_, _ = s.db.Exec("ALTER TABLE sites ADD COLUMN raw_service_unit TEXT NOT NULL DEFAULT ''")
 		}
 	}
+
+	if cRows, cErr := s.db.Query("PRAGMA table_info(compose_projects)"); cErr == nil {
+		cCols := make(map[string]bool)
+		for cRows.Next() {
+			var cid, notnull, pk int
+			var name, ctype string
+			var dflt sql.NullString
+			if cRows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk) == nil {
+				cCols[name] = true
+			}
+		}
+		_ = cRows.Close()
+		if len(cCols) > 0 && !cCols["compose_file"] {
+			_, _ = s.db.Exec("ALTER TABLE compose_projects ADD COLUMN compose_file TEXT NOT NULL DEFAULT ''")
+		}
+	}
 	return nil
 }
 

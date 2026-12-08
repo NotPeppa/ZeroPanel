@@ -1,8 +1,22 @@
 package server
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/NotPeppa/ZeroPanel/internal/config"
 )
 
 func TestCheckAPIKeyScopeForRequest(t *testing.T) {
@@ -75,5 +89,108 @@ func TestValidatePanelLogoValue(t *testing.T) {
 		if _, err := validatePanelLogoValue(tc); err == nil {
 			t.Fatalf("expected %q to be rejected as unsafe panel logo", tc)
 		}
+	}
+}
+
+func TestResolveLocalGatewayDialAddr(t *testing.T) {
+	cases := []struct {
+		listen string
+		port   int
+		want   string
+	}{
+		{"", 9800, "127.0.0.1:9800"},
+		{"0.0.0.0", 9800, "127.0.0.1:9800"},
+		{"::", 9800, "[::1]:9800"},
+		{"[::]", 9800, "[::1]:9800"},
+		{"127.0.0.1", 8443, "127.0.0.1:8443"},
+		{"10.0.0.5", 9800, "10.0.0.5:9800"},
+		{"fd00::1", 9800, "[fd00::1]:9800"},
+	}
+	for _, tc := range cases {
+		cfg := config.Config{Server: config.ServerConfig{Listen: tc.listen, Port: tc.port}}
+		if got := resolveLocalGatewayDialAddr(cfg); got != tc.want {
+			t.Fatalf("resolveLocalGatewayDialAddr(%q, %d) = %q, want %q", tc.listen, tc.port, got, tc.want)
+		}
+	}
+}
+
+func generateDomainOnlyCert(t *testing.T, dnsName string) (certPEM, keyPEM []byte, tlsCert tls.Certificate) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName}, // Deliberately NO 127.0.0.1 IP SAN!
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	tlsCert, err = tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return certPEM, keyPEM, tlsCert
+}
+
+func TestBuildLocalGatewayTLSConfigPinsDomainCertOnLoopback(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.Config{
+		Server: config.ServerConfig{
+			TLSMode: "acme",
+			Domain:  "panel.example.com",
+		},
+		Paths: config.PathsConfig{DataDir: tmp},
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.TLSCertPath()), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, tlsCert := generateDomainOnlyCert(t, "panel.example.com")
+	if err := os.WriteFile(cfg.TLSCertPath(), certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.TLSKeyPath(), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Connecting to local gateway by 127.0.0.1 using a domain-only ACME/custom cert succeeds via leaf pinning
+	goodSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	goodSrv.TLS = &tls.Config{Certificates: []tls.Certificate{tlsCert}}
+	goodSrv.StartTLS()
+	defer goodSrv.Close()
+
+	cli := &http.Client{Transport: &http.Transport{TLSClientConfig: buildLocalGatewayTLSConfig(cfg)}}
+	resp, err := cli.Get(goodSrv.URL)
+	if err != nil {
+		t.Fatalf("expected pinned domain-only cert on 127.0.0.1 to succeed, got: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// 2. Connecting to a different TLS certificate is rejected by leaf pinning
+	_, _, rogueCert := generateDomainOnlyCert(t, "panel.example.com")
+	rogueSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	rogueSrv.TLS = &tls.Config{Certificates: []tls.Certificate{rogueCert}}
+	rogueSrv.StartTLS()
+	defer rogueSrv.Close()
+
+	if _, err := cli.Get(rogueSrv.URL); err == nil {
+		t.Fatalf("expected mismatched TLS certificate to be rejected by leaf pin")
 	}
 }

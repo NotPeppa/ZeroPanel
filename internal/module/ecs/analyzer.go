@@ -186,12 +186,24 @@ func CleanTerminalOutput(raw string) string {
 			}
 		}
 		trimmed := strings.TrimSpace(ln)
-		if isSpinnerNoise(trimmed) {
+		if isSpinnerNoise(trimmed) || isWSHandshakeNoise(trimmed) {
 			continue
 		}
 		cleaned = append(cleaned, strings.TrimRight(ln, " \t"))
 	}
 	return strings.TrimSpace(strings.Join(cleaned, "\n"))
+}
+
+func isWSHandshakeNoise(s string) bool {
+	if s == "" {
+		return false
+	}
+	low := strings.ToLower(s)
+	if strings.Contains(low, "websocket: bad handshake") {
+		return true
+	}
+	return strings.Contains(low, "bad handshake") &&
+		(strings.Contains(low, "websocket") || strings.Contains(low, "wsconn") || strings.Contains(low, "dial:") || strings.Contains(low, "nxtrace") || strings.Contains(low, "leomoe"))
 }
 
 func isSpinnerNoise(s string) bool {

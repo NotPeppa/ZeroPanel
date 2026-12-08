@@ -44,6 +44,7 @@ type Message struct {
 	Category  string    `json:"category"` // resource | security | cert | cron | backup | cluster | test
 	Severity  string    `json:"severity"` // info | warning | critical | recovery
 	NodeID    string    `json:"node_id"`
+	NodeName  string    `json:"node_name"`
 	Hostname  string    `json:"hostname"`
 	Title     string    `json:"title"`
 	Body      string    `json:"body"`
@@ -68,14 +69,29 @@ func severityBadge(sev string) string {
 	}
 }
 
+func messageNodeName(msg Message) string {
+	if n := strings.TrimSpace(msg.NodeName); n != "" {
+		return n
+	}
+	if h := strings.TrimSpace(msg.Hostname); h != "" {
+		return h
+	}
+	return strings.TrimSpace(msg.NodeID)
+}
+
 func formatMarkdownMessage(msg Message) string {
 	ts := msg.Timestamp
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	hostInfo := msg.NodeID
-	if msg.Hostname != "" && msg.Hostname != msg.NodeID {
-		hostInfo = fmt.Sprintf("%s (%s)", msg.Hostname, msg.NodeID)
+	nodeID := strings.TrimSpace(msg.NodeID)
+	if nodeID == "" {
+		nodeID = "local"
+	}
+	nodeName := messageNodeName(msg)
+	hostInfo := nodeID
+	if nodeName != "" && nodeName != nodeID {
+		hostInfo = fmt.Sprintf("%s (%s)", nodeName, nodeID)
 	}
 	return fmt.Sprintf("### %s %s\n\n- **节点**: %s\n- **分类**: %s\n- **时间**: %s\n\n%s",
 		severityBadge(msg.Severity),
@@ -92,9 +108,14 @@ func formatPlainMessage(msg Message) string {
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	hostInfo := msg.NodeID
-	if msg.Hostname != "" && msg.Hostname != msg.NodeID {
-		hostInfo = fmt.Sprintf("%s (%s)", msg.Hostname, msg.NodeID)
+	nodeID := strings.TrimSpace(msg.NodeID)
+	if nodeID == "" {
+		nodeID = "local"
+	}
+	nodeName := messageNodeName(msg)
+	hostInfo := nodeID
+	if nodeName != "" && nodeName != nodeID {
+		hostInfo = fmt.Sprintf("%s (%s)", nodeName, nodeID)
 	}
 	return fmt.Sprintf("%s %s\n节点: %s\n分类: %s\n时间: %s\n\n%s",
 		severityBadge(msg.Severity),
@@ -272,12 +293,14 @@ func sendGenericWebhook(ctx context.Context, cli *http.Client, cfg, secrets map[
 	if len(rendered.WebhookJSON) > 0 {
 		bodyBytes = rendered.WebhookJSON
 	} else {
+		nodeName := messageNodeName(msg)
 		payload := map[string]any{
 			"event_key": msg.EventKey,
 			"category":  msg.Category,
 			"severity":  msg.Severity,
 			"node_id":   msg.NodeID,
-			"hostname":  msg.Hostname,
+			"node_name": nodeName,
+			"hostname":  nodeName,
 			"title":     rendered.Title,
 			"raw_title": msg.Title,
 			"message":   rendered.Plain,

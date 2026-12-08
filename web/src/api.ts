@@ -1050,15 +1050,30 @@ export interface DockerComposeProjectItem {
   id: number
   name: string
   dir_path: string
+  compose_file?: string
   compose_yml: string
   env_content: string
   remark: string
   auto_start: boolean
+  is_external?: boolean
+  file_exists?: boolean
   running_count: number
   total_count: number
   services: string[]
   created_at: string
   updated_at: string
+}
+
+export interface DockerDiscoveredComposeItem {
+  name: string
+  dir_path: string
+  compose_file: string
+  services: string[]
+  running_count: number
+  total_count: number
+  file_readable: boolean
+  has_env: boolean
+  source: 'container' | 'filesystem'
 }
 
 export interface DockerImageItem {

@@ -105,9 +105,54 @@ const emit = defineEmits<{
   (e: 'panel-name-changed', name: string): void
 }>()
 
+const ACTIVE_TAB_STORAGE_KEY = 'zp.activeTab'
+const VALID_TABS: ReadonlySet<TabKey> = new Set<TabKey>([
+  'overview',
+  'store',
+  'websites',
+  'php',
+  'databases',
+  'docker',
+  'ftp',
+  'files',
+  'terminal',
+  'processes',
+  'services',
+  'cron',
+  'ecs',
+  'netopt',
+  'firewall',
+  'fail2ban',
+  'nodes',
+  'notifications',
+  'settings',
+  'profile',
+  'audit'
+])
+
+function loadInitialTab(): TabKey {
+  try {
+    const saved = window.sessionStorage.getItem(ACTIVE_TAB_STORAGE_KEY) as TabKey | null
+    if (saved && VALID_TABS.has(saved)) {
+      return saved
+    }
+  } catch {
+    // ignore storage access errors
+  }
+  return 'overview'
+}
+
 const message = useMessage()
 const siderCollapsed = ref(false)
-const activeTab = ref<TabKey>('overview')
+const activeTab = ref<TabKey>(loadInitialTab())
+
+watch(activeTab, (tab) => {
+  try {
+    window.sessionStorage.setItem(ACTIVE_TAB_STORAGE_KEY, tab)
+  } catch {
+    // ignore storage access errors
+  }
+})
 const overview = ref<OverviewResponse | null>(null)
 const overviewOwnerNode = ref<string>('local')
 const wsConnected = ref(false)
@@ -899,6 +944,11 @@ function handleMenuSelect(key: string) {
 async function handleLogout() {
   stopMonitorWS()
   try {
+    window.sessionStorage.removeItem(ACTIVE_TAB_STORAGE_KEY)
+  } catch {
+    // ignore storage access errors
+  }
+  try {
     await apiRequest('/auth/logout', { method: 'POST' })
   } finally {
     emit('logged-out')
@@ -993,8 +1043,12 @@ onMounted(() => {
       }
     })
     .catch(() => {})
-  startMonitorWS()
-  fetchHistory()
+  if (activeTab.value === 'overview') {
+    startMonitorWS()
+    fetchHistory()
+  } else if (activeTab.value === 'audit') {
+    fetchAudit()
+  }
 
   let tickCounter = 0
   tickTimer = window.setInterval(() => {

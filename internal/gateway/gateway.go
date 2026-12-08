@@ -367,6 +367,7 @@ func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath,
 		outReq.Header.Set("X-ZP-Entry", cfg.Server.Entry)
 		outReq.Header.Set("X-ZP-Proto", proto)
 		outReq.Header.Del(ipc.HeaderIdentityToken)
+		outReq.Header.Del(ipc.HeaderInternalMCPToken)
 		g.proxy.ServeHTTP(w, outReq)
 		return
 	}
@@ -399,6 +400,9 @@ func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath,
 	}
 	if authzHdr := r.Header.Get("Authorization"); authzHdr != "" {
 		checkReq.Header.Set("Authorization", authzHdr)
+	}
+	if internalMCP := r.Header.Get(ipc.HeaderInternalMCPToken); internalMCP != "" {
+		checkReq.Header.Set(ipc.HeaderInternalMCPToken, internalMCP)
 	}
 
 	checkResp, err := g.coreHTTP.Do(checkReq)
@@ -434,6 +438,7 @@ func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath,
 	outReq.Header.Set("X-Real-IP", clientIP)
 	outReq.Header.Set(ipc.HeaderIdentityToken, authRes.Token)
 	outReq.Header.Set(ipc.HeaderRequestID, reqID)
+	outReq.Header.Del(ipc.HeaderInternalMCPToken)
 
 	if nodeID != "" && nodeID != "local" {
 		g.tunnelHub.ProxyToNode(nodeID, w, outReq)

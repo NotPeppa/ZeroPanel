@@ -24,10 +24,11 @@ func ClaimsFromContext(ctx context.Context) (*IdentityClaims, bool) {
 }
 
 const (
-	IdentityTokenTTL    = 30 * time.Second
-	HeaderIdentityToken = "X-ZP-Identity-Token"
-	HeaderRequestID     = "X-ZP-Request-ID"
-	HeaderPeerRole      = "X-ZP-Peer"
+	IdentityTokenTTL       = 30 * time.Second
+	HeaderIdentityToken    = "X-ZP-Identity-Token"
+	HeaderInternalMCPToken = "X-ZP-Internal-MCP-Token"
+	HeaderRequestID        = "X-ZP-Request-ID"
+	HeaderPeerRole         = "X-ZP-Peer"
 )
 
 var (

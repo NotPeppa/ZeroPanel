@@ -31,12 +31,14 @@ import {
   type DockerContainerItem,
   type DockerContainerStats,
   type DockerComposeProjectItem,
+  type DockerDiscoveredComposeItem,
   type DockerImageItem,
   type DockerNetworkItem,
   type DockerVolumeItem,
   type TaskRecordItem
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
+import PathPickerModal from '../components/PathPickerModal.vue'
 import ZpIcon from '../components/ZpIcon.vue'
 
 const message = useMessage()
@@ -109,6 +111,9 @@ const containerStateFilter = ref('')
 
 const composeProjects = ref<DockerComposeProjectItem[]>([])
 const loadingCompose = ref(false)
+const discoveredCompose = ref<DockerDiscoveredComposeItem[]>([])
+const discoveringCompose = ref(false)
+const adoptingComposeKey = ref<string | null>(null)
 
 const images = ref<DockerImageItem[]>([])
 const loadingImages = ref(false)
@@ -168,12 +173,22 @@ let execResizeObs: ResizeObserver | null = null
 // --- Compose Create / Edit Modal ---
 const showComposeModal = ref(false)
 const composeEditID = ref<number | null>(null)
+const composeEditFile = ref('')
+const composeEditIsExternal = ref(false)
 const composeName = ref('')
 const composeYML = ref('')
 const composeEnv = ref('')
 const composeRemark = ref('')
 const composeAutoStart = ref(true)
 const savingCompose = ref(false)
+
+// --- Import External Compose Modal ---
+const showImportComposeModal = ref(false)
+const importComposePath = ref('')
+const importComposeName = ref('')
+const importComposeRemark = ref('')
+const importingCompose = ref(false)
+const showComposePathPicker = ref(false)
 
 // --- Network & Volume Modals ---
 const showCreateNetworkModal = ref(false)
@@ -310,6 +325,106 @@ async function loadCompose() {
     // ignore
   } finally {
     loadingCompose.value = false
+  }
+  void discoverCompose(true)
+}
+
+async function discoverCompose(silent = false, scanDir = '') {
+  discoveringCompose.value = true
+  try {
+    const q = scanDir.trim() ? `?dir=${encodeURIComponent(scanDir.trim())}` : ''
+    const res = await apiRequest<{ items: DockerDiscoveredComposeItem[] }>(`/nodes/local/docker/compose/discover${q}`)
+    discoveredCompose.value = res.items || []
+    if (!silent) {
+      if (discoveredCompose.value.length > 0) {
+        message.success(`发现 ${discoveredCompose.value.length} 个未纳管的外部 Compose 项目`)
+      } else {
+        message.info('未发现新的未纳管外部 Compose 项目，也可点击「导入已有路径」手动指定目录或编排文件')
+      }
+    }
+  } catch (err: any) {
+    if (!silent) {
+      message.error(err?.message || '扫描外部 Compose 失败')
+    }
+  } finally {
+    discoveringCompose.value = false
+  }
+}
+
+function openImportCompose(presetPath = '', presetName = '') {
+  importComposePath.value = presetPath
+  importComposeName.value = presetName
+  importComposeRemark.value = ''
+  showImportComposeModal.value = true
+}
+
+function onSelectComposePath(selected: string) {
+  importComposePath.value = selected
+  if (!importComposeName.value.trim()) {
+    const clean = selected.replace(/\/+$/, '')
+    const parts = clean.split('/').filter(Boolean)
+    const last = parts[parts.length - 1] || ''
+    const isFile = /\.(ya?ml)$/i.test(last)
+    const dirName = isFile ? parts[parts.length - 2] || '' : last
+    const normalized = dirName
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^[-_]+|[-_]+$/g, '')
+    if (normalized) {
+      importComposeName.value = normalized.slice(0, 48)
+    }
+  }
+}
+
+async function submitImportCompose() {
+  if (!importComposePath.value.trim()) {
+    message.warning('请填写或选择 Compose 目录或编排文件路径')
+    return
+  }
+  importingCompose.value = true
+  try {
+    const res = await apiRequest<{ item: DockerComposeProjectItem }>('/nodes/local/docker/compose/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        path: importComposePath.value.trim(),
+        name: importComposeName.value.trim(),
+        remark: importComposeRemark.value.trim()
+      })
+    })
+    showImportComposeModal.value = false
+    message.success(`已原位纳管外部 Compose 项目「${res.item.name}」`)
+    await loadCompose()
+  } catch (err: any) {
+    message.error(err?.message || '导入外部 Compose 失败')
+  } finally {
+    importingCompose.value = false
+  }
+}
+
+async function adoptDiscoveredCompose(item: DockerDiscoveredComposeItem) {
+  const targetPath = item.compose_file || item.dir_path
+  if (!targetPath || !item.file_readable) {
+    openImportCompose(item.dir_path || '', item.name)
+    message.warning('未能直接读取该项目的编排文件，请手动确认路径')
+    return
+  }
+  const key = item.compose_file || item.dir_path || item.name
+  adoptingComposeKey.value = key
+  try {
+    const res = await apiRequest<{ item: DockerComposeProjectItem }>('/nodes/local/docker/compose/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        path: targetPath,
+        name: item.name,
+        remark: item.source === 'container' ? '从运行中容器自动纳管' : '从本机目录自动纳管'
+      })
+    })
+    message.success(`已原位纳管「${res.item.name}」`)
+    await loadCompose()
+  } catch (err: any) {
+    message.error(err?.message || '一键纳管失败')
+  } finally {
+    adoptingComposeKey.value = null
   }
 }
 
@@ -655,6 +770,8 @@ async function connectExecWS() {
 // --- Compose Actions ---
 function openCreateCompose(tplKey?: string) {
   composeEditID.value = null
+  composeEditFile.value = ''
+  composeEditIsExternal.value = false
   const tpl = tplKey ? COMPOSE_TEMPLATES[tplKey] : null
   composeName.value = tpl ? tpl.name : ''
   composeRemark.value = tpl ? tpl.remark : ''
@@ -668,6 +785,8 @@ function openCreateCompose(tplKey?: string) {
 
 function openEditCompose(row: DockerComposeProjectItem) {
   composeEditID.value = row.id
+  composeEditFile.value = row.compose_file || `${row.dir_path}/compose.yaml`
+  composeEditIsExternal.value = Boolean(row.is_external)
   composeName.value = row.name
   composeRemark.value = row.remark || ''
   composeYML.value = row.compose_yml
@@ -740,8 +859,9 @@ async function actCompose(row: DockerComposeProjectItem, action: string) {
 
 async function deleteCompose(row: DockerComposeProjectItem) {
   try {
-    await apiRequest(`/nodes/local/docker/compose/${row.id}?down=true&purge_files=true`, { method: 'DELETE' })
-    message.success(`已停止并移除编排项目 ${row.name}`)
+    const query = row.is_external ? 'down=false&purge_files=false' : 'down=true&purge_files=true'
+    await apiRequest(`/nodes/local/docker/compose/${row.id}?${query}`, { method: 'DELETE' })
+    message.success(row.is_external ? `已取消纳管 ${row.name}（原目录文件与容器已保留）` : `已停止并移除编排项目 ${row.name}`)
     loadAll()
   } catch (err: any) {
     message.error(err?.message || '移除编排项目失败')
@@ -979,13 +1099,27 @@ const containerColumns: DataTableColumns<DockerContainerItem> = [
 
 const composeColumns: DataTableColumns<DockerComposeProjectItem> = [
   {
-    title: '项目名称 / 编排目录',
+    title: '项目名称 / 编排文件',
     key: 'name',
-    width: 240,
+    width: 280,
     render: (row) =>
       h('div', [
-        h('strong', row.name),
-        h('div', [h('code', { style: 'font-size: 11px; opacity: 0.65' }, row.dir_path)])
+        h('div', { style: 'display: flex; align-items: center; gap: 6px; flex-wrap: wrap' }, [
+          h('strong', row.name),
+          row.is_external
+            ? h(NTag, { size: 'tiny', type: 'warning', bordered: false }, { default: () => '外部纳管' })
+            : null,
+          row.file_exists === false
+            ? h(NTag, { size: 'tiny', type: 'error', bordered: false }, { default: () => '文件缺失' })
+            : null
+        ]),
+        h('div', [
+          h(
+            'code',
+            { style: 'font-size: 11px; opacity: 0.68; word-break: break-all' },
+            row.compose_file || row.dir_path
+          )
+        ])
       ])
   },
   {
@@ -1053,8 +1187,15 @@ const composeColumns: DataTableColumns<DockerComposeProjectItem> = [
               { onPositiveClick: () => deleteCompose(row) },
               {
                 trigger: () =>
-                  h(NButton, { size: 'tiny', type: 'error', quaternary: true }, { default: () => '删除' }),
-                default: () => `确认执行 down 并删除编排项目 ${row.name}？`
+                  h(
+                    NButton,
+                    { size: 'tiny', type: 'error', quaternary: true },
+                    { default: () => (row.is_external ? '取消纳管' : '删除') }
+                  ),
+                default: () =>
+                  row.is_external
+                    ? `仅从面板移除「${row.name}」的纳管记录，不停止运行中的容器，也不删除原目录文件，确认继续？`
+                    : `确认执行 down 并删除编排项目 ${row.name}？`
               }
             )
           ]
@@ -1332,12 +1473,71 @@ onUnmounted(() => {
           <div class="zp-toolbar" style="margin-bottom: 12px">
             <n-space wrap>
               <n-button size="small" type="primary" @click="openCreateCompose()">+ 新建 Compose 编排栈</n-button>
-              <n-button size="small" secondary @click="openCreateCompose('nginx')">模板：Nginx Web</n-button>
-              <n-button size="small" secondary @click="openCreateCompose('uptime')">模板：Uptime Kuma</n-button>
-              <n-button size="small" secondary @click="openCreateCompose('redis')">模板：Redis 栈</n-button>
+              <n-button size="small" type="info" secondary :loading="discoveringCompose" @click="discoverCompose(false)">
+                扫描已有 Compose
+              </n-button>
+              <n-button size="small" secondary @click="openImportCompose()">导入已有路径</n-button>
+              <n-button size="small" tertiary @click="openCreateCompose('nginx')">模板：Nginx Web</n-button>
+              <n-button size="small" tertiary @click="openCreateCompose('uptime')">模板：Uptime Kuma</n-button>
+              <n-button size="small" tertiary @click="openCreateCompose('redis')">模板：Redis 栈</n-button>
             </n-space>
             <n-button size="small" :loading="loadingCompose" @click="loadCompose">刷新</n-button>
           </div>
+
+          <!-- Discovered External Compose Banner -->
+          <div v-if="discoveredCompose.length > 0" class="zp-discover-box">
+            <div class="zp-discover-head">
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+                <strong>发现 {{ discoveredCompose.length }} 个未纳管的服务器已有 Compose 编排</strong>
+                <span style="font-size: 12px; color: var(--zp-text-muted)">
+                  原位纳管，不移动原目录、不重启现有容器
+                </span>
+              </div>
+              <n-button size="tiny" quaternary :loading="discoveringCompose" @click="discoverCompose(false)">
+                重新扫描
+              </n-button>
+            </div>
+            <div class="zp-discover-list">
+              <div
+                v-for="item in discoveredCompose"
+                :key="item.compose_file || item.dir_path || item.name"
+                class="zp-discover-item"
+              >
+                <div style="min-width: 0; flex: 1">
+                  <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 3px">
+                    <strong>{{ item.name }}</strong>
+                    <n-tag size="tiny" :type="item.source === 'container' ? 'success' : 'info'" :bordered="false">
+                      {{ item.source === 'container' ? `${item.running_count}/${item.total_count} 容器` : '本机目录' }}
+                    </n-tag>
+                    <n-tag v-if="item.has_env" size="tiny" :bordered="false">.env</n-tag>
+                    <n-tag
+                      v-for="svc in item.services.slice(0, 5)"
+                      :key="svc"
+                      size="tiny"
+                      :bordered="true"
+                    >
+                      {{ svc }}
+                    </n-tag>
+                  </div>
+                  <code style="font-size: 11.5px; color: var(--zp-text-secondary); word-break: break-all">
+                    {{ item.compose_file || item.dir_path || '未能从容器标签读取路径' }}
+                  </code>
+                </div>
+                <n-space :size="6" style="flex-shrink: 0">
+                  <n-button
+                    size="tiny"
+                    type="primary"
+                    secondary
+                    :loading="adoptingComposeKey === (item.compose_file || item.dir_path || item.name)"
+                    @click="adoptDiscoveredCompose(item)"
+                  >
+                    {{ item.file_readable ? '一键纳管' : '指定路径纳管' }}
+                  </n-button>
+                </n-space>
+              </div>
+            </div>
+          </div>
+
           <n-data-table
             :columns="composeColumns"
             :data="composeProjects"
@@ -1635,6 +1835,14 @@ onUnmounted(() => {
       style="max-width: 720px"
     >
       <n-form label-placement="top" @submit.prevent="submitComposeForm">
+        <n-alert
+          v-if="composeEditID !== null && composeEditFile"
+          :type="composeEditIsExternal ? 'warning' : 'info'"
+          :bordered="false"
+          style="margin-bottom: 12px"
+        >
+          {{ composeEditIsExternal ? '外部原位编辑：' : '编排文件路径：' }}<code>{{ composeEditFile }}</code>
+        </n-alert>
         <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
           <n-form-item label="编排项目名称 (小写字母/数字/连字符)">
             <n-input v-model:value="composeName" :disabled="composeEditID !== null" placeholder="如 uptime-kuma" />
@@ -1763,6 +1971,45 @@ onUnmounted(() => {
       </n-form>
     </n-modal>
 
+    <!-- Import External Compose Modal -->
+    <n-modal v-model:show="showImportComposeModal" preset="card" title="导入服务器已有 Compose 编排" style="max-width: 560px">
+      <n-form label-placement="top" @submit.prevent="submitImportCompose">
+        <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
+          支持选择已有项目目录或 <code>docker-compose.yml</code> / <code>compose.yaml</code> 文件进行原位纳管，会自动读取同目录的 <code>.env</code>，不移动原文件、不重启现有容器。
+        </n-alert>
+        <n-form-item label="编排目录或文件路径（绝对路径）">
+          <div style="display: flex; gap: 8px; width: 100%">
+            <n-input
+              v-model:value="importComposePath"
+              placeholder="如 /opt/myapp 或 /opt/myapp/docker-compose.yml"
+              style="flex: 1"
+            />
+            <n-button secondary @click="showComposePathPicker = true">浏览选择</n-button>
+          </div>
+        </n-form-item>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px">
+          <n-form-item label="编排项目名称（留空自动取目录名）">
+            <n-input v-model:value="importComposeName" placeholder="小写字母/数字/连字符" />
+          </n-form-item>
+          <n-form-item label="备注">
+            <n-input v-model:value="importComposeRemark" placeholder="选填" />
+          </n-form-item>
+        </div>
+        <n-space justify="end">
+          <n-button @click="showImportComposeModal = false">取消</n-button>
+          <n-button type="primary" :loading="importingCompose" attr-type="submit">确认纳管</n-button>
+        </n-space>
+      </n-form>
+    </n-modal>
+
+    <PathPickerModal
+      v-model:show="showComposePathPicker"
+      mode="any"
+      title="选择已有 Compose 目录或 YAML 文件"
+      :initial-path="importComposePath || '/opt'"
+      @select="onSelectComposePath"
+    />
+
     <!-- Async Task Progress Modal -->
     <n-modal v-model:show="showTaskModal" preset="card" title="Docker 异步任务输出" style="max-width: 640px">
       <n-space vertical :size="10">
@@ -1776,3 +2023,38 @@ onUnmounted(() => {
     </n-modal>
   </div>
 </template>
+
+<style scoped>
+.zp-discover-box {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+}
+
+.zp-discover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.zp-discover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.zp-discover-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--zp-border);
+  background: var(--zp-bg-surface, transparent);
+}
+</style>

@@ -1,14 +1,19 @@
 package docker
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/NotPeppa/ZeroPanel/internal/config"
+	"github.com/NotPeppa/ZeroPanel/internal/store"
 )
 
 func buildDockerFrame(streamType byte, payload string) []byte {
@@ -105,5 +110,146 @@ func TestDaemonConfigPreservesCustomKeys(t *testing.T) {
 	view := mod.readDaemonConfig()
 	if !view.LiveRestore || len(view.RegistryMirrors) != 1 || view.RegistryMirrors[0] != "https://mirror.example.com" {
 		t.Fatalf("unexpected readDaemonConfig view: %+v", view)
+	}
+}
+
+func TestExternalComposeDiscoverImportInPlaceEditAndSafeUnadopt(t *testing.T) {
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cfg, _ := config.Default()
+	cfg.Paths.DataDir = filepath.Join(tmp, "data")
+	panelComposeDir := filepath.Join(tmp, "panel-compose")
+	scanRoot := filepath.Join(tmp, "external-apps")
+	blogDir := filepath.Join(scanRoot, "my-blog")
+	if err := os.MkdirAll(blogDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	origYML := "services:\n  web:\n    image: nginx:alpine\n  db:\n    image: postgres:16-alpine\n"
+	origEnv := "POSTGRES_DB=blog\n"
+	origFile := filepath.Join(blogDir, "docker-compose.yml")
+	if err := os.WriteFile(origFile, []byte(origYML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blogDir, ".env"), []byte(origEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mod := New(nil, cfg, st, nil, nil, nil, Options{
+		SocketPath: filepath.Join(tmp, "nonexistent-docker.sock"),
+		ComposeDir: panelComposeDir,
+		ScanDirs:   []string{scanRoot},
+	})
+	mux := http.NewServeMux()
+	mod.Register(mux)
+
+	// 1. Discover finds the external directory with docker-compose.yml and .env
+	discRec := httptest.NewRecorder()
+	mux.ServeHTTP(discRec, httptest.NewRequest(http.MethodGet, "/api/v1/nodes/local/docker/compose/discover", nil))
+	if discRec.Code != http.StatusOK {
+		t.Fatalf("discover failed: %d %s", discRec.Code, discRec.Body.String())
+	}
+	var discResp struct {
+		Items []DiscoveredComposeProject `json:"items"`
+	}
+	if err := json.Unmarshal(discRec.Body.Bytes(), &discResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(discResp.Items) != 1 || discResp.Items[0].Name != "my-blog" || discResp.Items[0].ComposeFile != origFile || !discResp.Items[0].HasEnv {
+		t.Fatalf("unexpected discovered items: %+v", discResp.Items)
+	}
+
+	// 2. Import by directory path preserves docker-compose.yml and reads .env
+	impBody, _ := json.Marshal(map[string]string{
+		"path":   blogDir,
+		"remark": "已有博客栈",
+	})
+	impRec := httptest.NewRecorder()
+	mux.ServeHTTP(impRec, httptest.NewRequest(http.MethodPost, "/api/v1/nodes/local/docker/compose/import", bytes.NewReader(impBody)))
+	if impRec.Code != http.StatusCreated {
+		t.Fatalf("import failed: %d %s", impRec.Code, impRec.Body.String())
+	}
+	var impResp struct {
+		Item ComposeProjectView `json:"item"`
+	}
+	if err := json.Unmarshal(impRec.Body.Bytes(), &impResp); err != nil {
+		t.Fatal(err)
+	}
+	if !impResp.Item.IsExternal || impResp.Item.ComposeFile != origFile || impResp.Item.EnvContent != origEnv {
+		t.Fatalf("unexpected imported item: %+v", impResp.Item)
+	}
+
+	// Duplicate import of the same directory is rejected with 409
+	dupRec := httptest.NewRecorder()
+	mux.ServeHTTP(dupRec, httptest.NewRequest(http.MethodPost, "/api/v1/nodes/local/docker/compose/import", bytes.NewReader(impBody)))
+	if dupRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate dir import, got %d %s", dupRec.Code, dupRec.Body.String())
+	}
+
+	// Discover no longer lists already-adopted directory
+	discRec2 := httptest.NewRecorder()
+	mux.ServeHTTP(discRec2, httptest.NewRequest(http.MethodGet, "/api/v1/nodes/local/docker/compose/discover", nil))
+	var discResp2 struct {
+		Items []DiscoveredComposeProject `json:"items"`
+	}
+	_ = json.Unmarshal(discRec2.Body.Bytes(), &discResp2)
+	if len(discResp2.Items) != 0 {
+		t.Fatalf("expected 0 unadopted projects after import, got %+v", discResp2.Items)
+	}
+
+	// 3. External SSH edit on disk is picked up live by handleListCompose
+	sshEditedYML := origYML + "  cache:\n    image: redis:7-alpine\n"
+	if err := os.WriteFile(origFile, []byte(sshEditedYML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	listRec := httptest.NewRecorder()
+	mux.ServeHTTP(listRec, httptest.NewRequest(http.MethodGet, "/api/v1/nodes/local/docker/compose", nil))
+	var listResp struct {
+		Items []ComposeProjectView `json:"items"`
+	}
+	if err := json.Unmarshal(listRec.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Items) != 1 || len(listResp.Items[0].Services) != 3 || !listResp.Items[0].IsExternal || !listResp.Items[0].FileExists {
+		t.Fatalf("expected live disk sync to show 3 services, got %+v", listResp.Items)
+	}
+
+	// 4. Updating via panel writes back in-place to docker-compose.yml (does NOT create compose.yaml)
+	updatedYML := "services:\n  web:\n    image: nginx:1.27-alpine\n"
+	updBody, _ := json.Marshal(map[string]any{
+		"compose_yml": updatedYML,
+		"env_content": origEnv,
+		"remark":      "已更新",
+		"redeploy":    false,
+	})
+	updRec := httptest.NewRecorder()
+	mux.ServeHTTP(updRec, httptest.NewRequest(http.MethodPut, "/api/v1/nodes/local/docker/compose/1", bytes.NewReader(updBody)))
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	diskAfter, _ := os.ReadFile(origFile)
+	if string(diskAfter) != updatedYML {
+		t.Fatalf("expected original docker-compose.yml updated in-place, got: %q", string(diskAfter))
+	}
+	if _, err := os.Stat(filepath.Join(blogDir, "compose.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("should NOT have created duplicate compose.yaml alongside docker-compose.yml")
+	}
+
+	// 5. Deleting external project even with purge_files=true MUST NEVER delete external directory
+	delRec := httptest.NewRecorder()
+	mux.ServeHTTP(delRec, httptest.NewRequest(http.MethodDelete, "/api/v1/nodes/local/docker/compose/1?down=false&purge_files=true", nil))
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	if _, err := os.Stat(origFile); err != nil {
+		t.Fatalf("external docker-compose.yml must NOT be deleted when unadopting: %v", err)
+	}
+	remaining, err := st.ListComposeProjects(context.Background())
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 managed records after unadopt, got %+v (err=%v)", remaining, err)
 	}
 }

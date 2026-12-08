@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -223,8 +224,8 @@ func (m *Module) sampleSnapshot(ctx context.Context, nodeID string) OverviewResp
 
 	displayName := hostname
 	if m.store != nil {
-		if alias, err := m.store.GetSetting(ctx, "local_node_alias"); err == nil && alias != "" {
-			displayName = alias
+		if alias, err := m.store.GetSetting(ctx, "local_node_alias"); err == nil && strings.TrimSpace(alias) != "" {
+			displayName = strings.TrimSpace(alias)
 		}
 	}
 

@@ -34,6 +34,7 @@ type Options struct {
 	SocketPath        string
 	DaemonConfPath    string
 	ComposeDir        string
+	ScanDirs          []string
 	IdleTimeout       time.Duration
 	ExecCommandFunc   func(containerID, shell string) *osexec.Cmd
 	ComposeActionFunc func(ctx context.Context, proj *store.ComposeProject, action string, logOut io.Writer) error
@@ -110,6 +111,8 @@ func (m *Module) Register(mux *http.ServeMux) {
 
 	// Compose stacks
 	mux.HandleFunc("GET /api/v1/nodes/{node}/docker/compose", m.handleListCompose)
+	mux.HandleFunc("GET /api/v1/nodes/{node}/docker/compose/discover", m.handleDiscoverCompose)
+	mux.HandleFunc("POST /api/v1/nodes/{node}/docker/compose/import", m.handleImportCompose)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/docker/compose", m.handleCreateCompose)
 	mux.HandleFunc("PUT /api/v1/nodes/{node}/docker/compose/{id}", m.handleUpdateCompose)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/docker/compose/{id}/action", m.handleComposeAction)
@@ -861,14 +864,117 @@ func (m *Module) handleListCompose(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]ComposeProjectView, 0, len(projects))
 	for _, p := range projects {
+		fileExists := syncProjectFromDisk(&p)
 		out = append(out, ComposeProjectView{
 			ComposeProject: p,
+			IsExternal:     m.isExternalComposeProject(&p),
+			FileExists:     fileExists,
 			RunningCount:   runningByProj[p.Name],
 			TotalCount:     totalByProj[p.Name],
 			Services:       ExtractComposeServiceNames(p.ComposeYML),
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+func (m *Module) handleDiscoverCompose(w http.ResponseWriter, r *http.Request) {
+	scanDir := strings.TrimSpace(r.URL.Query().Get("dir"))
+	if scanDir != "" && !filepath.IsAbs(scanDir) {
+		writeErr(w, http.StatusBadRequest, "INVALID_SCAN_DIR", "扫描目录必须为绝对路径", nil)
+		return
+	}
+	items := m.DiscoverExternalCompose(r.Context(), scanDir)
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (m *Module) handleImportCompose(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path   string `json:"path"`
+		Name   string `json:"name"`
+		Remark string `json:"remark"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_JSON", "请求格式无效", nil)
+		return
+	}
+
+	dirPath, composeFile, err := resolveImportTarget(req.Path)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_COMPOSE_PATH", err.Error(), nil)
+		return
+	}
+
+	ymlText, err := readFileLimited(composeFile, maxComposeFileBytes)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "READ_COMPOSE_FAILED", fmt.Sprintf("读取编排文件失败: %v", err), nil)
+		return
+	}
+	var envText string
+	if rawEnv, envErr := readFileLimited(filepath.Join(dirPath, ".env"), maxEnvFileBytes); envErr == nil {
+		envText = rawEnv
+	}
+
+	name := strings.ToLower(strings.TrimSpace(req.Name))
+	if name == "" {
+		name = sanitizeComposeProjectName(filepath.Base(dirPath))
+	}
+	services, err := ValidateComposeProject(name, ymlText)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_COMPOSE", err.Error(), nil)
+		return
+	}
+
+	// Prevent duplicate adoption of the same directory
+	if existingList, lErr := m.store.ListComposeProjects(r.Context()); lErr == nil {
+		cleanDir := filepath.Clean(dirPath)
+		for _, ep := range existingList {
+			if filepath.Clean(ep.DirPath) == cleanDir {
+				writeErr(w, http.StatusConflict, "COMPOSE_DIR_EXISTS", fmt.Sprintf("目录 %s 已纳管为项目 %q", cleanDir, ep.Name), nil)
+				return
+			}
+		}
+	}
+
+	proj := &store.ComposeProject{
+		Name:        name,
+		DirPath:     dirPath,
+		ComposeFile: composeFile,
+		ComposeYML:  ymlText,
+		EnvContent:  envText,
+		Remark:      strings.TrimSpace(req.Remark),
+		AutoStart:   false,
+	}
+	created, err := m.store.CreateComposeProject(r.Context(), proj)
+	if err != nil {
+		writeErr(w, http.StatusConflict, "COMPOSE_EXISTS", "同名 Compose 编排项目已存在，请指定其他项目名", nil)
+		return
+	}
+
+	actor, ip := m.actorIP(r)
+	_ = m.store.WriteAudit(r.Context(), actor, ip, "docker.compose.import", created.Name, "success", composeFile)
+
+	var runningCount, totalCount int
+	if containers, cErr := m.client.ListContainers(r.Context(), true); cErr == nil {
+		for _, c := range containers {
+			if c.ComposeProject == created.Name {
+				totalCount++
+				if c.State == "running" {
+					runningCount++
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"item": ComposeProjectView{
+			ComposeProject: *created,
+			IsExternal:     m.isExternalComposeProject(created),
+			FileExists:     true,
+			RunningCount:   runningCount,
+			TotalCount:     totalCount,
+			Services:       services,
+		},
+	})
 }
 
 func (m *Module) handleCreateCompose(w http.ResponseWriter, r *http.Request) {
@@ -891,12 +997,13 @@ func (m *Module) handleCreateCompose(w http.ResponseWriter, r *http.Request) {
 
 	dirPath := filepath.Join(m.composeBaseDir(), req.Name)
 	proj := &store.ComposeProject{
-		Name:       req.Name,
-		DirPath:    dirPath,
-		ComposeYML: req.ComposeYML,
-		EnvContent: req.EnvContent,
-		Remark:     strings.TrimSpace(req.Remark),
-		AutoStart:  req.AutoStart,
+		Name:        req.Name,
+		DirPath:     dirPath,
+		ComposeFile: filepath.Join(dirPath, "compose.yaml"),
+		ComposeYML:  req.ComposeYML,
+		EnvContent:  req.EnvContent,
+		Remark:      strings.TrimSpace(req.Remark),
+		AutoStart:   req.AutoStart,
 	}
 	if err := m.writeComposeFiles(proj); err != nil {
 		writeErr(w, http.StatusInternalServerError, "WRITE_COMPOSE_FAILED", err.Error(), nil)
@@ -1045,7 +1152,7 @@ func (m *Module) handleDeleteCompose(w http.ResponseWriter, r *http.Request) {
 	if runDown {
 		_ = m.executeComposeAction(r.Context(), proj, "down", io.Discard)
 	}
-	if purgeFiles && proj.DirPath != "" && strings.HasPrefix(proj.DirPath, m.composeBaseDir()) {
+	if purgeFiles && !m.isExternalComposeProject(proj) && proj.DirPath != "" {
 		_ = os.RemoveAll(proj.DirPath)
 	}
 	if err := m.store.DeleteComposeProject(r.Context(), id); err != nil {

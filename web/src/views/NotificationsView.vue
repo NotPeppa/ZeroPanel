@@ -54,8 +54,9 @@ const TEMPLATE_VARS_HELP = [
   { token: '{{.Badge}}', desc: '徽标 (如 ⚠️ [异常告警])' },
   { token: '{{.Emoji}}', desc: '状态图标 (🚨/⚠️/✅)' },
   { token: '{{.SeverityLabel}}', desc: '级别中文名' },
-  { token: '{{.NodeDisplay}}', desc: '主机名 + 节点 ID' },
-  { token: '{{.Hostname}}', desc: '节点主机名' },
+  { token: '{{.NodeDisplay}}', desc: '节点名称 + 节点 ID' },
+  { token: '{{.NodeName}}', desc: '节点自定义名称' },
+  { token: '{{.Hostname}}', desc: '节点名称 (兼容旧模板)' },
   { token: '{{.NodeID}}', desc: '节点 ID (如 local)' },
   { token: '{{.CategoryLabel}}', desc: '告警分类名' },
   { token: '{{.Time}}', desc: '触发时间' },
@@ -230,6 +231,15 @@ async function loadClusterNodesForOverrides() {
   }
 }
 
+function nodeNameById(id?: string): string {
+  const nid = (id || 'local').trim() || 'local'
+  const found = clusterNodeList.value.find((n) => n.id === nid)
+  if (found) {
+    return found.name || found.hostname || nid
+  }
+  return nid === 'local' ? '本机节点' : nid
+}
+
 function nodeLabelById(id: string): string {
   const found = clusterNodeList.value.find((n) => n.id === id)
   if (found) {
@@ -368,8 +378,9 @@ function renderClientPreview(tmpl: string, fallback: string): string {
     Category: 'resource',
     CategoryLabel: '资源阈值监控',
     NodeID: 'node-hk01',
-    Hostname: 'hk-edge-01',
-    NodeDisplay: 'hk-edge-01 (node-hk01)',
+    NodeName: '香港边缘节点',
+    Hostname: '香港边缘节点',
+    NodeDisplay: '香港边缘节点 (node-hk01)',
     Title:
       previewSeverity.value === 'recovery'
         ? 'CPU 使用率已恢复正常 (28.5%)'
@@ -833,13 +844,21 @@ const messageColumns: DataTableColumns<NotificationMessageItem> = [
   {
     title: '节点',
     key: 'node_id',
-    width: 110,
-    render: (row) =>
-      h(
+    width: 140,
+    ellipsis: { tooltip: true },
+    render: (row) => {
+      const nid = row.node_id || 'local'
+      return h(
         NTag,
-        { size: 'tiny', bordered: false, type: row.node_id === 'local' ? 'info' : 'warning' },
-        { default: () => row.node_id || 'local' }
+        {
+          size: 'tiny',
+          bordered: false,
+          type: nid === 'local' ? 'info' : 'warning',
+          title: nodeLabelById(nid)
+        },
+        { default: () => nodeNameById(nid) }
       )
+    }
   },
   {
     title: '分类',
@@ -1823,7 +1842,7 @@ onMounted(() => {
                 type="textarea"
                 :rows="4"
                 style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
-                placeholder='支持 {{.RenderedTitle}}、{{.Body}}、{{.Markdown}}、{{.Plain}}、{{.Hostname}}、{{.Timestamp}}'
+                placeholder='支持 {{.RenderedTitle}}、{{.Body}}、{{.Markdown}}、{{.Plain}}、{{.NodeName}}、{{.NodeDisplay}}、{{.Timestamp}}'
               />
             </div>
           </div>

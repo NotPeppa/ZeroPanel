@@ -4,16 +4,22 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/ipc"
 	"github.com/NotPeppa/ZeroPanel/internal/mcp"
 	"github.com/NotPeppa/ZeroPanel/internal/security"
@@ -121,7 +127,7 @@ func (s *CoreServer) newMCPServer() *mcp.Server {
 
 		// Remote Agent node in a Master cluster -> forward through local Gateway so yamux reverse tunnel handles it transparently
 		if nodeID != "local" {
-			return s.dispatchRemoteNodeViaGateway(ctx, origReq, method, apiPath, query, body)
+			return s.dispatchRemoteNodeViaGateway(ctx, origReq, nodeID, method, apiPath, query, body)
 		}
 
 		var bodyReader io.Reader
@@ -193,7 +199,58 @@ func (s *CoreServer) newMCPServer() *mcp.Server {
 	return mcp.NewServer(dispatch, audit, resolveCaller)
 }
 
-func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *http.Request, method, apiPath string, query url.Values, body any) (int, []byte, error) {
+// resolveLocalGatewayDialAddr returns the local host:port Core should dial to reach its own Gateway.
+func resolveLocalGatewayDialAddr(cfg config.Config) string {
+	listen := strings.TrimSpace(cfg.Server.Listen)
+	host := "127.0.0.1"
+	switch listen {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::", "[::]":
+		host = "::1"
+	default:
+		host = strings.Trim(listen, "[]")
+	}
+	return net.JoinHostPort(host, strconv.Itoa(cfg.Server.Port))
+}
+
+// buildLocalGatewayTLSConfig configures TLS verification when Core dials its own local Gateway by IP.
+// ACME/custom/self-signed panel certificates are often issued for cfg.Server.Domain rather than 127.0.0.1,
+// so when cfg.TLSCertPath() is readable we pin the exact leaf certificate bytes instead of relying on IP SANs.
+func buildLocalGatewayTLSConfig(cfg config.Config) *tls.Config {
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+	}
+	if certPEM, err := os.ReadFile(cfg.TLSCertPath()); err == nil {
+		var expectedLeaf []byte
+		rest := certPEM
+		for len(rest) > 0 {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				break
+			}
+			if block.Type == "CERTIFICATE" && len(block.Bytes) > 0 {
+				expectedLeaf = block.Bytes
+				break
+			}
+		}
+		if len(expectedLeaf) > 0 {
+			tlsCfg.InsecureSkipVerify = true
+			tlsCfg.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 || !bytes.Equal(rawCerts[0], expectedLeaf) {
+					return errors.New("local gateway TLS certificate mismatch")
+				}
+				return nil
+			}
+			return tlsCfg
+		}
+	}
+	tlsCfg.InsecureSkipVerify = true
+	return tlsCfg
+}
+
+func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *http.Request, nodeID, method, apiPath string, query url.Values, body any) (int, []byte, error) {
 	cfgSnap := s.settings.CurrentConfig()
 	if cfgSnap.Node.Role != "master" {
 		return 0, nil, fmt.Errorf("current node is in %q role (must be 'master' to target remote node)", cfgSnap.Node.Role)
@@ -203,7 +260,8 @@ func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *
 	if cfgSnap.Server.TLSMode == "off" {
 		scheme = "http"
 	}
-	baseURL := fmt.Sprintf("%s://127.0.0.1:%d%s%s", scheme, cfgSnap.Server.Port, cfgSnap.Server.Entry, apiPath)
+	dialAddr := resolveLocalGatewayDialAddr(cfgSnap)
+	baseURL := fmt.Sprintf("%s://%s%s%s", scheme, dialAddr, cfgSnap.Server.Entry, apiPath)
 	if len(query) > 0 {
 		baseURL += "?" + query.Encode()
 	}
@@ -224,6 +282,42 @@ func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+
+	var uid int64 = 1
+	uname := "admin"
+	sessID := "cli:mcp"
+	clientIP := "127.0.0.1"
+	if claims, ok := ClaimsFromContext(origReq.Context()); ok {
+		uid = claims.UserID
+		uname = claims.Username
+		sessID = claims.SessionID
+		if claims.ClientIP != "" {
+			clientIP = claims.ClientIP
+		}
+	} else if u, err := s.opts.Store.GetPrimaryAdmin(ctx); err == nil {
+		uid = u.ID
+		uname = u.Username
+	}
+	reqID, err := security.RandomToken(16)
+	if err != nil {
+		return 0, nil, err
+	}
+	relayTok, err := s.opts.Issuer.Issue(ipc.IdentityClaims{
+		RequestID:  reqID,
+		NodeID:     "local",
+		UserID:     uid,
+		Username:   uname,
+		SessionID:  sessID,
+		Reverified: true,
+		Method:     method,
+		Path:       apiPath,
+		ClientIP:   clientIP,
+	}, time.Now())
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set(ipc.HeaderInternalMCPToken, relayTok)
+
 	if authz := origReq.Header.Get("Authorization"); authz != "" {
 		req.Header.Set("Authorization", authz)
 	}
@@ -231,18 +325,19 @@ func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *
 		req.Header.Set("Cookie", cookie)
 	}
 
+	transport := &http.Transport{}
+	if scheme == "https" {
+		transport.TLSClientConfig = buildLocalGatewayTLSConfig(cfgSnap)
+	}
+	defer transport.CloseIdleConnections()
+
 	cli := &http.Client{
-		Timeout: 30 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: cfgSnap.Server.TLSMode == "self-signed",
-			},
-		},
+		Timeout:   30 * time.Second,
+		Transport: transport,
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		return 0, nil, fmt.Errorf("forward MCP call to remote node failed: %w", err)
+		return 0, nil, fmt.Errorf("forward MCP call to remote node %q via gateway (%s) failed: %w", nodeID, dialAddr, err)
 	}
 	defer resp.Body.Close()
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))

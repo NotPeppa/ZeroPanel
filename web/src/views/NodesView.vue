@@ -632,8 +632,8 @@ onUnmounted(() => {
       </n-space>
     </n-modal>
 
-    <!-- Batch Upgrade Modal (§15.4) -->
-    <n-modal v-model:show="showBatchModal" preset="card" title="批量升级在线 Agent 节点 (§15.4)" style="max-width: 520px">
+    <!-- Batch Upgrade Modal -->
+    <n-modal v-model:show="showBatchModal" preset="card" title="批量升级在线 Agent 节点" style="max-width: 520px">
       <n-space vertical :size="12">
         <div style="font-size: 13px; opacity: 0.8">
           Master 下发升级通道后，各在线 Agent 将独立下载对应架构二进制、强制校验 SHA-256 与内置 Minisign 签名，并执行带 30s 健康检查失败自动回滚的升级流程。

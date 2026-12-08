@@ -228,10 +228,24 @@ const reportTab = ref<'insights' | 'sections' | 'raw'>('insights')
 const activeSectionId = ref<string>('')
 
 // Live Task Polling (for install / uninstall / benchmark execution)
+type ECSTaskKind = 'install' | 'uninstall' | 'benchmark'
 const watchedTask = ref<TaskRecordItem | null>(null)
+const watchedTaskFallbackKind = ref<ECSTaskKind>('benchmark')
 const watchedLogs = ref('')
 const logViewerRef = ref<HTMLElement | null>(null)
 let pollTimer: number | undefined
+
+function resolveTaskKind(taskType: string, fallback: ECSTaskKind): ECSTaskKind {
+  if (taskType === 'install' || taskType === 'ecs.install') return 'install'
+  if (taskType === 'uninstall' || taskType === 'ecs.uninstall') return 'uninstall'
+  if (taskType === 'benchmark' || taskType.startsWith('ecs.run.')) return 'benchmark'
+  return fallback
+}
+
+const watchedTaskKind = computed<ECSTaskKind | null>(() => {
+  if (!watchedTask.value) return null
+  return resolveTaskKind(watchedTask.value.type || '', watchedTaskFallbackKind.value)
+})
 
 // External Report Paste & Interpret Modal
 const showImportModal = ref(false)
@@ -252,7 +266,7 @@ async function fetchStatus(keepCurrentReport = false) {
         selectedReportId.value = null
       }
     }
-    if (res.running && res.active_task_id && !pollTimer) {
+    if (res.running && res.active_task_id && res.active_task_id !== 'starting' && !pollTimer) {
       watchTask(res.active_task_id, 'benchmark')
     }
   } catch (err: any) {
@@ -297,11 +311,12 @@ async function deleteCurrentReport() {
   }
 }
 
-function watchTask(taskId: string, kind: 'install' | 'uninstall' | 'benchmark') {
+function watchTask(taskId: string, kind: ECSTaskKind) {
   if (pollTimer) {
     window.clearInterval(pollTimer)
     pollTimer = undefined
   }
+  watchedTaskFallbackKind.value = kind
   watchedTask.value = {
     id: taskId,
     type: kind,
@@ -319,7 +334,9 @@ function watchTask(taskId: string, kind: 'install' | 'uninstall' | 'benchmark') 
     try {
       const res = await apiRequest<{ task: TaskRecordItem; logs: string }>(`/tasks/${taskId}`)
       watchedTask.value = res.task
-      watchedLogs.value = res.logs || ''
+      if (res.logs) {
+        watchedLogs.value = res.logs
+      }
       nextTick(() => {
         if (logViewerRef.value) {
           logViewerRef.value.scrollTop = logViewerRef.value.scrollHeight
@@ -330,11 +347,12 @@ function watchTask(taskId: string, kind: 'install' | 'uninstall' | 'benchmark') 
         if (pollTimer) window.clearInterval(pollTimer)
         pollTimer = undefined
 
+        const resolvedKind = resolveTaskKind(res.task.type || '', kind)
         if (res.task.status === 'success') {
-          if (kind === 'install') {
+          if (resolvedKind === 'install') {
             message.success('融合怪 (goecs) 测评引擎安装成功')
             emit('plugins-changed')
-          } else if (kind === 'uninstall') {
+          } else if (resolvedKind === 'uninstall') {
             message.success('融合怪插件已卸载')
             emit('plugins-changed')
           } else {
@@ -669,9 +687,9 @@ onUnmounted(() => {
           <span class="ecs-pulse-dot" />
           <strong>
             {{
-              watchedTask.type === 'install'
+              watchedTaskKind === 'install'
                 ? '正在下载并校验安装 goecs 引擎...'
-                : watchedTask.type === 'uninstall'
+                : watchedTaskKind === 'uninstall'
                   ? '正在卸载 goecs 插件...'
                   : '正在执行主机融合测评与实时采集...'
             }}
@@ -680,7 +698,7 @@ onUnmounted(() => {
         </div>
 
         <n-button
-          v-if="watchedTask.type === 'benchmark'"
+          v-if="watchedTaskKind === 'benchmark'"
           size="tiny"
           type="error"
           secondary
@@ -753,7 +771,13 @@ onUnmounted(() => {
           <label class="ecs-chk"><n-switch v-model:value="runOpts.security" size="small" @update:value="markCustomIfEdited" /><span>IP 质量与欺诈分</span></label>
           <label class="ecs-chk"><n-switch v-model:value="runOpts.email" size="small" @update:value="markCustomIfEdited" /><span>邮件 25 端口检测</span></label>
           <label class="ecs-chk"><n-switch v-model:value="runOpts.backtrace" size="small" @update:value="markCustomIfEdited" /><span>上游回程快速识别</span></label>
-          <label class="ecs-chk"><n-switch v-model:value="runOpts.nt3" size="small" @update:value="markCustomIfEdited" /><span>三网详细回程路由</span></label>
+          <label
+            class="ecs-chk"
+            title="依赖 NextTrace 远端地理库 (LeoMoeAPI)；若遇到 websocket: bad handshake，面板将自动切换备用通道并在持续受阻时跳过 NT3 以免卡死"
+          >
+            <n-switch v-model:value="runOpts.nt3" size="small" @update:value="markCustomIfEdited" />
+            <span>三网详细回程路由</span>
+          </label>
           <label class="ecs-chk"><n-switch v-model:value="runOpts.speed" size="small" @update:value="markCustomIfEdited" /><span>三网上下行测速</span></label>
           <label class="ecs-chk"><n-switch v-model:value="runOpts.ping" size="small" @update:value="markCustomIfEdited" /><span>三网 Ping 延迟</span></label>
           <label class="ecs-chk"><n-switch v-model:value="runOpts.upload" size="small" /><span>上传生成公开分享短链</span></label>
