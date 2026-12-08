@@ -32,6 +32,8 @@ import {
   type DockerStatusResponse,
   type Fail2banStatusResponse,
   type FTPStatusResponse,
+  type ECSStatusResponse,
+  type NetOptStatusResponse,
   type TaskRecordItem,
   type RepoCatalogItem
 } from '../api'
@@ -45,7 +47,7 @@ const emit = defineEmits<{
 
 const message = useMessage()
 
-type StoreCategory = 'all' | 'installed' | 'web' | 'database' | 'container' | 'security'
+type StoreCategory = 'all' | 'installed' | 'web' | 'database' | 'container' | 'security' | 'ops'
 
 const activeCategory = ref<StoreCategory>('all')
 const searchQuery = ref('')
@@ -60,6 +62,8 @@ const recipeApps = ref<AppCatalogItem[]>([])
 const dockerState = ref<DockerStatusResponse | null>(null)
 const fail2banState = ref<Fail2banStatusResponse | null>(null)
 const ftpState = ref<FTPStatusResponse | null>(null)
+const ecsState = ref<ECSStatusResponse | null>(null)
+const netoptState = ref<NetOptStatusResponse | null>(null)
 
 // Shared Async Task Progress Modal
 const showTaskModal = ref(false)
@@ -145,14 +149,16 @@ async function confirmRepoConsent() {
 async function loadAllCatalog() {
   loading.value = true
   try {
-    const [webRes, phpRes, rtRes, appRes, dkRes, f2bRes, ftpRes] = await Promise.all([
+    const [webRes, phpRes, rtRes, appRes, dkRes, f2bRes, ftpRes, ecsRes, netoptRes] = await Promise.all([
       apiRequest<{ active_engine: string; engines: WebEngineStatus[] }>('/nodes/local/webserver').catch(() => null),
       apiRequest<PHPVersionListResponse>('/nodes/local/php/versions').catch(() => null),
       apiRequest<SiteRuntimesResponse>('/nodes/local/sites/runtimes').catch(() => null),
       apiRequest<{ items: AppCatalogItem[] }>('/nodes/local/apps').catch(() => null),
       apiRequest<DockerStatusResponse>('/nodes/local/docker/status').catch(() => null),
       apiRequest<Fail2banStatusResponse>('/nodes/local/fail2ban/status').catch(() => null),
-      apiRequest<FTPStatusResponse>('/nodes/local/ftp/status').catch(() => null)
+      apiRequest<FTPStatusResponse>('/nodes/local/ftp/status').catch(() => null),
+      apiRequest<ECSStatusResponse>('/nodes/local/ecs/status').catch(() => null),
+      apiRequest<NetOptStatusResponse>('/nodes/local/netopt/status').catch(() => null)
     ])
     if (webRes) {
       activeWebEngine.value = webRes.active_engine || 'nginx'
@@ -164,6 +170,8 @@ async function loadAllCatalog() {
     if (dkRes) dockerState.value = dkRes
     if (f2bRes) fail2banState.value = f2bRes
     if (ftpRes) ftpState.value = ftpRes
+    if (ecsRes) ecsState.value = ecsRes
+    if (netoptRes) netoptState.value = netoptRes
   } finally {
     loading.value = false
   }
@@ -172,8 +180,8 @@ async function loadAllCatalog() {
 // --- Unified Card Model ---
 interface StoreCardItem {
   key: string
-  kind: 'webserver' | 'php' | 'runtime' | 'recipe' | 'docker' | 'fail2ban' | 'ftp'
-  category: 'web' | 'database' | 'container' | 'security'
+  kind: 'webserver' | 'php' | 'runtime' | 'recipe' | 'docker' | 'fail2ban' | 'ftp' | 'ecs' | 'netopt'
+  category: 'web' | 'database' | 'container' | 'security' | 'ops'
   icon: ZpIconName
   tone: 'indigo' | 'emerald' | 'sky' | 'amber' | 'rose'
   name: string
@@ -313,6 +321,47 @@ const storeCards = computed<StoreCardItem[]>(() => {
     metaTag: f2b?.installed ? `封禁中 ${f2b.banned_ips?.length || 0} 个 IP` : undefined
   })
 
+  // 4.5 ECS Server Benchmark & Diagnostic Plugin (oneclickvirt/ecs)
+  const ecs = ecsState.value
+  list.push({
+    key: 'ecs',
+    kind: 'ecs',
+    category: 'ops',
+    icon: 'sparkles',
+    tone: 'amber',
+    name: '融合怪主机综合测评',
+    versionBadge: ecs?.version ? `v${ecs.version}` : 'oneclickvirt/ecs',
+    installed: Boolean(ecs?.installed),
+    running: Boolean(ecs?.running),
+    supported: ecs ? ecs.supported : true,
+    summary: '集成 goecs 零依赖全栈服务器体检套件，一键测试硬件算力、FIO 随机 IO、流媒体/AI 解锁、IP 欺诈分与三网回程并生成智能诊断解读。',
+    metaTag: ecs?.latest_report
+      ? `最新 ${ecs.latest_report.grade} 级 (${ecs.latest_report.overall_score}分) · 归档 ${ecs.reports?.length || 1} 份`
+      : ecs?.installed
+        ? '支持四档测评与外部报告解读'
+        : undefined
+  })
+
+  // 4.6 BBR & Kernel Network Optimizer Plugin
+  const nopt = netoptState.value
+  list.push({
+    key: 'netopt',
+    kind: 'netopt',
+    category: 'ops',
+    icon: 'wifi',
+    tone: 'sky',
+    name: 'BBR 与内核网络调优',
+    versionBadge: nopt?.bbr_active ? 'BBR 已激活' : 'Linux 原生内核',
+    installed: Boolean(nopt?.installed),
+    running: Boolean(nopt?.bbr_active),
+    supported: nopt ? nopt.supported && nopt.kernel_bbr_ready : true,
+    unsupportedReason: nopt && !nopt.kernel_bbr_ready ? `内核版本 (${nopt.kernel_version}) 低于 4.9` : undefined,
+    summary: '基于物理内存自适应计算 BDP 读写窗口与并发队列，内置跨境高延迟/高并发建站三档预设、业务端口冲突保护与调优前快照一键无损回滚。',
+    metaTag: nopt?.current_cc
+      ? `当前算法: ${nopt.current_cc} / ${nopt.current_qdisc || 'fq'}`
+      : undefined
+  })
+
   // 5. Docker Engine & Compose
   const dk = dockerState.value
   list.push({
@@ -393,7 +442,8 @@ const categoryTabs = computed<Array<{ key: StoreCategory; label: string; count: 
     { key: 'web', label: 'Web 与运行时', count: all.filter((c) => c.category === 'web').length },
     { key: 'database', label: '数据库与缓存', count: all.filter((c) => c.category === 'database').length },
     { key: 'container', label: '容器编排', count: all.filter((c) => c.category === 'container').length },
-    { key: 'security', label: '安全防护', count: all.filter((c) => c.category === 'security').length }
+    { key: 'security', label: '安全防护', count: all.filter((c) => c.category === 'security').length },
+    { key: 'ops', label: '测评与调优', count: all.filter((c) => c.category === 'ops').length }
   ]
 })
 
@@ -550,6 +600,57 @@ async function uninstallFail2ban() {
     watchTask(res.task_id)
   } catch (err: any) {
     message.error(err?.message || '卸载 Fail2ban 失败')
+  }
+}
+
+// --- Actions: ECS Server Benchmark (oneclickvirt/ecs) ---
+async function installECS() {
+  try {
+    const res = await apiRequest<{ task_id: string }>('/nodes/local/ecs/install', {
+      method: 'POST',
+      body: JSON.stringify({ mirror: 'auto' })
+    })
+    watchTask(res.task_id)
+  } catch (err: any) {
+    message.error(err?.message || '安装融合怪测评插件失败')
+  }
+}
+
+async function uninstallECS() {
+  try {
+    const res = await apiRequest<{ task_id: string }>('/nodes/local/ecs', {
+      method: 'DELETE'
+    })
+    watchTask(res.task_id)
+  } catch (err: any) {
+    message.error(err?.message || '卸载融合怪测评插件失败')
+  }
+}
+
+// --- Actions: BBR & Kernel Network Optimizer ---
+async function installNetOpt() {
+  try {
+    await apiRequest('/nodes/local/netopt/install', {
+      method: 'POST',
+      body: JSON.stringify({})
+    })
+    message.success('已启用 BBR 与内核网络调优插件并备份当前内核初始快照')
+    await loadAllCatalog()
+    emit('plugins-changed')
+    emit('open-module', 'netopt')
+  } catch (err: any) {
+    message.error(err?.message || '启用网络调优插件失败')
+  }
+}
+
+async function uninstallNetOpt() {
+  try {
+    await apiRequest('/nodes/local/netopt', { method: 'DELETE' })
+    message.success('已卸载网络调优插件并还原系统初始默认参数')
+    await loadAllCatalog()
+    emit('plugins-changed')
+  } catch (err: any) {
+    message.error(err?.message || '卸载网络调优插件失败')
   }
 }
 
@@ -910,8 +1011,11 @@ onUnmounted(() => {
 
               <div>
                 <n-tag v-if="!card.supported" size="small" type="error" :bordered="false">本系统不支持</n-tag>
-                <n-tag v-else-if="card.installed && card.kind === 'runtime'" size="small" type="success" :bordered="false">
-                  ● 已就绪
+                <n-tag v-else-if="card.installed && card.kind === 'ecs' && card.running" size="small" type="info" :bordered="false">
+                  ● 测评中
+                </n-tag>
+                <n-tag v-else-if="card.installed && (card.kind === 'runtime' || card.kind === 'ecs' || card.kind === 'netopt')" size="small" type="success" :bordered="false">
+                  {{ card.kind === 'netopt' && card.running ? '● BBR 运行中' : '● 已就绪' }}
                 </n-tag>
                 <n-tag v-else-if="card.installed && card.running" size="small" type="success" :bordered="false">
                   ● 运行中
@@ -1041,6 +1145,55 @@ onUnmounted(() => {
                         <n-button size="small" type="error" quaternary>卸载</n-button>
                       </template>
                       确认停止并卸载 Fail2ban 防暴力破解插件吗？
+                    </n-popconfirm>
+                  </n-space>
+                </template>
+              </template>
+
+              <!-- 4.5 ECS Benchmark -->
+              <template v-else-if="card.kind === 'ecs'">
+                <template v-if="!card.installed">
+                  <n-space :size="6" wrap>
+                    <n-button size="small" type="primary" :disabled="!card.supported" @click="installECS">
+                      一键安装
+                    </n-button>
+                    <n-button size="small" secondary @click="emit('open-module', 'ecs')">
+                      解读外部报告
+                    </n-button>
+                  </n-space>
+                </template>
+                <template v-else>
+                  <n-space :size="6" wrap>
+                    <n-button size="small" type="primary" secondary @click="emit('open-module', 'ecs')">
+                      进入测评与解读
+                    </n-button>
+                    <n-popconfirm @positive-click="uninstallECS">
+                      <template #trigger>
+                        <n-button size="small" type="error" quaternary>卸载</n-button>
+                      </template>
+                      确认卸载融合怪主机综合测评引擎吗？（已归档的测评解读报告将保留）
+                    </n-popconfirm>
+                  </n-space>
+                </template>
+              </template>
+
+              <!-- 4.6 BBR & Kernel Network Optimizer -->
+              <template v-else-if="card.kind === 'netopt'">
+                <template v-if="!card.installed">
+                  <n-button size="small" type="primary" :disabled="!card.supported" @click="installNetOpt">
+                    一键启用并调优
+                  </n-button>
+                </template>
+                <template v-else>
+                  <n-space :size="6" wrap>
+                    <n-button size="small" type="primary" secondary @click="emit('open-module', 'netopt')">
+                      进入网络调优
+                    </n-button>
+                    <n-popconfirm @positive-click="uninstallNetOpt">
+                      <template #trigger>
+                        <n-button size="small" type="error" quaternary>卸载并还原</n-button>
+                      </template>
+                      确认卸载网络调优插件并将内核网络参数恢复为调优前初始基线吗？
                     </n-popconfirm>
                   </n-space>
                 </template>

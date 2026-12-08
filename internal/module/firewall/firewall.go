@@ -49,8 +49,9 @@ func (m *Module) Start(ctx context.Context) error           { return nil }
 func (m *Module) Stop(ctx context.Context) error            { return nil }
 
 func (m *Module) Register(mux *http.ServeMux) {
-	// Firewall status, backend install/switch/disable & rules
+	// Firewall status, raw ruleset inspection, backend install/switch/disable & rules
 	mux.HandleFunc("GET /api/v1/nodes/{node}/firewall", m.handleGetFirewall)
+	mux.HandleFunc("GET /api/v1/nodes/{node}/firewall/raw", m.handleGetRawFirewall)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/firewall/activate", m.handleActivateFirewall)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/firewall/disable", m.handleDisableFirewall)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/firewall/rules", m.handleCreateRule)
@@ -80,8 +81,13 @@ func (m *Module) handleGetFirewall(w http.ResponseWriter, r *http.Request) {
 	backendName := m.plat.Firewall().Name()
 	sshPorts := detectSSHPorts()
 
+	var syncWarning, inputPolicy string
 	if info.OS == "linux" && os.Geteuid() == 0 && backendName != "" && backendName != "none" {
-		m.syncLiveOSRules(r.Context(), backendName, sshPorts)
+		pol, syncErr := m.syncLiveOSRules(r.Context(), backendName, sshPorts)
+		inputPolicy = pol
+		if syncErr != nil {
+			syncWarning = syncErr.Error()
+		}
 	}
 
 	rules, err := m.store.ListFirewallRules(r.Context())
@@ -94,6 +100,8 @@ func (m *Module) handleGetFirewall(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"backend":       backendName,
+		"input_policy":  inputPolicy,
+		"sync_warning":  syncWarning,
 		"os":            info.OS,
 		"distro_family": info.Family,
 		"node_role":     m.cfg.Node.Role,
@@ -101,6 +109,29 @@ func (m *Module) handleGetFirewall(w http.ResponseWriter, r *http.Request) {
 		"ssh_ports":     sshPorts,
 		"candidates":    fw.ListCandidates(info),
 		"rules":         rules,
+	})
+}
+
+func (m *Module) handleGetRawFirewall(w http.ResponseWriter, r *http.Request) {
+	info := m.plat.Info()
+	backendName := m.plat.Firewall().Name()
+	if info.OS != "linux" || backendName == "" || backendName == "none" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"backend":      backendName,
+			"input_policy": "",
+			"raw":          "",
+		})
+		return
+	}
+	raw, policy, err := fw.ReadRawRuleset(r.Context(), backendName, nil)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "FW_RAW_READ_FAILED", err.Error(), nil)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"backend":      backendName,
+		"input_policy": policy,
+		"raw":          raw,
 	})
 }
 
@@ -596,14 +627,14 @@ func hasAllowRuleForTCPPort(rules []store.FirewallRule, port int) bool {
 
 // syncLiveOSRules discovers pre-existing or out-of-band CLI rules from the active OS firewall,
 // imports any uncovered rules into SQLite, and prunes stale rows that were removed out-of-band via CLI.
-func (m *Module) syncLiveOSRules(ctx context.Context, backendName string, sshPorts []int) {
-	discovered, err := fw.DiscoverLiveRules(ctx, backendName, nil)
+func (m *Module) syncLiveOSRules(ctx context.Context, backendName string, sshPorts []int) (string, error) {
+	discovered, inputPolicy, err := fw.DiscoverLiveRulesWithPolicy(ctx, backendName, nil)
 	if err != nil {
-		return
+		return inputPolicy, err
 	}
 	existing, err := m.store.ListFirewallRules(ctx)
 	if err != nil {
-		return
+		return inputPolicy, err
 	}
 
 	makeKey := func(ruleType, action, singleProto, portRange, sourceIP string) string {
@@ -737,6 +768,7 @@ func (m *Module) syncLiveOSRules(ctx context.Context, backendName string, sshPor
 			}
 		}
 	}
+	return inputPolicy, nil
 }
 
 // detectSSHPorts inspects sshd_config (+ sshd_config.d) and live sshd listening sockets, falling back to 22.

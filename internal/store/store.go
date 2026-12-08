@@ -308,6 +308,21 @@ func (s *Store) reconcilePreReleaseSchema() error {
 		updated_at   TEXT NOT NULL
 	)`)
 
+	_, _ = s.db.Exec(`CREATE TABLE IF NOT EXISTS ecs_reports (
+		id            INTEGER PRIMARY KEY AUTOINCREMENT,
+		preset        TEXT NOT NULL DEFAULT 'quick',
+		options_json  TEXT NOT NULL DEFAULT '{}',
+		duration_sec  INTEGER NOT NULL DEFAULT 0,
+		overall_score INTEGER NOT NULL DEFAULT 0,
+		grade         TEXT NOT NULL DEFAULT 'B',
+		headline      TEXT NOT NULL DEFAULT '',
+		analysis_json TEXT NOT NULL DEFAULT '{}',
+		raw_output    TEXT NOT NULL DEFAULT '',
+		share_url     TEXT NOT NULL DEFAULT '',
+		created_at    TEXT NOT NULL
+	)`)
+	_, _ = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_ecs_reports_created ON ecs_reports(created_at DESC)`)
+
 	rows, err := s.db.Query("PRAGMA table_info(sites)")
 	if err != nil {
 		return nil

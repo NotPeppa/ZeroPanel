@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -818,6 +819,7 @@ func (a *Actions) NodeJoinWithOptions(ctx context.Context, opts NodeJoinOptions)
 	}
 
 	if isRoot && a.Platform.Service().Name() != "none" {
+		tryEnableSystemNTP(ctx)
 		fmt.Fprintf(a.Out, "==> [3/3] 正在注册并启动 %s 受控守护服务 (反向隧道模式，不监听公网端口)...\n", a.Platform.Service().Name())
 		exe, exeErr := os.Executable()
 		if exeErr != nil || exe == "" {
@@ -891,4 +893,15 @@ func checkPortAvailable(host string, port int) error {
 		return err
 	}
 	return ln.Close()
+}
+
+// tryEnableSystemNTP best-effort enables OS NTP synchronization on systemd hosts when timedatectl is present.
+func tryEnableSystemNTP(parentCtx context.Context) {
+	bin, err := osexec.LookPath("timedatectl")
+	if err != nil || bin == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
+	defer cancel()
+	_ = osexec.CommandContext(ctx, bin, "set-ntp", "true").Run()
 }

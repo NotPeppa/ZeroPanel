@@ -8,13 +8,17 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
 	"github.com/shirou/gopsutil/v4/disk"
+	"github.com/shirou/gopsutil/v4/host"
 	"github.com/shirou/gopsutil/v4/load"
 	"github.com/shirou/gopsutil/v4/mem"
+	gnet "github.com/shirou/gopsutil/v4/net"
 
 	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/lifecycle"
@@ -40,10 +44,18 @@ type NodeView struct {
 	Address         string     `json:"address"`
 	LastSeenAt      *time.Time `json:"last_seen_at,omitempty"`
 	MetricsReady     bool                         `json:"metrics_ready"`
+	CPUCores         int                          `json:"cpu_cores,omitempty"`
 	CPUPercent       float64                      `json:"cpu_percent"`
+	MemTotal         uint64                       `json:"mem_total,omitempty"`
+	MemUsed          uint64                       `json:"mem_used,omitempty"`
 	MemPercent       float64                      `json:"mem_percent"`
+	DiskTotal        uint64                       `json:"disk_total,omitempty"`
+	DiskUsed         uint64                       `json:"disk_used,omitempty"`
 	DiskPercent      float64                      `json:"disk_percent"`
 	Load1            float64                      `json:"load1"`
+	NetRxBps         uint64                       `json:"net_rx_bps"`
+	NetTxBps         uint64                       `json:"net_tx_bps"`
+	UptimeSec        uint64                       `json:"uptime_sec,omitempty"`
 	HasAlertOverride bool                         `json:"has_alert_override"`
 	AlertOverride    *notify.NodeResourceOverride `json:"alert_override,omitempty"`
 }
@@ -197,10 +209,18 @@ func (s *CoreServer) handleListNodes(w http.ResponseWriter, r *http.Request) {
 		Address:         s.resolveLocalNodeAddress(r, cfgSnap),
 		LastSeenAt:      &now,
 		MetricsReady:    localTel.Sampled,
+		CPUCores:        localTel.CPUCores,
 		CPUPercent:      localTel.CPUPercent,
+		MemTotal:        localTel.MemTotal,
+		MemUsed:         localTel.MemUsed,
 		MemPercent:      localTel.MemPercent,
+		DiskTotal:       localTel.DiskTotal,
+		DiskUsed:        localTel.DiskUsed,
 		DiskPercent:     localTel.DiskPercent,
 		Load1:           localTel.Load1,
+		NetRxBps:        localTel.NetRxBps,
+		NetTxBps:        localTel.NetTxBps,
+		UptimeSec:       localTel.UptimeSec,
 	}
 	if ov, ok := pol.NodeOverrides["local"]; ok {
 		ovCopy := ov
@@ -237,10 +257,18 @@ func (s *CoreServer) handleListNodes(w http.ResponseWriter, r *http.Request) {
 				s.nodesMu.RUnlock()
 				if ok && tel.Sampled {
 					nv.MetricsReady = true
+					nv.CPUCores = tel.CPUCores
 					nv.CPUPercent = tel.CPUPercent
+					nv.MemTotal = tel.MemTotal
+					nv.MemUsed = tel.MemUsed
 					nv.MemPercent = tel.MemPercent
+					nv.DiskTotal = tel.DiskTotal
+					nv.DiskUsed = tel.DiskUsed
 					nv.DiskPercent = tel.DiskPercent
 					nv.Load1 = tel.Load1
+					nv.NetRxBps = tel.NetRxBps
+					nv.NetTxBps = tel.NetTxBps
+					nv.UptimeSec = tel.UptimeSec
 				}
 			}
 			out = append(out, nv)
@@ -586,6 +614,13 @@ func (s *CoreServer) handleInternalAuthorizeNode(w http.ResponseWriter, r *http.
 		WriteError(w, http.StatusUnauthorized, "TUNNEL_AUTH_FAILED", err.Error(), nil)
 		return
 	}
+	if !s.consumeTunnelNonce(req.NodeID, req.Proof, time.Now().Unix()) {
+		if s.opts.Logger != nil {
+			s.opts.Logger.Warn("rejected replayed agent tunnel handshake nonce", "node", req.NodeID, "ip", req.RemoteAddr)
+		}
+		WriteError(w, http.StatusUnauthorized, "TUNNEL_REPLAY_DETECTED", "tunnel handshake proof replayed", nil)
+		return
+	}
 
 	rec, err := s.opts.Store.GetNode(r.Context(), req.NodeID)
 	if err != nil || rec.Revoked {
@@ -600,6 +635,29 @@ func (s *CoreServer) handleInternalAuthorizeNode(w http.ResponseWriter, r *http.
 	s.setNodeOnline(req.NodeID, true)
 	_ = s.opts.Store.TouchNodeSeen(r.Context(), req.NodeID, req.RemoteAddr, req.AgentVersion)
 	WriteJSON(w, http.StatusOK, map[string]any{"authorized": true})
+}
+
+func (s *CoreServer) consumeTunnelNonce(nodeID, proof string, nowUnix int64) bool {
+	parts := strings.Split(proof, ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return false
+	}
+	key := nodeID + ":" + parts[1]
+	s.tunnelNonceMu.Lock()
+	defer s.tunnelNonceMu.Unlock()
+
+	if len(s.tunnelNonces) > 4096 {
+		for k, exp := range s.tunnelNonces {
+			if nowUnix > exp {
+				delete(s.tunnelNonces, k)
+			}
+		}
+	}
+	if exp, exists := s.tunnelNonces[key]; exists && nowUnix <= exp {
+		return false
+	}
+	s.tunnelNonces[key] = nowUnix + 180
+	return true
 }
 
 func (s *CoreServer) handleInternalHeartbeatNode(w http.ResponseWriter, r *http.Request) {
@@ -622,7 +680,7 @@ func (s *CoreServer) handleInternalHeartbeatNode(w http.ResponseWriter, r *http.
 			s.nodeTelemetry[req.NodeID] = *req.Telemetry
 			s.nodesMu.Unlock()
 
-			if s.notify != nil {
+			if s.notify != nil && !req.SkipAlertEval {
 				dispHost := rec.Name
 				if dispHost == "" {
 					dispHost = req.Telemetry.Hostname
@@ -631,7 +689,7 @@ func (s *CoreServer) handleInternalHeartbeatNode(w http.ResponseWriter, r *http.
 				nodeIDCopy := req.NodeID
 				go func() {
 					bgCtx := context.Background()
-					s.notify.EvaluateResourceSample(bgCtx, nodeIDCopy, dispHost, telCopy.CPUPercent, telCopy.MemPercent, telCopy.DiskPercent)
+					s.notify.EvaluateResourceSampleWithNet(bgCtx, nodeIDCopy, dispHost, telCopy.CPUPercent, telCopy.MemPercent, telCopy.DiskPercent, telCopy.NetRxBps, telCopy.NetTxBps)
 					if len(telCopy.ExpiringCerts) > 0 {
 						remCerts := make([]notify.RemoteCertInfo, 0, len(telCopy.ExpiringCerts))
 						for _, ec := range telCopy.ExpiringCerts {
@@ -653,7 +711,7 @@ func (s *CoreServer) handleInternalHeartbeatNode(w http.ResponseWriter, r *http.
 		s.nodesMu.Unlock()
 	}
 
-	if s.notify != nil {
+	if s.notify != nil && !req.SkipAlertEval {
 		recCopy := *rec
 		onlineCopy := req.Online
 		go func() {
@@ -670,21 +728,70 @@ func (s *CoreServer) handleInternalAgentTelemetry(w http.ResponseWriter, r *http
 	WriteJSON(w, http.StatusOK, snap)
 }
 
+var agentNetSampleState struct {
+	mu       sync.Mutex
+	lastRx   uint64
+	lastTx   uint64
+	lastAt   time.Time
+	lastRxBp uint64
+	lastTxBp uint64
+}
+
+func sampleAgentNetRates(ctx context.Context) (rxBps, txBps uint64) {
+	counters, err := gnet.IOCountersWithContext(ctx, false)
+	if err != nil || len(counters) == 0 {
+		return 0, 0
+	}
+	now := time.Now()
+	rx := counters[0].BytesRecv
+	tx := counters[0].BytesSent
+
+	agentNetSampleState.mu.Lock()
+	defer agentNetSampleState.mu.Unlock()
+	if !agentNetSampleState.lastAt.IsZero() {
+		elapsed := now.Sub(agentNetSampleState.lastAt).Seconds()
+		if elapsed < 0.5 {
+			return agentNetSampleState.lastRxBp, agentNetSampleState.lastTxBp
+		}
+		if rx >= agentNetSampleState.lastRx {
+			rxBps = uint64(float64(rx-agentNetSampleState.lastRx) / elapsed)
+		}
+		if tx >= agentNetSampleState.lastTx {
+			txBps = uint64(float64(tx-agentNetSampleState.lastTx) / elapsed)
+		}
+		agentNetSampleState.lastRxBp = rxBps
+		agentNetSampleState.lastTxBp = txBps
+	}
+	agentNetSampleState.lastRx = rx
+	agentNetSampleState.lastTx = tx
+	agentNetSampleState.lastAt = now
+	return rxBps, txBps
+}
+
 func sampleQuickNodeTelemetry(ctx context.Context, st *store.Store) node.AgentTelemetrySnapshot {
-	host, _ := os.Hostname()
+	hostname, _ := os.Hostname()
 	var cpuPct, memPct, diskPct, load1 float64
+	var memTotal, memUsed, diskTotal, diskUsed, uptimeSec uint64
 	if pcts, err := cpu.PercentWithContext(ctx, 0, false); err == nil && len(pcts) > 0 {
 		cpuPct = pcts[0]
 	}
 	if vm, err := mem.VirtualMemoryWithContext(ctx); err == nil && vm != nil {
+		memTotal = vm.Total
+		memUsed = vm.Used
 		memPct = vm.UsedPercent
 	}
 	if du, err := disk.UsageWithContext(ctx, "/"); err == nil && du != nil {
+		diskTotal = du.Total
+		diskUsed = du.Used
 		diskPct = du.UsedPercent
 	}
 	if avg, err := load.AvgWithContext(ctx); err == nil && avg != nil {
 		load1 = avg.Load1
 	}
+	if up, err := host.UptimeWithContext(ctx); err == nil {
+		uptimeSec = up
+	}
+	netRxBps, netTxBps := sampleAgentNetRates(ctx)
 
 	var expCerts []node.ExpiringCertBrief
 	if st != nil {
@@ -704,11 +811,19 @@ func sampleQuickNodeTelemetry(ctx context.Context, st *store.Store) node.AgentTe
 
 	return node.AgentTelemetrySnapshot{
 		Sampled:       true,
-		Hostname:      host,
+		Hostname:      hostname,
+		CPUCores:      runtime.NumCPU(),
 		CPUPercent:    cpuPct,
+		MemTotal:      memTotal,
+		MemUsed:       memUsed,
 		MemPercent:    memPct,
+		DiskTotal:     diskTotal,
+		DiskUsed:      diskUsed,
 		DiskPercent:   diskPct,
 		Load1:         load1,
+		NetRxBps:      netRxBps,
+		NetTxBps:      netTxBps,
+		UptimeSec:     uptimeSec,
 		ExpiringCerts: expCerts,
 	}
 }

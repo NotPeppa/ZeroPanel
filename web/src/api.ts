@@ -253,6 +253,8 @@ export interface FirewallCandidateItem {
 
 export interface FirewallStateResponse {
   backend: string
+  input_policy?: string
+  sync_warning?: string
   os: string
   distro_family: string
   node_role: string
@@ -260,6 +262,12 @@ export interface FirewallStateResponse {
   ssh_ports: number[]
   candidates: FirewallCandidateItem[]
   rules: FirewallRuleItem[]
+}
+
+export interface FirewallRawResponse {
+  backend: string
+  input_policy: string
+  raw: string
 }
 
 export interface PluginSummaryResponse {
@@ -273,6 +281,8 @@ export interface PluginSummaryResponse {
   docker_installed: boolean
   fail2ban_installed: boolean
   ftp_installed?: boolean
+  ecs_installed?: boolean
+  netopt_installed?: boolean
 }
 
 export interface FTPServerConfig {
@@ -302,6 +312,268 @@ export interface FTPStatusResponse {
   config_path: string
   config: FTPServerConfig
   users: FTPUserItem[]
+}
+
+export interface ECSRunOptions {
+  preset: 'quick' | 'full' | 'network' | 'hardware' | 'custom' | 'import'
+  basic: boolean
+  cpu: boolean
+  cpu_method: 'sysbench' | 'geekbench'
+  cpu_thread: 'multi' | 'single'
+  memory: boolean
+  memory_method: 'stream' | 'sysbench' | 'dd'
+  disk: boolean
+  disk_method: 'fio' | 'dd'
+  disk_path?: string
+  ut: boolean
+  ip_version: 'auto' | 'ipv4' | 'ipv6'
+  security: boolean
+  email: boolean
+  backtrace: boolean
+  nt3: boolean
+  nt3_location: 'GZ' | 'SH' | 'BJ' | 'CD' | 'ALL'
+  nt3_type: 'ipv4' | 'ipv6' | 'both'
+  speed: boolean
+  sp_num: number
+  ping: boolean
+  upload: boolean
+}
+
+export interface ECSReportSection {
+  id: string
+  category: string
+  title: string
+  content: string
+}
+
+export interface ECSDimensionScore {
+  key: string
+  label: string
+  score: number
+  tier: string
+  summary: string
+}
+
+export interface ECSHardwareInsight {
+  cpu_model: string
+  cpu_cores: string
+  cpu_freq: string
+  cpu_cache: string
+  aes_ni: string
+  vmx: string
+  virtualization: string
+  memory: string
+  swap: string
+  disk: string
+  os: string
+  kernel: string
+  tcp_cc: string
+  nat_type: string
+  asn: string
+  location: string
+  single_score: number
+  multi_score: number
+  bench_method: string
+  mem_read_mbs: number
+  mem_write_mbs: number
+  cpu_tier: string
+  verdict: string
+}
+
+export interface ECSDiskBlockMetric {
+  block_size: string
+  read_mbs: number
+  write_mbs: number
+  total_mbs: number
+  total_iops: number
+  raw_line: string
+}
+
+export interface ECSStorageInsight {
+  tested: boolean
+  disk_tier: string
+  rand_4k_mbs: number
+  rand_4k_iops: number
+  seq_peak_mbs: number
+  dd_summary?: string
+  metrics: ECSDiskBlockMetric[]
+  verdict: string
+}
+
+export interface ECSUnlockServiceItem {
+  name: string
+  status: 'unlocked' | 'partial' | 'blocked' | 'unknown'
+  native: boolean
+  region: string
+  detail: string
+}
+
+export interface ECSUnlockInsight {
+  tested: boolean
+  unlocked_count: number
+  partial_count: number
+  blocked_count: number
+  items: ECSUnlockServiceItem[]
+  verdict: string
+}
+
+export interface ECSSecurityInsight {
+  tested: boolean
+  ip_type: string
+  fraud_score?: number
+  abuse_score?: number
+  bot_traffic_pct?: number
+  risk_level: string
+  blacklist_clean?: boolean
+  google_ok?: boolean
+  port25_open?: boolean
+  port25_summary: string
+  findings?: string[]
+  verdict: string
+}
+
+export interface ECSCarrierRouteItem {
+  carrier: string
+  line: string
+  tier: 'premium' | 'standard' | 'detour'
+  detail: string
+}
+
+export interface ECSSpeedNodeItem {
+  node: string
+  upload: string
+  download: string
+  latency: string
+  up_mbps: number
+  down_mbps: number
+  latency_ms: number
+}
+
+export interface ECSNetworkInsight {
+  tested: boolean
+  route_tier: string
+  upstream_transit?: string
+  china_latency_ms?: number
+  china_up_peak_mbps?: number
+  china_ping_loss_pct?: number
+  carriers?: ECSCarrierRouteItem[]
+  peak_up_mbps: number
+  peak_down_mbps: number
+  best_latency_ms: number
+  speed_nodes?: ECSSpeedNodeItem[]
+  verdict: string
+}
+
+export interface ECSReportAnalysis {
+  overall_score: number
+  grade: 'S' | 'A' | 'B' | 'C' | string
+  headline: string
+  elapsed_sec?: number
+  share_url: string
+  suitable_scenarios: string[]
+  highlights: string[]
+  warnings?: string[]
+  recommendations: string[]
+  dimensions: ECSDimensionScore[]
+  hardware: ECSHardwareInsight
+  storage: ECSStorageInsight
+  unlock: ECSUnlockInsight
+  security: ECSSecurityInsight
+  network: ECSNetworkInsight
+  sections: ECSReportSection[]
+}
+
+export interface ECSReportBrief {
+  id: number
+  preset: string
+  options_json: string
+  duration_sec: number
+  overall_score: number
+  grade: string
+  headline: string
+  share_url: string
+  created_at: string
+}
+
+export interface ECSFullReport extends ECSReportBrief {
+  options: ECSRunOptions
+  analysis: ECSReportAnalysis
+  raw_output: string
+}
+
+export interface ECSStatusResponse {
+  installed: boolean
+  version: string
+  bin_path: string
+  arch_target: string
+  supported: boolean
+  running: boolean
+  active_task_id: string
+  reports: ECSReportBrief[]
+  latest_report?: ECSFullReport | null
+}
+
+export interface NetOptApplyOptions {
+  profile: 'bbr_standard' | 'cross_border' | 'high_concurrency' | 'custom' | string
+  congestion_control: string
+  qdisc: string
+  max_buffer_mb: number
+  fastopen: number
+  enable_conntrack: boolean
+  enable_limits: boolean
+  custom_overrides?: Record<string, string>
+}
+
+export interface NetOptSysctlItem {
+  key: string
+  group: string
+  label: string
+  description: string
+  current_val: string
+  target_val: string
+  baseline_val?: string
+  supported: boolean
+  in_sync: boolean
+}
+
+export interface NetOptApplyItemResult {
+  key: string
+  value: string
+  status: 'applied' | 'skipped'
+  message?: string
+}
+
+export interface NetOptSockStat {
+  available: boolean
+  tcp_inuse: number
+  tcp_orphan: number
+  tcp_tw: number
+  tcp_alloc: number
+  tcp_mem_mb: number
+}
+
+export interface NetOptStatusResponse {
+  installed: boolean
+  supported: boolean
+  os: string
+  kernel_version: string
+  kernel_bbr_ready: boolean
+  virtualization: string
+  mem_total_bytes: number
+  mem_tier: 'low' | 'medium' | 'high' | string
+  auto_buffer_mb: number
+  available_cc: string[]
+  available_qdiscs: string[]
+  current_cc: string
+  current_qdisc: string
+  bbr_active: boolean
+  config_persisted: boolean
+  config_path: string
+  active_profile: string
+  has_baseline: boolean
+  options: NetOptApplyOptions
+  items: NetOptSysctlItem[]
+  sockstat: NetOptSockStat
 }
 
 export interface Fail2banJailConfig {
@@ -827,6 +1099,13 @@ export interface NodeResourceOverride {
   mem_sustain_minutes: number
   disk_enabled: boolean
   disk_threshold: number
+  net_unit?: 'mbps' | 'mbs'
+  net_tx_enabled?: boolean
+  net_tx_threshold?: number
+  net_tx_sustain_minutes?: number
+  net_rx_enabled?: boolean
+  net_rx_threshold?: number
+  net_rx_sustain_minutes?: number
 }
 
 export interface ClusterNodeItem {
@@ -842,10 +1121,18 @@ export interface ClusterNodeItem {
   address: string
   last_seen_at?: string
   metrics_ready?: boolean
+  cpu_cores?: number
   cpu_percent?: number
+  mem_total?: number
+  mem_used?: number
   mem_percent?: number
+  disk_total?: number
+  disk_used?: number
   disk_percent?: number
   load1?: number
+  net_rx_bps?: number
+  net_tx_bps?: number
+  uptime_sec?: number
   has_alert_override?: boolean
   alert_override?: NodeResourceOverride
 }
@@ -1057,6 +1344,13 @@ export interface AlertPolicy {
   mem_sustain_minutes: number
   disk_enabled: boolean
   disk_threshold: number
+  net_unit?: 'mbps' | 'mbs'
+  net_tx_enabled?: boolean
+  net_tx_threshold?: number
+  net_tx_sustain_minutes?: number
+  net_rx_enabled?: boolean
+  net_rx_threshold?: number
+  net_rx_sustain_minutes?: number
   node_overrides?: Record<string, NodeResourceOverride>
   cert_expiry_enabled: boolean
   cert_expiry_days: number

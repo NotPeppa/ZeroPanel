@@ -23,6 +23,7 @@ import {
   type FirewallRuleItem,
   type FirewallCandidateItem,
   type FirewallStateResponse,
+  type FirewallRawResponse,
   type SELinuxStatus,
   type RepoCatalogItem
 } from '../api'
@@ -33,6 +34,8 @@ const message = useMessage()
 
 // Firewall state
 const fwBackend = ref('none')
+const inputPolicy = ref('')
+const syncWarning = ref('')
 const hostOS = ref('linux')
 const distroFamily = ref('')
 const nodeRole = ref('standalone')
@@ -41,6 +44,11 @@ const sshPorts = ref<number[]>([22])
 const candidates = ref<FirewallCandidateItem[]>([])
 const rules = ref<FirewallRuleItem[]>([])
 const loadingFW = ref(false)
+
+// Raw kernel ruleset viewer modal
+const showRawModal = ref(false)
+const loadingRaw = ref(false)
+const rawRuleset = ref('')
 
 // Selectable Firewall Backend Install / Switch Modal
 const showBackendModal = ref(false)
@@ -193,6 +201,8 @@ async function loadFirewall(notifySynced = false) {
   try {
     const res = await apiRequest<FirewallStateResponse>('/nodes/local/firewall')
     fwBackend.value = res.backend || 'none'
+    inputPolicy.value = res.input_policy || ''
+    syncWarning.value = res.sync_warning || ''
     hostOS.value = res.os || 'linux'
     distroFamily.value = res.distro_family || ''
     nodeRole.value = res.node_role || 'standalone'
@@ -207,6 +217,23 @@ async function loadFirewall(notifySynced = false) {
     message.error(err?.message || '加载防火墙状态失败')
   } finally {
     loadingFW.value = false
+  }
+}
+
+async function openRawRulesetModal() {
+  showRawModal.value = true
+  loadingRaw.value = true
+  try {
+    const res = await apiRequest<FirewallRawResponse>('/nodes/local/firewall/raw')
+    rawRuleset.value = res.raw || '（当前无可展示的底层规则集输出）'
+    if (res.input_policy) {
+      inputPolicy.value = res.input_policy
+    }
+  } catch (err: any) {
+    rawRuleset.value = ''
+    message.error(err?.message || '读取底层规则集失败')
+  } finally {
+    loadingRaw.value = false
   }
 }
 
@@ -382,6 +409,14 @@ onMounted(() => {
         >
           {{ fwBackend !== 'none' ? `● 防火墙运行中: ${fwBackend}` : '○ 防火墙未启用' }}
         </n-tag>
+        <n-tag
+          v-if="fwBackend !== 'none' && inputPolicy"
+          size="small"
+          :type="inputPolicy === 'drop' ? 'info' : 'default'"
+          :bordered="false"
+        >
+          {{ inputPolicy === 'drop' ? '入站默认: DROP (白名单)' : '入站默认: ACCEPT' }}
+        </n-tag>
         <n-tag v-if="selinux.applicable" size="small" :bordered="false" :type="selinux.enforcing ? 'success' : 'warning'">
           SELinux: {{ selinux.mode }}
         </n-tag>
@@ -431,6 +466,10 @@ onMounted(() => {
             内置防误锁保护：自动禁止封禁当前面板端口（<code>{{ panelPort }}/tcp</code>）、全局 SSH 端口（<code>{{ sshPorts.join(', ') }}/tcp</code>）与当前浏览器客户端出口 IP。
           </n-alert>
 
+          <n-alert v-if="syncWarning" type="warning" title="底层防火墙规则同步提示" style="margin-bottom: 14px">
+            {{ syncWarning }}
+          </n-alert>
+
           <div class="zp-toolbar" style="margin-bottom: 14px">
             <n-space align="center" wrap>
               <n-select
@@ -469,10 +508,21 @@ onMounted(() => {
               <n-button size="small" type="primary" :loading="addingRule" @click="addRule">+ 添加规则</n-button>
             </n-space>
 
-            <n-button size="small" secondary :loading="loadingFW" @click="loadFirewall(true)">
-              <template #icon><ZpIcon name="refresh" :size="14" /></template>
-              同步系统规则
-            </n-button>
+            <n-space :size="8" align="center">
+              <n-button
+                v-if="hostOS === 'linux' && fwBackend !== 'none'"
+                size="small"
+                quaternary
+                :loading="loadingRaw"
+                @click="openRawRulesetModal"
+              >
+                底层规则集
+              </n-button>
+              <n-button size="small" secondary :loading="loadingFW" @click="loadFirewall(true)">
+                <template #icon><ZpIcon name="refresh" :size="14" /></template>
+                同步系统规则
+              </n-button>
+            </n-space>
           </div>
 
           <n-data-table :columns="fwColumns" :data="rules" :loading="loadingFW" :bordered="false" size="small" />
@@ -579,6 +629,27 @@ onMounted(() => {
             }}
           </n-button>
         </n-space>
+      </n-space>
+    </n-modal>
+
+    <!-- Live Raw Kernel Ruleset Viewer Modal -->
+    <n-modal
+      v-model:show="showRawModal"
+      preset="card"
+      :title="`当前底层内核规则集 (${fwBackend})`"
+      style="max-width: 780px"
+    >
+      <n-space vertical :size="12">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+          <span style="font-size: 12.5px; color: var(--zp-text-secondary)">
+            展示内核实时生效的原始规则集输出（自动跳过环回 <code>lo</code>、基础连接状态跟踪与容器 <code>forward/nat</code> 转发链，仅将入站端口与源 IP 规则同步至面板表格）。
+          </span>
+          <n-button size="tiny" secondary :loading="loadingRaw" @click="openRawRulesetModal">刷新原文</n-button>
+        </div>
+        <pre
+          class="zp-log-viewer"
+          style="max-height: 460px; margin: 0; white-space: pre; overflow: auto"
+        >{{ loadingRaw ? '正在读取底层规则集...' : rawRuleset }}</pre>
       </n-space>
     </n-modal>
   </div>

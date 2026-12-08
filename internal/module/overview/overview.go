@@ -32,10 +32,17 @@ type Module struct {
 	startedAt time.Time
 	gwPIDFunc func() int
 
-	netMu    sync.Mutex
-	lastRx   uint64
-	lastTx   uint64
-	lastTime time.Time
+	netMu      sync.Mutex
+	lastRx     uint64
+	lastTx     uint64
+	lastTime   time.Time
+	lastRxRate uint64
+	lastTxRate uint64
+
+	minNetMu    sync.Mutex
+	minLastRx   uint64
+	minLastTx   uint64
+	minLastTime time.Time
 
 	subMu       sync.Mutex
 	subscribers map[chan OverviewResponse]struct{}
@@ -273,14 +280,17 @@ func (m *Module) sampleNetRates(ctx context.Context) (rxBps, txBps uint64) {
 	defer m.netMu.Unlock()
 	if !m.lastTime.IsZero() {
 		elapsed := now.Sub(m.lastTime).Seconds()
-		if elapsed >= 0.2 {
-			if rx >= m.lastRx {
-				rxBps = uint64(float64(rx-m.lastRx) / elapsed)
-			}
-			if tx >= m.lastTx {
-				txBps = uint64(float64(tx-m.lastTx) / elapsed)
-			}
+		if elapsed < 0.2 {
+			return m.lastRxRate, m.lastTxRate
 		}
+		if rx >= m.lastRx {
+			rxBps = uint64(float64(rx-m.lastRx) / elapsed)
+		}
+		if tx >= m.lastTx {
+			txBps = uint64(float64(tx-m.lastTx) / elapsed)
+		}
+		m.lastRxRate = rxBps
+		m.lastTxRate = txBps
 	}
 	m.lastRx = rx
 	m.lastTx = tx
@@ -288,11 +298,47 @@ func (m *Module) sampleNetRates(ctx context.Context) (rxBps, txBps uint64) {
 	return rxBps, txBps
 }
 
+func (m *Module) sampleMinuteNetRates(ctx context.Context) (rxBps, txBps uint64, ok bool) {
+	counters, err := gnet.IOCountersWithContext(ctx, false)
+	if err != nil || len(counters) == 0 {
+		return 0, 0, false
+	}
+	now := time.Now()
+	rx := counters[0].BytesRecv
+	tx := counters[0].BytesSent
+
+	m.minNetMu.Lock()
+	defer m.minNetMu.Unlock()
+	if !m.minLastTime.IsZero() {
+		elapsed := now.Sub(m.minLastTime).Seconds()
+		if elapsed >= 1.0 {
+			if rx >= m.minLastRx {
+				rxBps = uint64(float64(rx-m.minLastRx) / elapsed)
+			}
+			if tx >= m.minLastTx {
+				txBps = uint64(float64(tx-m.minLastTx) / elapsed)
+			}
+			m.minLastRx = rx
+			m.minLastTx = tx
+			m.minLastTime = now
+			return rxBps, txBps, true
+		}
+	}
+	m.minLastRx = rx
+	m.minLastTx = tx
+	m.minLastTime = now
+	return 0, 0, false
+}
+
 func (m *Module) recordMinuteSample(ctx context.Context) {
 	if m.store == nil {
 		return
 	}
 	snap := m.sampleSnapshot(ctx, "local")
+	if minRx, minTx, ok := m.sampleMinuteNetRates(ctx); ok {
+		snap.NetRxBps = minRx
+		snap.NetTxBps = minTx
+	}
 	ts := (time.Now().Unix() / 60) * 60
 	_ = m.store.InsertMetricAndPrune(ctx, store.MetricPoint{
 		TS:          ts,

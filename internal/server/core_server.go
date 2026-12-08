@@ -69,6 +69,9 @@ type CoreServer struct {
 	localAddrHost string
 	localAddrIP   string
 	localAddrExp  time.Time
+
+	tunnelNonceMu sync.Mutex
+	tunnelNonces  map[string]int64
 }
 
 func NewCoreServer(opts Options) *CoreServer {
@@ -89,6 +92,7 @@ func NewCoreServer(opts Options) *CoreServer {
 		oidc:          auth.NewOIDCManager(opts.Store, sb),
 		onlineNodes:   make(map[string]time.Time),
 		nodeTelemetry: make(map[string]node.AgentTelemetrySnapshot),
+		tunnelNonces:  make(map[string]int64),
 	}
 	s.settings = NewPanelSettingsCoordinator(
 		opts.ConfigPath,

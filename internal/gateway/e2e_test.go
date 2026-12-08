@@ -1833,6 +1833,38 @@ func TestM9MultiServerEnrollYamuxTunnelForwardingWSAndRevoke(t *testing.T) {
 		t.Fatalf("agent %s did not establish online yamux tunnel within timeout", nodeID)
 	}
 
+	// 3b. Verify on-demand `/nodes?refresh=1` populates enriched child-node telemetry for System Overview
+	refResp, refData := doMasterJSON("GET", "/nodes?refresh=1", "", nil)
+	if refResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /nodes?refresh=1 failed: %d (%v)", refResp.StatusCode, refData)
+	}
+	refItems, _ := refData["items"].([]any)
+	foundAgentTel := false
+	for _, raw := range refItems {
+		m := raw.(map[string]any)
+		if m["id"] == nodeID {
+			if m["metrics_ready"] != true {
+				t.Fatalf("expected agent %s metrics_ready=true, got %v", nodeID, m)
+			}
+			cores, _ := m["cpu_cores"].(float64)
+			memTot, _ := m["mem_total"].(float64)
+			diskTot, _ := m["disk_total"].(float64)
+			if cores < 1 || memTot <= 0 || diskTot <= 0 {
+				t.Fatalf("expected agent %s enriched capacity telemetry (cores=%v mem_total=%v disk_total=%v), got %v", nodeID, cores, memTot, diskTot, m)
+			}
+			if _, hasRx := m["net_rx_bps"]; !hasRx {
+				t.Fatalf("expected net_rx_bps field on node view, got %v", m)
+			}
+			if _, hasTx := m["net_tx_bps"]; !hasTx {
+				t.Fatalf("expected net_tx_bps field on node view, got %v", m)
+			}
+			foundAgentTel = true
+		}
+	}
+	if !foundAgentTel {
+		t.Fatalf("expected agent %s in /nodes?refresh=1 response", nodeID)
+	}
+
 	// 4. Transparent HTTP forwarding across yamux tunnel (§15.3):
 	//    Read a file that exists ONLY in `agent.fileRoot` via Master's `/api/v1/nodes/{nodeID}/files/content`!
 	if err := os.WriteFile(filepath.Join(agent.fileRoot, "agent-secret-note.txt"), []byte("HELLO_FROM_REMOTE_AGENT_NODE"), 0o644); err != nil {

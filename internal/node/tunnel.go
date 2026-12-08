@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -46,19 +47,28 @@ type ExpiringCertBrief struct {
 type AgentTelemetrySnapshot struct {
 	Sampled       bool                `json:"sampled"`
 	Hostname      string              `json:"hostname"`
+	CPUCores      int                 `json:"cpu_cores,omitempty"`
 	CPUPercent    float64             `json:"cpu_percent"`
+	MemTotal      uint64              `json:"mem_total,omitempty"`
+	MemUsed       uint64              `json:"mem_used,omitempty"`
 	MemPercent    float64             `json:"mem_percent"`
+	DiskTotal     uint64              `json:"disk_total,omitempty"`
+	DiskUsed      uint64              `json:"disk_used,omitempty"`
 	DiskPercent   float64             `json:"disk_percent"`
 	Load1         float64             `json:"load1"`
+	NetRxBps      uint64              `json:"net_rx_bps"`
+	NetTxBps      uint64              `json:"net_tx_bps"`
+	UptimeSec     uint64              `json:"uptime_sec,omitempty"`
 	ExpiringCerts []ExpiringCertBrief `json:"expiring_certs,omitempty"`
 }
 
 type HeartbeatTunnelRequest struct {
-	NodeID       string                  `json:"node_id"`
-	Online       bool                    `json:"online"`
-	RemoteAddr   string                  `json:"remote_addr"`
-	AgentVersion string                  `json:"agent_version"`
-	Telemetry    *AgentTelemetrySnapshot `json:"telemetry,omitempty"`
+	NodeID        string                  `json:"node_id"`
+	Online        bool                    `json:"online"`
+	RemoteAddr    string                  `json:"remote_addr"`
+	AgentVersion  string                  `json:"agent_version"`
+	Telemetry     *AgentTelemetrySnapshot `json:"telemetry,omitempty"`
+	SkipAlertEval bool                    `json:"skip_alert_eval,omitempty"`
 }
 
 type HeartbeatTunnelResponse struct {
@@ -66,12 +76,15 @@ type HeartbeatTunnelResponse struct {
 }
 
 type activeTunnel struct {
-	nodeID      string
-	remoteAddr  string
-	version     string
-	connectedAt time.Time
-	session     *yamux.Session
-	proxy       *httputil.ReverseProxy
+	nodeID       string
+	remoteAddr   string
+	version      string
+	connectedAt  time.Time
+	session      *yamux.Session
+	proxy        *httputil.ReverseProxy
+	agentHTTP    *http.Client
+	sampleMu     sync.Mutex
+	lastSampleAt time.Time
 }
 
 // TunnelHub runs inside Master Gateway, accepting mTLS/cert-authenticated WebSocket+yamux Agent connections (§15.2 & §15.3).
@@ -220,6 +233,11 @@ func (h *TunnelHub) HandleIncomingWSWithMode(w http.ResponseWriter, r *http.Requ
 		},
 	}
 
+	agentHTTP := &http.Client{
+		Transport: trans,
+		Timeout:   4 * time.Second,
+	}
+
 	entry := &activeTunnel{
 		nodeID:      nodeID,
 		remoteAddr:  remoteIP,
@@ -227,6 +245,7 @@ func (h *TunnelHub) HandleIncomingWSWithMode(w http.ResponseWriter, r *http.Requ
 		connectedAt: time.Now(),
 		session:     ymSrv,
 		proxy:       rp,
+		agentHTTP:   agentHTTP,
 	}
 
 	// Replace stale session if Agent reconnected
@@ -237,13 +256,13 @@ func (h *TunnelHub) HandleIncomingWSWithMode(w http.ResponseWriter, r *http.Requ
 	h.sessions[nodeID] = entry
 	h.mu.Unlock()
 
-	agentHTTP := &http.Client{
-		Transport: trans,
-		Timeout:   4 * time.Second,
-	}
-
 	h.logger.Info("agent tunnel connected", "node", nodeID, "ip", remoteIP, "version", agentVer)
 	initTel := fetchAgentTelemetry(tunCtx, agentHTTP)
+	if initTel != nil && initTel.Sampled {
+		entry.sampleMu.Lock()
+		entry.lastSampleAt = time.Now()
+		entry.sampleMu.Unlock()
+	}
 	h.sendHeartbeat(nodeID, true, remoteIP, agentVer, initTel)
 
 	defer func() {
@@ -272,6 +291,11 @@ func (h *TunnelHub) HandleIncomingWSWithMode(w http.ResponseWriter, r *http.Requ
 			var tel *AgentTelemetrySnapshot
 			if tickCount%6 == 0 {
 				tel = fetchAgentTelemetry(tunCtx, agentHTTP)
+				if tel != nil && tel.Sampled {
+					entry.sampleMu.Lock()
+					entry.lastSampleAt = time.Now()
+					entry.sampleMu.Unlock()
+				}
 			}
 			if revoked := h.sendHeartbeat(nodeID, true, remoteIP, agentVer, tel); revoked {
 				h.logger.Warn("closing revoked agent tunnel", "node", nodeID)
@@ -302,6 +326,53 @@ func (h *TunnelHub) ProxyToNode(nodeID string, w http.ResponseWriter, outReq *ht
 	tun.proxy.ServeHTTP(w, outReq)
 }
 
+// RefreshOnlineTelemetry samples telemetry concurrently from online Agent tunnels whose last sample is older
+// than minInterval, pushing a non-alerting snapshot update to Core for real-time Overview rendering.
+func (h *TunnelHub) RefreshOnlineTelemetry(parentCtx context.Context, minInterval time.Duration) {
+	h.mu.RLock()
+	if len(h.sessions) == 0 {
+		h.mu.RUnlock()
+		return
+	}
+	targets := make([]*activeTunnel, 0, len(h.sessions))
+	for _, tun := range h.sessions {
+		if tun != nil && tun.agentHTTP != nil && !tun.session.IsClosed() {
+			targets = append(targets, tun)
+		}
+	}
+	h.mu.RUnlock()
+
+	if len(targets) == 0 {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(parentCtx, 1500*time.Millisecond)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for _, tun := range targets {
+		wg.Add(1)
+		go func(t *activeTunnel) {
+			defer wg.Done()
+			t.sampleMu.Lock()
+			if minInterval > 0 && !t.lastSampleAt.IsZero() && time.Since(t.lastSampleAt) < minInterval {
+				t.sampleMu.Unlock()
+				return
+			}
+			tel := fetchAgentTelemetry(ctx, t.agentHTTP)
+			if tel != nil && tel.Sampled {
+				t.lastSampleAt = time.Now()
+			}
+			t.sampleMu.Unlock()
+
+			if tel != nil && tel.Sampled {
+				h.sendHeartbeatWithOpts(t.nodeID, true, t.remoteAddr, t.version, tel, true)
+			}
+		}(tun)
+	}
+	wg.Wait()
+}
+
 func fetchAgentTelemetry(parentCtx context.Context, agentHTTP *http.Client) *AgentTelemetrySnapshot {
 	ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
 	defer cancel()
@@ -325,12 +396,17 @@ func fetchAgentTelemetry(parentCtx context.Context, agentHTTP *http.Client) *Age
 }
 
 func (h *TunnelHub) sendHeartbeat(nodeID string, online bool, remoteIP, agentVer string, tel *AgentTelemetrySnapshot) (revoked bool) {
+	return h.sendHeartbeatWithOpts(nodeID, online, remoteIP, agentVer, tel, false)
+}
+
+func (h *TunnelHub) sendHeartbeatWithOpts(nodeID string, online bool, remoteIP, agentVer string, tel *AgentTelemetrySnapshot, skipAlertEval bool) (revoked bool) {
 	body, _ := json.Marshal(HeartbeatTunnelRequest{
-		NodeID:       nodeID,
-		Online:       online,
-		RemoteAddr:   remoteIP,
-		AgentVersion: agentVer,
-		Telemetry:    tel,
+		NodeID:        nodeID,
+		Online:        online,
+		RemoteAddr:    remoteIP,
+		AgentVersion:  agentVer,
+		Telemetry:     tel,
+		SkipAlertEval: skipAlertEval,
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -388,15 +464,25 @@ func RunAgentTunnelLoop(ctx context.Context, cfg *config.Config, logger *slog.Lo
 		Transport: coreTrans,
 	}
 
+	var clockOffsetSec atomic.Int64
 	backoff := 500 * time.Millisecond
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
 		started := time.Now()
-		err := connectAndServeAgentOnce(ctx, cfg, coreProxy, logger)
+		err := connectAndServeAgentOnce(ctx, cfg, coreProxy, logger, &clockOffsetSec, time.Now)
 		if ctx.Err() != nil {
 			return nil
+		}
+		if errors.Is(err, errClockOffsetCalibrated) {
+			backoff = 500 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
 		}
 		logger.Warn("agent tunnel disconnected; scheduling reconnect", "err", err, "backoff", backoff)
 		if time.Since(started) > 20*time.Second {
@@ -412,7 +498,19 @@ func RunAgentTunnelLoop(ctx context.Context, cfg *config.Config, logger *slog.Lo
 	}
 }
 
-func connectAndServeAgentOnce(ctx context.Context, cfg *config.Config, coreProxy http.Handler, logger *slog.Logger) error {
+var errClockOffsetCalibrated = errors.New("calibrated master clock offset")
+
+func connectAndServeAgentOnce(
+	ctx context.Context,
+	cfg *config.Config,
+	coreProxy http.Handler,
+	logger *slog.Logger,
+	clockOffsetSec *atomic.Int64,
+	nowFn func() time.Time,
+) error {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	certPEM, err := os.ReadFile(cfg.AgentCertPath())
 	if err != nil {
 		return fmt.Errorf("read agent.crt: %w", err)
@@ -421,7 +519,13 @@ func connectAndServeAgentOnce(ctx context.Context, cfg *config.Config, coreProxy
 	if err != nil {
 		return fmt.Errorf("read agent.key: %w", err)
 	}
-	hdrMap, err := BuildTunnelHandshakeHeaders(cfg.Node.ID, version.Short(), certPEM, keyPEM)
+
+	var curOffsetSec int64
+	if clockOffsetSec != nil {
+		curOffsetSec = clockOffsetSec.Load()
+	}
+	signAt := nowFn().Add(time.Duration(curOffsetSec) * time.Second)
+	hdrMap, err := BuildTunnelHandshakeHeadersAt(cfg.Node.ID, version.Short(), certPEM, keyPEM, signAt)
 	if err != nil {
 		return err
 	}
@@ -429,6 +533,13 @@ func connectAndServeAgentOnce(ctx context.Context, cfg *config.Config, coreProxy
 	tlsCfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: cfg.Node.MasterInsecureTLS,
+		Time: func() time.Time {
+			var off int64
+			if clockOffsetSec != nil {
+				off = clockOffsetSec.Load()
+			}
+			return nowFn().Add(time.Duration(off) * time.Second)
+		},
 	}
 	if tlsCert, err := tls.X509KeyPair(certPEM, keyPEM); err == nil {
 		tlsCfg.Certificates = []tls.Certificate{tlsCert}
@@ -450,8 +561,9 @@ func connectAndServeAgentOnce(ctx context.Context, cfg *config.Config, coreProxy
 		httpHdr.Set(k, v)
 	}
 
+	dialStarted := nowFn()
 	dialCtx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
-	wsConn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+	wsConn, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPHeader: httpHdr,
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{TLSClientConfig: tlsCfg},
@@ -459,6 +571,24 @@ func connectAndServeAgentOnce(ctx context.Context, cfg *config.Config, coreProxy
 	})
 	cancelDial()
 	if err != nil {
+		if resp != nil {
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if clockOffsetSec != nil {
+				if nextSec, ok := parseServerClockOffsetSec(resp.Header.Get("Date"), dialStarted, nowFn()); ok {
+					prevSec := clockOffsetSec.Swap(nextSec)
+					diff := nextSec - prevSec
+					if diff < 0 {
+						diff = -diff
+					}
+					if diff >= 15 {
+						logger.Info("calibrated agent tunnel clock offset from master Date header", "offset_sec", nextSec)
+						return fmt.Errorf("%w: %v", errClockOffsetCalibrated, err)
+					}
+				}
+			}
+		}
 		return err
 	}
 	wsConn.SetReadLimit(64 * 1024 * 1024)
@@ -500,4 +630,26 @@ func toWebSocketTunnelURL(masterURL string) string {
 		u = "ws://" + strings.TrimPrefix(u, "http://")
 	}
 	return u + "/_tunnel/ws"
+}
+
+// parseServerClockOffsetSec calculates `(serverDate - localMidpoint)` in whole seconds from an HTTP `Date` header.
+func parseServerClockOffsetSec(dateHdr string, dialStart, dialEnd time.Time) (int64, bool) {
+	dateHdr = strings.TrimSpace(dateHdr)
+	if dateHdr == "" {
+		return 0, false
+	}
+	srvTime, err := http.ParseTime(dateHdr)
+	if err != nil || srvTime.IsZero() {
+		return 0, false
+	}
+	rtt := dialEnd.Sub(dialStart)
+	if rtt < 0 {
+		rtt = 0
+	}
+	mid := dialStart.Add(rtt / 2)
+	delta := srvTime.Sub(mid)
+	if delta >= 0 {
+		return int64((delta + 500*time.Millisecond) / time.Second), true
+	}
+	return int64((delta - 500*time.Millisecond) / time.Second), true
 }

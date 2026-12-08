@@ -422,6 +422,10 @@ func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath,
 		return
 	}
 
+	if r.Method == http.MethodGet && subPath == "/api/v1/nodes" && r.URL.Query().Get("refresh") == "1" {
+		g.tunnelHub.RefreshOnlineTelemetry(r.Context(), 4*time.Second)
+	}
+
 	// Step 2 (§5.2 Rule 3 & §15.3): Proxy streaming request with short-lived signed identity token
 	// either to local Core (`nodeID == "local"`) or over yamux reverse tunnel to target Agent!
 	outReq := r.Clone(r.Context())

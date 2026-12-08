@@ -655,16 +655,57 @@ func (f *nftBackend) ApplyRule(rule system.FirewallRuleSpec) error {
 func (f *nftBackend) RemoveRule(rule system.FirewallRuleSpec) error {
 	ctx := context.Background()
 	bin := f.cmdBin()
-	res, err := f.runner.Run(ctx, 10*time.Second, bin, "-a", "list", "chain", "inet", "zeropanel", "input")
-	if err != nil {
-		return nil
+	zpOut := ""
+	if res, err := f.runner.Run(ctx, 10*time.Second, bin, "-a", "list", "chain", "inet", "zeropanel", "input"); err == nil && res != nil {
+		zpOut = res.Stdout
 	}
+
+	var allRulesetWithHandles string
+	loadedAllHandles := false
+
 	for _, sub := range expandRuleSpecs(rule) {
-		tag := `comment "` + nftRuleTag(sub) + `"`
-		for _, line := range strings.Split(res.Stdout, "\n") {
-			if strings.Contains(line, tag) {
-				if m := nftHandleRe.FindStringSubmatch(strings.TrimSpace(line)); len(m) == 2 {
-					_, _ = f.runner.Run(ctx, 10*time.Second, bin, "delete", "rule", "inet", "zeropanel", "input", "handle", m[1])
+		deletedAny := false
+		if zpOut != "" {
+			tag := `comment "` + nftRuleTag(sub) + `"`
+			for _, line := range strings.Split(zpOut, "\n") {
+				if strings.Contains(line, tag) {
+					if m := nftHandleRe.FindStringSubmatch(strings.TrimSpace(line)); len(m) == 2 {
+						if _, err := f.runner.Run(ctx, 10*time.Second, bin, "delete", "rule", "inet", "zeropanel", "input", "handle", m[1]); err == nil {
+							deletedAny = true
+						}
+					}
+				}
+			}
+		}
+
+		// Also remove standalone pre-existing nftables rules imported from other tables/chains (e.g. `inet filter input`).
+		if !deletedAny {
+			if !loadedAllHandles {
+				loadedAllHandles = true
+				if resAll, errAll := f.runner.Run(ctx, 10*time.Second, bin, "-a", "list", "ruleset"); errAll == nil && resAll != nil {
+					allRulesetWithHandles = resAll.Stdout
+				}
+			}
+			if allRulesetWithHandles != "" {
+				for _, ref := range FindStandaloneNftRuleHandles(allRulesetWithHandles, sub) {
+					if _, err := f.runner.Run(ctx, 10*time.Second, bin, "delete", "rule", ref.Family, ref.Table, ref.Chain, "handle", ref.Handle); err == nil {
+						deletedAny = true
+					}
+				}
+			}
+		}
+
+		// If the rule originated from coexisting iptables / ip6tables INPUT (`iptables-nft`), clean it up there as well.
+		if !deletedAny {
+			iptCmd := "iptables"
+			if strings.Contains(sub.SourceIP, ":") {
+				iptCmd = "ip6tables"
+			}
+			if iptBin, ok := lookBin(iptCmd); ok {
+				for i := 0; i < 3; i++ {
+					if _, err := f.runner.Run(ctx, 5*time.Second, iptBin, buildIptablesArgs("-D", sub)...); err != nil {
+						break
+					}
 				}
 			}
 		}

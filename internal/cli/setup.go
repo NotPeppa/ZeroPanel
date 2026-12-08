@@ -290,6 +290,7 @@ func (a *Actions) RunSetup(ctx context.Context, opts SetupOptions) (*SetupResult
 	// 4. Register & start systemd / OpenRC service when init system is available
 	serviceActive := false
 	if isRoot && a.Platform.Service().Name() != "none" {
+		tryEnableSystemNTP(ctx)
 		fmt.Fprintf(a.Out, "==> [4/4] 正在注册并启动 %s 系统守护服务...\n", a.Platform.Service().Name())
 		exe, err := os.Executable()
 		if err != nil || exe == "" {

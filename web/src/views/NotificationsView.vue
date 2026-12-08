@@ -65,25 +65,119 @@ const TEMPLATE_VARS_HELP = [
 interface ChannelMeta {
   type: NotifyChannelItem['type']
   label: string
+  navLabel: string
+  monogram: string
+  accent: string
   shortDesc: string
+  guide: string
   tagType: 'info' | 'success' | 'warning' | 'error' | 'default'
 }
 
 const CHANNEL_CATALOG: ChannelMeta[] = [
-  { type: 'wxpusher', label: 'WxPusher 微信推送', shortDesc: '公众号实时直达微信 (AT_xxx + UID / Topic)', tagType: 'success' },
-  { type: 'telegram', label: 'Telegram Bot', shortDesc: 'Bot API 即时消息（支持话题与自定义反代）', tagType: 'info' },
-  { type: 'feishu', label: '飞书机器人', shortDesc: '群自定义机器人交互卡片（支持签名校验）', tagType: 'info' },
-  { type: 'dingtalk', label: '钉钉机器人', shortDesc: '群机器人 Markdown 推送（支持 SEC 加签）', tagType: 'info' },
-  { type: 'wecom', label: '企业微信机器人', shortDesc: '企微群 Webhook Markdown 告警通知', tagType: 'success' },
-  { type: 'bark', label: 'Bark (iOS)', shortDesc: 'Apple APNs 秒级推送（支持时效性突破静音）', tagType: 'warning' },
-  { type: 'serverchan', label: 'Server酱', shortDesc: '自动识别 Turbo 版 SCT 与 Server酱³ sctp', tagType: 'success' },
-  { type: 'gotify', label: 'Gotify 自建推送', shortDesc: '自托管开源消息推送服务', tagType: 'default' },
-  { type: 'smtp', label: 'SMTP 邮件', shortDesc: '465 SSL / 587 STARTTLS 多收件人告警发信', tagType: 'warning' },
-  { type: 'webhook', label: '通用 Webhook', shortDesc: '标准 JSON POST + HMAC-SHA256 签名集成', tagType: 'default' }
+  {
+    type: 'wxpusher',
+    label: 'WxPusher 微信推送',
+    navLabel: 'WxPusher 微信',
+    monogram: 'Wx',
+    accent: '#10b981',
+    shortDesc: '公众号实时直达微信 (AT_xxx + UID / Topic)',
+    guide: '在 WxPusher 后台创建应用获取 AT_xxx，扫码关注公众号即可获取个人 UID 或订阅主题 Topic ID。',
+    tagType: 'success'
+  },
+  {
+    type: 'telegram',
+    label: 'Telegram Bot',
+    navLabel: 'Telegram Bot',
+    monogram: 'TG',
+    accent: '#0ea5e9',
+    shortDesc: 'Bot API 即时消息（支持话题与自定义反代）',
+    guide: '通过 @BotFather 获取 Bot Token，支持私聊、频道群组及超级群组 Topic 话题分流。',
+    tagType: 'info'
+  },
+  {
+    type: 'feishu',
+    label: '飞书群机器人',
+    navLabel: '飞书机器人',
+    monogram: '飞',
+    accent: '#3b82f6',
+    shortDesc: '群自定义机器人交互卡片（支持签名校验）',
+    guide: '在飞书群设置中添加「自定义机器人」复制 Webhook 地址，支持开启签名校验密钥。',
+    tagType: 'info'
+  },
+  {
+    type: 'dingtalk',
+    label: '钉钉群机器人',
+    navLabel: '钉钉机器人',
+    monogram: '钉',
+    accent: '#2563eb',
+    shortDesc: '群机器人 Markdown 推送（支持 SEC 加签）',
+    guide: '在钉钉群智能群助手添加「自定义 Webhook」，推荐启用 SEC 开头的加签安全校验。',
+    tagType: 'info'
+  },
+  {
+    type: 'wecom',
+    label: '企业微信机器人',
+    navLabel: '企业微信机器人',
+    monogram: '企',
+    accent: '#14b8a6',
+    shortDesc: '企微群 Webhook Markdown 告警通知',
+    guide: '在企业微信内部群添加「群机器人」，填入 Webhook 地址即可实时推送 Markdown 告警。',
+    tagType: 'success'
+  },
+  {
+    type: 'bark',
+    label: 'Bark (iOS 推送)',
+    navLabel: 'Bark (iOS)',
+    monogram: 'Bk',
+    accent: '#f97316',
+    shortDesc: 'Apple APNs 秒级推送（支持时效性突破静音）',
+    guide: '复制 iOS Bark App 中的 Device Key，支持官方 api.day.app 或自建 Bark Server。',
+    tagType: 'warning'
+  },
+  {
+    type: 'serverchan',
+    label: 'Server酱微信通知',
+    navLabel: 'Server酱',
+    monogram: 'SC',
+    accent: '#22c55e',
+    shortDesc: '自动识别 Turbo 版 SCT 与 Server酱³ sctp',
+    guide: '填入 SendKey 即可使用，系统自动识别 Turbo 版 (SCT...) 与 Server酱³ (sctp...) 接口。',
+    tagType: 'success'
+  },
+  {
+    type: 'gotify',
+    label: 'Gotify 自建推送',
+    navLabel: 'Gotify 自建',
+    monogram: 'Go',
+    accent: '#8b5cf6',
+    shortDesc: '自托管开源消息推送服务',
+    guide: '在自建 Gotify 后台 Applications 创建应用并复制 App Token，实时推送至桌面与移动端。',
+    tagType: 'default'
+  },
+  {
+    type: 'smtp',
+    label: 'SMTP 邮件告警',
+    navLabel: 'SMTP 邮件',
+    monogram: '✉',
+    accent: '#f59e0b',
+    shortDesc: '465 SSL / 587 STARTTLS 多收件人告警发信',
+    guide: '支持 465 SSL/TLS 与 587 STARTTLS 协议发信，多个收件人邮箱请使用英文逗号分隔。',
+    tagType: 'warning'
+  },
+  {
+    type: 'webhook',
+    label: '通用 Webhook 集成',
+    navLabel: '通用 Webhook',
+    monogram: '{}',
+    accent: '#6366f1',
+    shortDesc: '标准 JSON POST + HMAC-SHA256 签名集成',
+    guide: '发送 JSON POST 请求，支持 X-ZeroPanel-Signature 签名及 PushPlus / ntfy 自定义模板。',
+    tagType: 'default'
+  }
 ]
 
 const EVENT_CATEGORIES = [
-  { value: 'resource', label: '主机资源阈值 (CPU / 内存 / 磁盘)' },
+  { value: 'resource', label: '主机资源阈值 (CPU / 内存 / 磁盘 / 网络速率)' },
   { value: 'cert', label: 'SSL 证书到期与续期异常' },
   { value: 'cron', label: '系统计划任务失败 / 超时' },
   { value: 'backup', label: '面板备份生命周期' },
@@ -96,7 +190,11 @@ function channelTypeMeta(type: string): ChannelMeta {
     CHANNEL_CATALOG.find((c) => c.type === type) || {
       type: 'webhook',
       label: type,
+      navLabel: type,
+      monogram: '{}',
+      accent: '#6366f1',
       shortDesc: '',
+      guide: '',
       tagType: 'default'
     }
   )
@@ -140,6 +238,8 @@ function nodeLabelById(id: string): string {
   return id === 'local' ? '本机节点 (local)' : id
 }
 
+const activeChannelMeta = computed(() => channelTypeMeta(formType.value))
+
 function addNodeOverride() {
   const nid = selectedOverrideNodeId.value.trim()
   if (!nid) return
@@ -159,7 +259,14 @@ function addNodeOverride() {
     mem_threshold: policy.value.mem_threshold,
     mem_sustain_minutes: policy.value.mem_sustain_minutes,
     disk_enabled: policy.value.disk_enabled,
-    disk_threshold: policy.value.disk_threshold
+    disk_threshold: policy.value.disk_threshold,
+    net_unit: policy.value.net_unit || 'mbps',
+    net_tx_enabled: Boolean(policy.value.net_tx_enabled),
+    net_tx_threshold: policy.value.net_tx_threshold ?? 100,
+    net_tx_sustain_minutes: policy.value.net_tx_sustain_minutes ?? 3,
+    net_rx_enabled: Boolean(policy.value.net_rx_enabled),
+    net_rx_threshold: policy.value.net_rx_threshold ?? 100,
+    net_rx_sustain_minutes: policy.value.net_rx_sustain_minutes ?? 3
   }
 }
 
@@ -190,6 +297,13 @@ const policy = ref<AlertPolicy>({
   mem_sustain_minutes: 3,
   disk_enabled: true,
   disk_threshold: 85,
+  net_unit: 'mbps',
+  net_tx_enabled: false,
+  net_tx_threshold: 100,
+  net_tx_sustain_minutes: 3,
+  net_rx_enabled: false,
+  net_rx_threshold: 100,
+  net_rx_sustain_minutes: 3,
   node_overrides: {},
   cert_expiry_enabled: true,
   cert_expiry_days: 14,
@@ -204,6 +318,38 @@ const policy = ref<AlertPolicy>({
   markdown_template: DEFAULT_MARKDOWN_TEMPLATE,
   plain_template: DEFAULT_PLAIN_TEMPLATE
 })
+
+function normalizeLoadedPolicy(raw: AlertPolicy): AlertPolicy {
+  const next: AlertPolicy = {
+    ...raw,
+    net_unit: raw.net_unit === 'mbs' ? 'mbs' : 'mbps',
+    net_tx_enabled: Boolean(raw.net_tx_enabled),
+    net_tx_threshold: raw.net_tx_threshold && raw.net_tx_threshold > 0 ? raw.net_tx_threshold : 100,
+    net_tx_sustain_minutes: raw.net_tx_sustain_minutes && raw.net_tx_sustain_minutes >= 1 ? raw.net_tx_sustain_minutes : 3,
+    net_rx_enabled: Boolean(raw.net_rx_enabled),
+    net_rx_threshold: raw.net_rx_threshold && raw.net_rx_threshold > 0 ? raw.net_rx_threshold : 100,
+    net_rx_sustain_minutes: raw.net_rx_sustain_minutes && raw.net_rx_sustain_minutes >= 1 ? raw.net_rx_sustain_minutes : 3
+  }
+  if (next.node_overrides) {
+    const normalizedMap: NonNullable<AlertPolicy['node_overrides']> = {}
+    for (const [nid, ov] of Object.entries(next.node_overrides)) {
+      const unit = ov.net_unit === 'mbs' ? 'mbs' : 'mbps'
+      const defThr = unit === 'mbs' ? 10 : 100
+      normalizedMap[nid] = {
+        ...ov,
+        net_unit: unit,
+        net_tx_enabled: Boolean(ov.net_tx_enabled),
+        net_tx_threshold: ov.net_tx_threshold && ov.net_tx_threshold > 0 ? ov.net_tx_threshold : defThr,
+        net_tx_sustain_minutes: ov.net_tx_sustain_minutes && ov.net_tx_sustain_minutes >= 1 ? ov.net_tx_sustain_minutes : 3,
+        net_rx_enabled: Boolean(ov.net_rx_enabled),
+        net_rx_threshold: ov.net_rx_threshold && ov.net_rx_threshold > 0 ? ov.net_rx_threshold : defThr,
+        net_rx_sustain_minutes: ov.net_rx_sustain_minutes && ov.net_rx_sustain_minutes >= 1 ? ov.net_rx_sustain_minutes : 3
+      }
+    }
+    next.node_overrides = normalizedMap
+  }
+  return next
+}
 
 function renderClientPreview(tmpl: string, fallback: string): string {
   const src = (tmpl || '').trim() || fallback
@@ -317,7 +463,7 @@ async function loadPolicy() {
   try {
     const res = await apiRequest<{ policy: AlertPolicy }>('/notify/policy')
     if (res.policy) {
-      policy.value = res.policy
+      policy.value = normalizeLoadedPolicy(res.policy)
     }
   } catch (err: any) {
     message.error(err?.message || '加载告警策略失败')
@@ -333,7 +479,7 @@ async function savePolicy() {
       method: 'PUT',
       body: JSON.stringify(policy.value)
     })
-    policy.value = res.policy
+    policy.value = normalizeLoadedPolicy(res.policy)
     message.success('告警触发规则已保存生效')
   } catch (err: any) {
     message.error(err?.message || '保存告警策略失败')
@@ -806,21 +952,20 @@ onMounted(() => {
       <n-tabs v-model:value="activeSection" type="line" animated>
         <!-- TAB 1: CHANNELS -->
         <n-tab-pane name="channels" tab="通知推送渠道">
-          <div style="margin-bottom: 14px">
-            <div style="font-size: 12px; color: var(--zp-text-muted); margin-bottom: 8px">
-              快捷添加常用渠道：
-            </div>
-            <n-space :size="8">
-              <n-button
+          <div class="quick-add-bar">
+            <span class="quick-add-label">快捷新建：</span>
+            <div class="quick-add-pills">
+              <button
                 v-for="item in CHANNEL_CATALOG"
                 :key="item.type"
-                size="tiny"
-                secondary
+                type="button"
+                class="quick-add-pill"
                 @click="openCreateChannel(item.type)"
               >
-                + {{ item.label }}
-              </n-button>
-            </n-space>
+                <span class="ch-badge is-xs" :style="{ '--ch-color': item.accent }">{{ item.monogram }}</span>
+                <span>{{ item.navLabel }}</span>
+              </button>
+            </div>
           </div>
 
           <n-data-table
@@ -866,7 +1011,18 @@ onMounted(() => {
             <n-grid cols="1 m:2" responsive="screen" :x-gap="14" :y-gap="14">
               <n-gi>
                 <n-card title="全局默认资源阈值基线（未单独覆盖的节点默认继承）" size="small">
-                  <n-space vertical :size="12">
+                  <template #header-extra>
+                    <n-select
+                      v-model:value="policy.net_unit"
+                      size="tiny"
+                      style="width: 148px"
+                      :options="[
+                        { label: '速率单位: Mbps', value: 'mbps' },
+                        { label: '速率单位: MB/s', value: 'mbs' }
+                      ]"
+                    />
+                  </template>
+                  <n-space vertical :size="11">
                     <div class="rule-row">
                       <n-space align="center">
                         <n-switch v-model:value="policy.cpu_enabled" size="small" />
@@ -904,6 +1060,48 @@ onMounted(() => {
                         <span class="rule-sub">≥</span>
                         <n-input-number v-model:value="policy.disk_threshold" size="tiny" :min="10" :max="100" style="width: 88px" />
                         <span class="rule-sub">%</span>
+                      </n-space>
+                    </div>
+
+                    <div class="rule-row">
+                      <n-space align="center">
+                        <n-switch v-model:value="policy.net_tx_enabled" size="small" />
+                        <span>出站上行速率超标 (Tx)</span>
+                      </n-space>
+                      <n-space align="center" :size="6">
+                        <span class="rule-sub">≥</span>
+                        <n-input-number
+                          v-model:value="policy.net_tx_threshold"
+                          size="tiny"
+                          :min="0.1"
+                          :max="100000"
+                          :step="policy.net_unit === 'mbs' ? 1 : 10"
+                          style="width: 86px"
+                        />
+                        <span class="rule-sub">{{ policy.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} 持续</span>
+                        <n-input-number v-model:value="policy.net_tx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 70px" />
+                        <span class="rule-sub">分钟</span>
+                      </n-space>
+                    </div>
+
+                    <div class="rule-row">
+                      <n-space align="center">
+                        <n-switch v-model:value="policy.net_rx_enabled" size="small" />
+                        <span>入站下行速率超标 (Rx)</span>
+                      </n-space>
+                      <n-space align="center" :size="6">
+                        <span class="rule-sub">≥</span>
+                        <n-input-number
+                          v-model:value="policy.net_rx_threshold"
+                          size="tiny"
+                          :min="0.1"
+                          :max="100000"
+                          :step="policy.net_unit === 'mbs' ? 1 : 10"
+                          style="width: 86px"
+                        />
+                        <span class="rule-sub">{{ policy.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} 持续</span>
+                        <n-input-number v-model:value="policy.net_rx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 70px" />
+                        <span class="rule-sub">分钟</span>
                       </n-space>
                     </div>
                   </n-space>
@@ -1044,6 +1242,50 @@ onMounted(() => {
                       <span class="rule-sub">磁盘 ≥</span>
                       <n-input-number v-model:value="entry.cfg.disk_threshold" size="tiny" :min="10" :max="100" style="width: 78px" />
                       <span class="rule-sub">%</span>
+                    </n-space>
+
+                    <n-space align="center" :size="5">
+                      <n-select
+                        v-model:value="entry.cfg.net_unit"
+                        size="tiny"
+                        style="width: 88px"
+                        :options="[
+                          { label: 'Mbps', value: 'mbps' },
+                          { label: 'MB/s', value: 'mbs' }
+                        ]"
+                      />
+                    </n-space>
+
+                    <n-space align="center" :size="5">
+                      <n-switch v-model:value="entry.cfg.net_tx_enabled" size="small" />
+                      <span class="rule-sub">上行 Tx ≥</span>
+                      <n-input-number
+                        v-model:value="entry.cfg.net_tx_threshold"
+                        size="tiny"
+                        :min="0.1"
+                        :max="100000"
+                        :step="entry.cfg.net_unit === 'mbs' ? 1 : 10"
+                        style="width: 84px"
+                      />
+                      <span class="rule-sub">{{ entry.cfg.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} ·</span>
+                      <n-input-number v-model:value="entry.cfg.net_tx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 66px" />
+                      <span class="rule-sub">m</span>
+                    </n-space>
+
+                    <n-space align="center" :size="5">
+                      <n-switch v-model:value="entry.cfg.net_rx_enabled" size="small" />
+                      <span class="rule-sub">下行 Rx ≥</span>
+                      <n-input-number
+                        v-model:value="entry.cfg.net_rx_threshold"
+                        size="tiny"
+                        :min="0.1"
+                        :max="100000"
+                        :step="entry.cfg.net_unit === 'mbs' ? 1 : 10"
+                        style="width: 84px"
+                      />
+                      <span class="rule-sub">{{ entry.cfg.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} ·</span>
+                      <n-input-number v-model:value="entry.cfg.net_rx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 66px" />
+                      <span class="rule-sub">m</span>
                     </n-space>
                   </div>
                 </n-card>
@@ -1220,311 +1462,434 @@ onMounted(() => {
       </n-tabs>
     </n-card>
 
-    <!-- Create / Edit Channel Modal -->
+    <!-- Create / Edit Channel Modal (Split Workbench Redesign) -->
     <n-modal
       v-model:show="showChannelModal"
       preset="card"
       :title="editingId ? '编辑通知推送渠道' : '新增通知推送渠道'"
-      style="max-width: 660px"
+      :style="{ maxWidth: editingId ? '620px' : '810px', width: '94vw' }"
     >
-      <n-form label-placement="left" label-width="125" @submit.prevent="submitChannel">
-        <div style="margin-bottom: 14px">
-          <div style="font-size: 12.5px; font-weight: 600; margin-bottom: 8px">渠道类型：</div>
-          <div class="channel-type-grid">
+      <form class="ch-workbench" :class="{ 'is-edit': Boolean(editingId) }" @submit.prevent="submitChannel">
+        <!-- Left Channel Rail -->
+        <aside v-if="!editingId" class="ch-rail">
+          <div class="ch-rail-caption">推送通道 ({{ CHANNEL_CATALOG.length }})</div>
+          <div class="ch-rail-list">
             <button
               v-for="item in CHANNEL_CATALOG"
               :key="item.type"
               type="button"
-              class="channel-chip"
+              class="ch-rail-item"
               :class="{ 'is-active': formType === item.type }"
               @click="selectChannelTypeInModal(item.type)"
             >
-              <div class="channel-chip-title">{{ item.label }}</div>
-              <div class="channel-chip-desc">{{ item.shortDesc }}</div>
+              <span class="ch-badge" :style="{ '--ch-color': item.accent }">{{ item.monogram }}</span>
+              <span class="ch-rail-name">{{ item.navLabel }}</span>
+              <span v-if="formType === item.type" class="ch-rail-indicator" />
             </button>
           </div>
-        </div>
+        </aside>
 
-        <n-form-item label="渠道备注名称">
-          <n-input v-model:value="formName" placeholder="如：运维微信通知 / 核心告警群" />
-        </n-form-item>
-
-        <!-- 1. WxPusher -->
-        <template v-if="formType === 'wxpusher'">
-          <n-alert type="info" style="margin-bottom: 12px">
-            在 WxPusher 后台创建应用获取 <code>appToken (AT_xxx)</code>，用户扫码关注公众号后即可获取个人 <code>UID_xxx</code> 或订阅主题 <code>Topic ID</code>。
-          </n-alert>
-          <n-form-item label="应用 AppToken">
-            <n-input
-              v-model:value="formSecrets.app_token"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('app_token', 'AT_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx')"
-            />
-          </n-form-item>
-          <n-form-item label="接收人 UID 列表">
-            <n-input
-              v-model:value="formConfig.uids"
-              type="textarea"
-              :rows="2"
-              placeholder="UID_xxxxxx, UID_yyyyyy（支持多个，用逗号或换行分隔；若已填 Topic ID 可留空）"
-            />
-          </n-form-item>
-          <n-form-item label="主题 Topic ID">
-            <n-input
-              v-model:value="formConfig.topic_ids"
-              placeholder="选填：群发主题数字 ID，如 1234, 5678"
-            />
-          </n-form-item>
-          <n-form-item label="点击跳转 URL">
-            <n-input v-model:value="formConfig.url" placeholder="选填：点击微信卡片跳转的链接" />
-          </n-form-item>
-        </template>
-
-        <!-- 2. Telegram -->
-        <template v-else-if="formType === 'telegram'">
-          <n-form-item label="Bot Token">
-            <n-input
-              v-model:value="formSecrets.bot_token"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('bot_token', '123456789:AAH...')"
-            />
-          </n-form-item>
-          <n-form-item label="Chat ID">
-            <n-input v-model:value="formConfig.chat_id" placeholder="个人 ID 或群组/频道 ID（如 -1001234567890）" />
-          </n-form-item>
-          <n-form-item label="话题 Thread ID">
-            <n-input v-model:value="formConfig.thread_id" placeholder="选填：超级群组 Topic ID" />
-          </n-form-item>
-          <n-form-item label="API 反代地址">
-            <n-input v-model:value="formConfig.api_base" placeholder="选填：默认 https://api.telegram.org（国内机器可填反代域名）" />
-          </n-form-item>
-        </template>
-
-        <!-- 3. Feishu -->
-        <template v-else-if="formType === 'feishu'">
-          <n-form-item label="飞书 Webhook">
-            <n-input
-              v-model:value="formSecrets.webhook_url"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('webhook_url', 'https://open.feishu.cn/open-apis/bot/v2/hook/...')"
-            />
-          </n-form-item>
-          <n-form-item label="签名校验密钥">
-            <n-input
-              v-model:value="formSecrets.secret"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('secret', '选填：开启飞书机器人「签名校验」时的密钥')"
-            />
-          </n-form-item>
-        </template>
-
-        <!-- 4. DingTalk -->
-        <template v-else-if="formType === 'dingtalk'">
-          <n-form-item label="钉钉 Webhook">
-            <n-input
-              v-model:value="formSecrets.webhook_url"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('webhook_url', 'https://oapi.dingtalk.com/robot/send?access_token=...')"
-            />
-          </n-form-item>
-          <n-form-item label="加签密钥 Secret">
-            <n-input
-              v-model:value="formSecrets.secret"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('secret', '选填：以 SEC 开头的安全设置加签密钥')"
-            />
-          </n-form-item>
-        </template>
-
-        <!-- 5. WeCom -->
-        <template v-else-if="formType === 'wecom'">
-          <n-form-item label="企微 Webhook">
-            <n-input
-              v-model:value="formSecrets.webhook_url"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('webhook_url', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...')"
-            />
-          </n-form-item>
-        </template>
-
-        <!-- 6. Bark -->
-        <template v-else-if="formType === 'bark'">
-          <n-form-item label="Device Key">
-            <n-input
-              v-model:value="formSecrets.device_key"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('device_key', 'Bark App 中显示的设备 Key')"
-            />
-          </n-form-item>
-          <n-form-item label="Bark 服务器">
-            <n-input v-model:value="formConfig.server_url" placeholder="默认 https://api.day.app（支持自建 Bark Server）" />
-          </n-form-item>
-          <n-form-item label="消息分组名">
-            <n-input v-model:value="formConfig.group" placeholder="ZeroPanel" />
-          </n-form-item>
-        </template>
-
-        <!-- 7. ServerChan -->
-        <template v-else-if="formType === 'serverchan'">
-          <n-form-item label="SendKey">
-            <n-input
-              v-model:value="formSecrets.sendkey"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('sendkey', 'SCT... (Turbo版) 或 sctp... (Server酱³)')"
-            />
-          </n-form-item>
-        </template>
-
-        <!-- 8. Gotify -->
-        <template v-else-if="formType === 'gotify'">
-          <n-form-item label="Gotify 地址">
-            <n-input v-model:value="formConfig.server_url" placeholder="https://push.example.com" />
-          </n-form-item>
-          <n-form-item label="App Token">
-            <n-input
-              v-model:value="formSecrets.app_token"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('app_token', 'Gotify Application Token')"
-            />
-          </n-form-item>
-        </template>
-
-        <!-- 9. SMTP -->
-        <template v-else-if="formType === 'smtp'">
-          <n-form-item label="SMTP 服务器">
-            <div class="zp-form-inline-row">
-              <n-input v-model:value="formConfig.host" placeholder="如 smtp.qq.com / smtp.feishu.cn" />
-              <n-input v-model:value="formConfig.port" class="zp-flex-fixed" style="width: 95px" placeholder="465" />
-              <n-select
-                v-model:value="formConfig.tls_mode"
-                class="zp-flex-fixed"
-                style="width: 135px"
-                :options="[
-                  { label: 'SSL/TLS (465)', value: 'ssl' },
-                  { label: 'STARTTLS (587)', value: 'starttls' },
-                  { label: '无加密 (25)', value: 'none' }
-                ]"
-              />
-            </div>
-          </n-form-item>
-          <n-form-item label="登录账号">
-            <n-input v-model:value="formConfig.username" placeholder="如 alert@example.com" />
-          </n-form-item>
-          <n-form-item label="密码 / 授权码">
-            <n-input
-              v-model:value="formSecrets.password"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('password', 'SMTP 密码或客户端专用授权码')"
-            />
-          </n-form-item>
-          <n-form-item label="发件人 (From)">
-            <n-input v-model:value="formConfig.from" placeholder="如 ZeroPanel <alert@example.com>" />
-          </n-form-item>
-          <n-form-item label="收件人邮箱 (To)">
-            <n-input v-model:value="formConfig.to" placeholder="多个收件人请用英文逗号分隔" />
-          </n-form-item>
-        </template>
-
-        <!-- 10. Generic Webhook -->
-        <template v-else>
-          <n-form-item label="Webhook URL">
-            <n-input
-              v-model:value="formSecrets.webhook_url"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('webhook_url', 'https://hooks.example.com/zeropanel')"
-            />
-          </n-form-item>
-          <n-form-item label="HMAC 签名密钥">
-            <n-input
-              v-model:value="formSecrets.secret"
-              type="password"
-              show-password-on="click"
-              :placeholder="secretPlaceholder('secret', '选填：生成 X-ZeroPanel-Signature 请求头')"
-            />
-          </n-form-item>
-          <n-form-item label="自定义请求头">
-            <n-input
-              v-model:value="formConfig.headers_json"
-              placeholder='选填 JSON，如 {"Authorization": "Bearer xxx"}'
-            />
-          </n-form-item>
-          <n-form-item label="自定义 JSON 体">
-            <div style="width: 100%">
-              <n-space :size="6" style="margin-bottom: 6px">
-                <n-button size="tiny" secondary @click="fillWebhookPreset('default')">标准默认结构</n-button>
-                <n-button size="tiny" secondary @click="fillWebhookPreset('pushplus')">PushPlus 预设</n-button>
-                <n-button size="tiny" secondary @click="fillWebhookPreset('ntfy')">ntfy / 通用预设</n-button>
-              </n-space>
-              <n-input
-                v-model:value="formConfig.webhook_body_template"
-                type="textarea"
-                :rows="5"
-                style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
-                placeholder='留空使用标准 JSON；支持 {{.RenderedTitle}}、{{.Body}}、{{.Markdown}}、{{.Plain}}、{{.Hostname}}、{{.Timestamp}}（自动安全转义换行与双引号）'
-              />
-            </div>
-          </n-form-item>
-        </template>
-
-        <n-form-item label="渠道专属格式">
-          <div style="width: 100%">
-            <n-space align="center">
-              <n-switch v-model:value="formCustomFormat" size="small" />
-              <span style="font-size: 13px">
-                {{ formCustomFormat ? '使用当前渠道独立模板（如附带钉钉/飞书安全关键词）' : '继承全局「告警消息格式」模板' }}
+        <!-- Right Configuration Workbench -->
+        <div class="ch-main">
+          <!-- Selected Channel Banner -->
+          <div class="ch-hero">
+            <div class="ch-hero-info">
+              <span class="ch-badge is-lg" :style="{ '--ch-color': activeChannelMeta.accent }">
+                {{ activeChannelMeta.monogram }}
               </span>
-            </n-space>
-            <div v-if="formCustomFormat" style="margin-top: 10px">
-              <n-space vertical :size="8" style="width: 100%">
-                <n-input
-                  v-model:value="formConfig.title_template"
-                  placeholder="渠道专属标题模板，如：[监控告警] {{.Title}}（留空继承全局标题）"
-                />
-                <n-input
-                  v-model:value="formConfig.body_template"
-                  type="textarea"
-                  :rows="4"
-                  style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
-                  placeholder="渠道专属正文模板，支持 {{.Badge}} {{.Title}} {{.NodeDisplay}} {{.Time}} {{.Body}}（留空继承全局正文）"
-                />
-              </n-space>
+              <div class="ch-hero-text">
+                <div class="ch-hero-title-row">
+                  <span class="ch-hero-title">{{ activeChannelMeta.label }}</span>
+                  <n-select
+                    v-if="editingId"
+                    v-model:value="formType"
+                    size="tiny"
+                    style="width: 150px"
+                    :options="CHANNEL_CATALOG.map((c) => ({ label: c.navLabel, value: c.type }))"
+                    @update:value="selectChannelTypeInModal"
+                  />
+                </div>
+                <div class="ch-hero-guide">{{ activeChannelMeta.guide }}</div>
+              </div>
+            </div>
+
+            <label class="ch-enable-pill">
+              <span>{{ formEnabled ? '已启用' : '已停用' }}</span>
+              <n-switch v-model:value="formEnabled" size="small" />
+            </label>
+          </div>
+
+          <!-- 1. WxPusher -->
+          <div v-if="formType === 'wxpusher'" class="ch-grid">
+            <div class="ch-field">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：运维微信通知" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">应用 AppToken</label>
+              <n-input
+                v-model:value="formSecrets.app_token"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('app_token', 'AT_xxxxxxxxxxxxxxxxxxxxxxxx')"
+              />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">
+                接收人 UID 列表
+                <span class="ch-hint">支持多个逗号或换行分隔；已填 Topic ID 时可留空</span>
+              </label>
+              <n-input
+                v-model:value="formConfig.uids"
+                size="small"
+                type="textarea"
+                :rows="2"
+                placeholder="UID_xxxxxx, UID_yyyyyy"
+              />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">主题 Topic ID <span class="ch-opt">选填</span></label>
+              <n-input v-model:value="formConfig.topic_ids" size="small" placeholder="群发主题数字 ID，如 1234, 5678" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">卡片跳转 URL <span class="ch-opt">选填</span></label>
+              <n-input v-model:value="formConfig.url" size="small" placeholder="点击微信消息卡片跳转的地址" />
             </div>
           </div>
-        </n-form-item>
 
-        <n-form-item label="订阅告警范围">
-          <n-space vertical :size="8" style="width: 100%">
-            <n-space align="center">
+          <!-- 2. Telegram -->
+          <div v-else-if="formType === 'telegram'" class="ch-grid">
+            <div class="ch-field">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：TG 核心告警频道" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">Bot Token</label>
+              <n-input
+                v-model:value="formSecrets.bot_token"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('bot_token', '123456789:AAH...')"
+              />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">Chat ID</label>
+              <n-input v-model:value="formConfig.chat_id" size="small" placeholder="个人 ID 或群组/频道 (-100...)" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">话题 Thread ID <span class="ch-opt">选填</span></label>
+              <n-input v-model:value="formConfig.thread_id" size="small" placeholder="超级群组 Topic ID" />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">API 反代地址 <span class="ch-opt">选填 · 默认 https://api.telegram.org</span></label>
+              <n-input v-model:value="formConfig.api_base" size="small" placeholder="国内主机可填写自定义 Telegram API 反代域名" />
+            </div>
+          </div>
+
+          <!-- 3. Feishu -->
+          <div v-else-if="formType === 'feishu'" class="ch-grid">
+            <div class="ch-field">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：飞书运维值班群" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">签名校验密钥 <span class="ch-opt">选填</span></label>
+              <n-input
+                v-model:value="formSecrets.secret"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('secret', '机器人开启「签名校验」时的密钥')"
+              />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">飞书机器人 Webhook 地址</label>
+              <n-input
+                v-model:value="formSecrets.webhook_url"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('webhook_url', 'https://open.feishu.cn/open-apis/bot/v2/hook/...')"
+              />
+            </div>
+          </div>
+
+          <!-- 4. DingTalk -->
+          <div v-else-if="formType === 'dingtalk'" class="ch-grid">
+            <div class="ch-field">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：钉钉生产告警群" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">加签密钥 Secret <span class="ch-opt">选填</span></label>
+              <n-input
+                v-model:value="formSecrets.secret"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('secret', '以 SEC 开头的安全加签密钥')"
+              />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">钉钉机器人 Webhook 地址</label>
+              <n-input
+                v-model:value="formSecrets.webhook_url"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('webhook_url', 'https://oapi.dingtalk.com/robot/send?access_token=...')"
+              />
+            </div>
+          </div>
+
+          <!-- 5. WeCom -->
+          <div v-else-if="formType === 'wecom'" class="ch-grid">
+            <div class="ch-field is-span-2">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：企微运维通知群" />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">企业微信机器人 Webhook 地址</label>
+              <n-input
+                v-model:value="formSecrets.webhook_url"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('webhook_url', 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...')"
+              />
+            </div>
+          </div>
+
+          <!-- 6. Bark -->
+          <div v-else-if="formType === 'bark'" class="ch-grid">
+            <div class="ch-field">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：个人 iPhone Bark" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">Device Key</label>
+              <n-input
+                v-model:value="formSecrets.device_key"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('device_key', 'Bark App 中显示的设备 Key')"
+              />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">Bark 服务器地址</label>
+              <n-input v-model:value="formConfig.server_url" size="small" placeholder="默认 https://api.day.app" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">消息分组名 <span class="ch-opt">选填</span></label>
+              <n-input v-model:value="formConfig.group" size="small" placeholder="ZeroPanel" />
+            </div>
+          </div>
+
+          <!-- 7. ServerChan -->
+          <div v-else-if="formType === 'serverchan'" class="ch-grid">
+            <div class="ch-field is-span-2">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：Server酱微信推送" />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">SendKey</label>
+              <n-input
+                v-model:value="formSecrets.sendkey"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('sendkey', 'SCT... (Turbo版) 或 sctp... (Server酱³)')"
+              />
+            </div>
+          </div>
+
+          <!-- 8. Gotify -->
+          <div v-else-if="formType === 'gotify'" class="ch-grid">
+            <div class="ch-field is-span-2">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：自建 Gotify 推送" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">Gotify 服务地址</label>
+              <n-input v-model:value="formConfig.server_url" size="small" placeholder="https://push.example.com" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">Application Token</label>
+              <n-input
+                v-model:value="formSecrets.app_token"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('app_token', 'Gotify Application Token')"
+              />
+            </div>
+          </div>
+
+          <!-- 9. SMTP -->
+          <div v-else-if="formType === 'smtp'" class="ch-grid">
+            <div class="ch-field is-span-2">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：企业邮箱告警发信" />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">SMTP 主机 · 端口 · 加密模式</label>
+              <div class="ch-smtp-row">
+                <n-input v-model:value="formConfig.host" size="small" placeholder="smtp.feishu.cn / smtp.qq.com" />
+                <n-input v-model:value="formConfig.port" size="small" placeholder="465" />
+                <n-select
+                  v-model:value="formConfig.tls_mode"
+                  size="small"
+                  :options="[
+                    { label: 'SSL/TLS (465)', value: 'ssl' },
+                    { label: 'STARTTLS (587)', value: 'starttls' },
+                    { label: '无加密 (25)', value: 'none' }
+                  ]"
+                />
+              </div>
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">登录账号</label>
+              <n-input v-model:value="formConfig.username" size="small" placeholder="alert@example.com" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">密码 / 专用授权码</label>
+              <n-input
+                v-model:value="formSecrets.password"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('password', 'SMTP 密码或客户端授权码')"
+              />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">发件人 (From)</label>
+              <n-input v-model:value="formConfig.from" size="small" placeholder="ZeroPanel <alert@example.com>" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">收件人邮箱 (To)</label>
+              <n-input v-model:value="formConfig.to" size="small" placeholder="多个收件人用英文逗号分隔" />
+            </div>
+          </div>
+
+          <!-- 10. Generic Webhook -->
+          <div v-else class="ch-grid">
+            <div class="ch-field">
+              <label class="ch-label">渠道备注名称</label>
+              <n-input v-model:value="formName" size="small" placeholder="如：运维平台 Webhook" />
+            </div>
+            <div class="ch-field">
+              <label class="ch-label">HMAC-SHA256 签名密钥 <span class="ch-opt">选填</span></label>
+              <n-input
+                v-model:value="formSecrets.secret"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('secret', '生成 X-ZeroPanel-Signature 请求头')"
+              />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">Webhook POST URL</label>
+              <n-input
+                v-model:value="formSecrets.webhook_url"
+                size="small"
+                type="password"
+                show-password-on="click"
+                :placeholder="secretPlaceholder('webhook_url', 'https://hooks.example.com/zeropanel')"
+              />
+            </div>
+            <div class="ch-field is-span-2">
+              <label class="ch-label">自定义请求头 JSON <span class="ch-opt">选填</span></label>
+              <n-input
+                v-model:value="formConfig.headers_json"
+                size="small"
+                placeholder='如 {"Authorization": "Bearer xxx"}'
+              />
+            </div>
+            <div class="ch-field is-span-2">
+              <div class="ch-label-bar">
+                <label class="ch-label" style="margin-bottom: 0">自定义 JSON 请求体 <span class="ch-opt">留空使用标准结构</span></label>
+                <n-space :size="4">
+                  <n-button size="tiny" quaternary @click="fillWebhookPreset('default')">默认</n-button>
+                  <n-button size="tiny" secondary @click="fillWebhookPreset('pushplus')">PushPlus</n-button>
+                  <n-button size="tiny" secondary @click="fillWebhookPreset('ntfy')">ntfy</n-button>
+                </n-space>
+              </div>
+              <n-input
+                v-model:value="formConfig.webhook_body_template"
+                size="small"
+                type="textarea"
+                :rows="4"
+                style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
+                placeholder='支持 {{.RenderedTitle}}、{{.Body}}、{{.Markdown}}、{{.Plain}}、{{.Hostname}}、{{.Timestamp}}'
+              />
+            </div>
+          </div>
+
+          <!-- Advanced Format & Event Scope Box -->
+          <div class="ch-adv-box">
+            <div class="ch-adv-row">
+              <div class="ch-adv-meta">
+                <div class="ch-adv-title">渠道专属格式覆盖</div>
+                <div class="ch-adv-desc">
+                  {{ formCustomFormat ? '当前使用渠道独立模板（可用于注入钉钉/飞书安全关键词）' : '继承全局「告警消息格式」模板' }}
+                </div>
+              </div>
+              <n-switch v-model:value="formCustomFormat" size="small" />
+            </div>
+            <div v-if="formCustomFormat" class="ch-adv-expand">
+              <n-input
+                v-model:value="formConfig.title_template"
+                size="small"
+                placeholder="专属标题模板，如：[监控告警] {{.Title}}（留空继承全局标题）"
+              />
+              <n-input
+                v-model:value="formConfig.body_template"
+                size="small"
+                type="textarea"
+                :rows="3"
+                style="font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px"
+                placeholder="专属正文模板，支持 {{.Badge}} {{.Title}} {{.NodeDisplay}} {{.Time}} {{.Body}}"
+              />
+            </div>
+
+            <div class="ch-adv-divider" />
+
+            <div class="ch-adv-row">
+              <div class="ch-adv-meta">
+                <div class="ch-adv-title">订阅告警事件范围</div>
+                <div class="ch-adv-desc">
+                  {{ formSubscribeAll ? '接收全部类别告警事件（推荐）' : `仅推送已勾选的 ${formEvents.length} 类事件` }}
+                </div>
+              </div>
               <n-switch v-model:value="formSubscribeAll" size="small" />
-              <span style="font-size: 13px">接收全部类别告警事件（推荐）</span>
-            </n-space>
-            <n-checkbox-group v-if="!formSubscribeAll" v-model:value="formEvents">
-              <n-space>
-                <n-checkbox v-for="ev in EVENT_CATEGORIES" :key="ev.value" :value="ev.value" :label="ev.label" />
-              </n-space>
-            </n-checkbox-group>
-          </n-space>
-        </n-form-item>
+            </div>
+            <div v-if="!formSubscribeAll" class="ch-adv-expand">
+              <n-checkbox-group v-model:value="formEvents">
+                <div class="ch-events-grid">
+                  <n-checkbox v-for="ev in EVENT_CATEGORIES" :key="ev.value" :value="ev.value" :label="ev.label" />
+                </div>
+              </n-checkbox-group>
+            </div>
+          </div>
 
-        <n-space justify="end">
-          <n-button @click="showChannelModal = false">取消</n-button>
-          <n-button type="primary" :loading="savingChannel" attr-type="submit">
-            {{ editingId ? '保存修改' : '添加渠道' }}
-          </n-button>
-        </n-space>
-      </n-form>
+          <!-- Modal Footer -->
+          <div class="ch-footer">
+            <span class="ch-sec-note">
+              <ZpIcon name="shield" :size="13" />
+              <span>敏感 Token 与密钥由本机 secret.key 独立加密落库</span>
+            </span>
+            <n-space :size="8">
+              <n-button size="small" @click="showChannelModal = false">取消</n-button>
+              <n-button size="small" type="primary" :loading="savingChannel" attr-type="submit">
+                {{ editingId ? '保存渠道配置' : '确认添加渠道' }}
+              </n-button>
+            </n-space>
+          </div>
+        </div>
+      </form>
     </n-modal>
   </div>
 </template>
@@ -1549,47 +1914,358 @@ onMounted(() => {
   color: var(--zp-text-secondary);
 }
 
-.channel-type-grid {
+.quick-add-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+}
+
+.quick-add-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--zp-text-muted);
+  margin-right: 2px;
+}
+
+.quick-add-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.quick-add-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px 4px 5px;
+  border-radius: 7px;
+  border: 1px solid var(--zp-border-strong);
+  background: var(--zp-bg-surface);
+  color: var(--zp-text-primary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, transform 0.12s ease;
+}
+
+.quick-add-pill:hover {
+  border-color: var(--zp-accent);
+  background: var(--zp-accent-soft);
+}
+
+/* Brand Monogram Badges */
+.ch-badge {
+  --ch-color: var(--zp-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  flex-shrink: 0;
+  color: #ffffff;
+  background: var(--ch-color);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+}
+
+.ch-badge.is-xs {
+  width: 19px;
+  height: 19px;
+  border-radius: 5px;
+  font-size: 10px;
+}
+
+.ch-badge.is-lg {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  font-size: 13.5px;
+}
+
+/* Split Workbench Modal */
+.ch-workbench {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+  grid-template-columns: 196px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.ch-workbench.is-edit {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ch-rail {
+  padding: 8px;
+  border-radius: 11px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+}
+
+.ch-rail-caption {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--zp-text-muted);
+  padding: 2px 6px 7px;
+  letter-spacing: 0.02em;
+}
+
+.ch-rail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ch-rail-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--zp-text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.ch-rail-item:hover {
+  background: var(--zp-bg-surface);
+  color: var(--zp-text-primary);
+}
+
+.ch-rail-item.is-active {
+  background: var(--zp-accent-soft);
+  border-color: var(--zp-accent);
+  color: var(--zp-text-primary);
+  font-weight: 600;
+}
+
+.ch-rail-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ch-rail-indicator {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--zp-accent);
+  flex-shrink: 0;
+}
+
+.ch-main {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  min-width: 0;
+}
+
+.ch-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 13px;
+  border-radius: 10px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+}
+
+.ch-hero-info {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+
+.ch-hero-text {
+  min-width: 0;
+}
+
+.ch-hero-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ch-hero-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--zp-text-primary);
+}
+
+.ch-hero-guide {
+  font-size: 11.5px;
+  color: var(--zp-text-secondary);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+
+.ch-enable-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: var(--zp-bg-surface);
+  border: 1px solid var(--zp-border);
+  font-size: 12px;
+  color: var(--zp-text-secondary);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.ch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 11px 12px;
+}
+
+.ch-field {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ch-field.is-span-2 {
+  grid-column: span 2;
+}
+
+.ch-label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--zp-text-primary);
+  margin-bottom: 5px;
+}
+
+.ch-label-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+}
+
+.ch-opt,
+.ch-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--zp-text-muted);
+}
+
+.ch-smtp-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) 88px 138px;
   gap: 8px;
 }
 
-.channel-chip {
-  text-align: left;
-  padding: 8px 11px;
-  border-radius: 9px;
-  border: 1px solid var(--zp-border-strong);
-  background: var(--zp-bg-surface);
-  cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+.ch-adv-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.channel-chip:hover {
-  border-color: var(--zp-accent);
+.ch-adv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 
-.channel-chip.is-active {
-  border-color: var(--zp-accent);
-  background: var(--zp-accent-soft);
-  box-shadow: 0 0 0 1px var(--zp-accent) inset;
+.ch-adv-meta {
+  min-width: 0;
 }
 
-.channel-chip-title {
+.ch-adv-title {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--zp-text-primary);
 }
 
-.channel-chip.is-active .channel-chip-title {
-  color: var(--zp-accent);
+.ch-adv-desc {
+  font-size: 11.5px;
+  color: var(--zp-text-muted);
+  margin-top: 1px;
 }
 
-.channel-chip-desc {
-  font-size: 11px;
+.ch-adv-divider {
+  height: 1px;
+  background: var(--zp-border);
+}
+
+.ch-adv-expand {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+
+.ch-events-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+}
+
+.ch-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.ch-sec-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
   color: var(--zp-text-muted);
-  margin-top: 2px;
-  line-height: 1.3;
+}
+
+@media (max-width: 680px) {
+  .ch-workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ch-rail-list {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+  }
+  .ch-grid,
+  .ch-events-grid,
+  .ch-smtp-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ch-field.is-span-2 {
+    grid-column: span 1;
+  }
 }
 
 .preview-box {

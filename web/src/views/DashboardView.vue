@@ -50,6 +50,8 @@ import PageHeader from '../components/PageHeader.vue'
 import PluginStoreView from './PluginStoreView.vue'
 import Fail2banView from './Fail2banView.vue'
 import FTPView from './FTPView.vue'
+import ECSBenchView from './ECSBenchView.vue'
+import NetOptView from './NetOptView.vue'
 import SettingsView from './SettingsView.vue'
 import FilesView from './FilesView.vue'
 import TerminalView from './TerminalView.vue'
@@ -78,6 +80,8 @@ type TabKey =
   | 'processes'
   | 'services'
   | 'cron'
+  | 'ecs'
+  | 'netopt'
   | 'firewall'
   | 'fail2ban'
   | 'nodes'
@@ -105,10 +109,13 @@ const message = useMessage()
 const siderCollapsed = ref(false)
 const activeTab = ref<TabKey>('overview')
 const overview = ref<OverviewResponse | null>(null)
+const overviewOwnerNode = ref<string>('local')
 const wsConnected = ref(false)
 const selectedNode = ref<string>('local')
 const clusterNodes = ref<ClusterNodeItem[]>([])
 const clusterRole = ref<string>('standalone')
+const refreshingCluster = ref(false)
+const nodeOverviewFilter = ref<'all' | 'abnormal'>('all')
 const pluginSummary = ref<PluginSummaryResponse>({
   websites_ready: false,
   nginx_installed: false,
@@ -119,7 +126,9 @@ const pluginSummary = ref<PluginSummaryResponse>({
   installed_apps: [],
   docker_installed: false,
   fail2ban_installed: false,
-  ftp_installed: false
+  ftp_installed: false,
+  ecs_installed: false,
+  netopt_installed: false
 })
 
 async function refreshPluginSummary() {
@@ -353,10 +362,178 @@ const showNotifyDrawer = ref(false)
 const drawerMessages = ref<NotificationMessageItem[]>([])
 const loadingDrawerMessages = ref(false)
 
-// Node Display Alias Modal (Top-bar click to rename without touching OS hostname)
+// Node Display Alias Modal & Top-bar Unified Node Switcher
+const showNodeMenu = ref(false)
 const showAliasModal = ref(false)
 const aliasInput = ref('')
 const savingAlias = ref(false)
+
+const isMultiNodeCluster = computed(() => clusterRole.value === 'master' || clusterNodes.value.length > 1)
+
+function isNodeHighLoad(n: ClusterNodeItem): boolean {
+  if ((!n.online && n.id !== 'local') || !n.metrics_ready) return false
+  const ov = n.has_alert_override ? n.alert_override : undefined
+  if (ov && ov.enabled === false) return false
+  const cpuTh = ov?.cpu_enabled ? ov.cpu_threshold : 85
+  const memTh = ov?.mem_enabled ? ov.mem_threshold : 88
+  const diskTh = ov?.disk_enabled ? ov.disk_threshold : 85
+  return (
+    (n.cpu_percent || 0) >= cpuTh ||
+    (n.mem_percent || 0) >= memTh ||
+    (n.disk_percent || 0) >= diskTh
+  )
+}
+
+const overviewClusterNodes = computed<ClusterNodeItem[]>(() => {
+  const snap = overview.value
+  const liveNodeId = overviewOwnerNode.value
+  return clusterNodes.value.map((item) => {
+    if (
+      snap &&
+      liveNodeId === selectedNode.value &&
+      item.id === selectedNode.value &&
+      (item.online || item.id === 'local')
+    ) {
+      return {
+        ...item,
+        online: true,
+        metrics_ready: true,
+        os: snap.os || item.os,
+        arch: snap.arch || item.arch,
+        cpu_cores: snap.cpu_cores || item.cpu_cores,
+        cpu_percent: snap.cpu_percent,
+        mem_total: snap.mem_total || item.mem_total,
+        mem_used: snap.mem_used ?? item.mem_used,
+        mem_percent: snap.mem_percent,
+        disk_total: snap.disk_total || item.disk_total,
+        disk_used: snap.disk_used ?? item.disk_used,
+        disk_percent: snap.disk_percent,
+        load1: snap.load1,
+        net_rx_bps: snap.net_rx_bps,
+        net_tx_bps: snap.net_tx_bps,
+        uptime_sec: snap.uptime_sec || item.uptime_sec
+      }
+    }
+    return item
+  })
+})
+
+const clusterOverviewSummary = computed(() => {
+  const all = overviewClusterNodes.value
+  let childTotal = 0
+  let childOnline = 0
+  let onlineTotal = 0
+  let offlineCount = 0
+  let highLoadCount = 0
+  let totalRxBps = 0
+  let totalTxBps = 0
+
+  for (const n of all) {
+    const isLocal = n.id === 'local'
+    const online = isLocal || Boolean(n.online)
+    if (!isLocal) {
+      childTotal += 1
+      if (online) childOnline += 1
+    }
+    if (online) {
+      onlineTotal += 1
+      if (n.metrics_ready) {
+        totalRxBps += n.net_rx_bps || 0
+        totalTxBps += n.net_tx_bps || 0
+      }
+      if (isNodeHighLoad(n)) {
+        highLoadCount += 1
+      }
+    } else {
+      offlineCount += 1
+    }
+  }
+
+  return {
+    total: all.length,
+    onlineTotal,
+    childTotal,
+    childOnline,
+    offlineCount,
+    highLoadCount,
+    abnormalCount: offlineCount + highLoadCount,
+    totalRxBps,
+    totalTxBps
+  }
+})
+
+const displayedClusterNodes = computed<ClusterNodeItem[]>(() => {
+  const list = overviewClusterNodes.value
+  if (nodeOverviewFilter.value === 'abnormal') {
+    const abnormal = list.filter((n) => (!n.online && n.id !== 'local') || isNodeHighLoad(n))
+    if (abnormal.length > 0) return abnormal
+  }
+  return list
+})
+
+watch(
+  () => clusterOverviewSummary.value.abnormalCount,
+  (count) => {
+    if (count === 0 && nodeOverviewFilter.value === 'abnormal') {
+      nodeOverviewFilter.value = 'all'
+    }
+  }
+)
+
+function toggleAbnormalFilter() {
+  if (clusterOverviewSummary.value.abnormalCount === 0) {
+    nodeOverviewFilter.value = 'all'
+    return
+  }
+  nodeOverviewFilter.value = nodeOverviewFilter.value === 'abnormal' ? 'all' : 'abnormal'
+}
+
+function selectNodeFromOverviewCard(n: ClusterNodeItem) {
+  if (!n.online && n.id !== 'local') return
+  if (n.id === selectedNode.value) return
+  switchActiveNode(n.id)
+}
+
+function formatCompactPair(used?: number, total?: number): string {
+  if (!total || total <= 0) return ''
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let idx = 0
+  let t = total
+  while (t >= 1024 && idx < units.length - 1) {
+    t /= 1024
+    idx++
+  }
+  const scale = Math.pow(1024, idx)
+  const u = Math.max(0, (used || 0) / scale)
+  const fmt = (v: number) => (v >= 10 || idx <= 1 ? v.toFixed(0) : v.toFixed(1))
+  return `${fmt(u)}/${fmt(t)} ${units[idx]}`
+}
+
+function formatShortUptime(sec?: number): string {
+  if (!sec || sec <= 0) return ''
+  const days = Math.floor(sec / 86400)
+  const hours = Math.floor((sec % 86400) / 3600)
+  if (days > 0) return `${days}天`
+  if (hours > 0) return `${hours}小时`
+  return `${Math.max(1, Math.floor(sec / 60))}分`
+}
+
+const activeNodeOnline = computed(() => {
+  if (selectedNode.value === 'local') return true
+  const found = clusterNodes.value.find((n) => n.id === selectedNode.value)
+  return found ? Boolean(found.online) : true
+})
+
+function selectNodeFromMenu(n: ClusterNodeItem) {
+  if (!n.online && n.id !== 'local') return
+  showNodeMenu.value = false
+  switchActiveNode(n.id)
+}
+
+function goClusterManageFromMenu() {
+  showNodeMenu.value = false
+  handleMenuSelect('nodes')
+}
 
 const activeNodeDisplayName = computed(() => {
   if (selectedNode.value !== 'local') {
@@ -424,6 +601,9 @@ async function refreshUnreadCount() {
 async function openNotifyDrawer() {
   showNotifyDrawer.value = true
   loadingDrawerMessages.value = true
+  if (clusterRole.value === 'master' || clusterNodes.value.length > 1) {
+    refreshClusterNodes()
+  }
   try {
     const res = await apiRequest<{ items: NotificationMessageItem[]; unread_count: number }>(
       '/notify/messages?page=1&size=15'
@@ -521,6 +701,12 @@ const menuOptions = computed<MenuOption[]>(() => {
     { label: '系统服务', key: 'services', icon: renderZpIcon('layers', 17) },
     { label: '计划任务', key: 'cron', icon: renderZpIcon('clock', 17) }
   ]
+  if (ps.ecs_installed) {
+    opsChildren.push({ label: '主机融合测评', key: 'ecs', icon: renderZpIcon('sparkles', 17) })
+  }
+  if (ps.netopt_installed) {
+    opsChildren.push({ label: 'BBR 与网络调优', key: 'netopt', icon: renderZpIcon('wifi', 17) })
+  }
 
   if (siderCollapsed.value) {
     return [
@@ -626,6 +812,7 @@ async function fetchHistory() {
 // Subscribe to on-demand 5s WebSocket stream ONLY while Overview tab is active (§1.2 & §9).
 function startMonitorWS() {
   stopMonitorWS()
+  const targetNode = selectedNode.value
   const sock = new WebSocket(buildWSURL('/nodes/local/ws/monitor'))
   monitorWS = sock
 
@@ -633,9 +820,11 @@ function startMonitorWS() {
     wsConnected.value = true
   }
   sock.onmessage = (ev) => {
+    if (selectedNode.value !== targetNode) return
     try {
       const snap = JSON.parse(ev.data) as OverviewResponse
       overview.value = snap
+      overviewOwnerNode.value = targetNode
     } catch {
       // ignore malformed frame
     }
@@ -696,6 +885,9 @@ function handleMenuSelect(key: string) {
   if (next === 'overview') {
     startMonitorWS()
     fetchHistory()
+    if (isMultiNodeCluster.value) {
+      refreshClusterNodes(true)
+    }
   } else {
     stopMonitorWS()
   }
@@ -739,23 +931,36 @@ function formatDuration(sec: number): string {
   return `${Math.max(1, mins)} 分钟`
 }
 
-async function refreshClusterNodes() {
+async function refreshClusterNodes(withLiveTelemetry = false, manual = false) {
+  if (manual) {
+    refreshingCluster.value = true
+  }
   try {
-    const res = await apiRequest<{ role: string; items: ClusterNodeItem[] }>('/nodes')
+    const res = await apiRequest<{ role: string; items: ClusterNodeItem[] }>(
+      withLiveTelemetry ? '/nodes?refresh=1' : '/nodes'
+    )
     clusterRole.value = res.role || 'standalone'
     clusterNodes.value = res.items || []
   } catch {
     // ignore
+  } finally {
+    if (manual) {
+      refreshingCluster.value = false
+    }
   }
 }
 
 function switchActiveNode(nodeId: string) {
-  selectedNode.value = nodeId || 'local'
-  setActiveNodeId(selectedNode.value)
+  const targetNode = nodeId || 'local'
+  selectedNode.value = targetNode
+  setActiveNodeId(targetNode)
   refreshPluginSummary()
   apiRequest<OverviewResponse>('/nodes/local/overview')
     .then((snap) => {
-      overview.value = snap
+      if (selectedNode.value === targetNode) {
+        overview.value = snap
+        overviewOwnerNode.value = targetNode
+      }
     })
     .catch(() => {})
   if (activeTab.value === 'overview') {
@@ -777,12 +982,15 @@ function onSelectNodeFromView(nodeId: string) {
 }
 
 onMounted(() => {
-  refreshClusterNodes()
+  refreshClusterNodes(true)
   refreshUnreadCount()
   refreshPluginSummary()
   apiRequest<OverviewResponse>('/nodes/local/overview')
     .then((snap) => {
-      overview.value = snap
+      if (selectedNode.value === 'local') {
+        overview.value = snap
+        overviewOwnerNode.value = 'local'
+      }
     })
     .catch(() => {})
   startMonitorWS()
@@ -791,7 +999,16 @@ onMounted(() => {
   let tickCounter = 0
   tickTimer = window.setInterval(() => {
     tickCounter += 1
-    if (tickCounter % 30 === 0) {
+    if (document.visibilityState !== 'hidden' && (clusterRole.value === 'master' || clusterNodes.value.length > 1)) {
+      if (activeTab.value === 'overview') {
+        if (tickCounter % 10 === 0) {
+          refreshClusterNodes(true)
+        }
+      } else if (tickCounter % 15 === 0) {
+        refreshClusterNodes(false)
+      }
+    }
+    if (tickCounter % 30 === 0 && document.visibilityState !== 'hidden') {
       refreshUnreadCount()
     }
     if (pendingState.value.active && countdownSec.value > 0) {
@@ -876,7 +1093,91 @@ onUnmounted(() => {
     >
       <n-layout-header bordered class="top-bar">
         <div class="host-bar-left">
+          <!-- Multi-node Master mode: unified switcher pill (single colored status dot + node name + quick alias edit) -->
+          <div v-if="isMultiNodeCluster" class="node-switcher-group">
+            <n-popover
+              v-model:show="showNodeMenu"
+              trigger="click"
+              placement="bottom-start"
+              :show-arrow="false"
+              raw
+            >
+              <template #trigger>
+                <button
+                  type="button"
+                  class="node-switcher-trigger"
+                  :class="{ 'is-open': showNodeMenu }"
+                  title="点击切换当前管理的集群节点"
+                >
+                  <span
+                    class="live-dot"
+                    :class="{
+                      'is-ws': activeNodeOnline && wsConnected,
+                      'is-offline': !activeNodeOnline
+                    }"
+                  ></span>
+                  <strong class="host-name">{{ activeNodeDisplayName }}</strong>
+                  <span class="node-switcher-chevron" :class="{ 'is-open': showNodeMenu }">
+                    <ZpIcon name="chevron-down" :size="13" />
+                  </span>
+                </button>
+              </template>
+
+              <div class="node-dropdown-panel">
+                <div class="node-dropdown-head">
+                  <span>切换管理节点 ({{ clusterNodes.length }})</span>
+                  <button type="button" class="node-dropdown-manage" @click="goClusterManageFromMenu">
+                    集群管理
+                  </button>
+                </div>
+
+                <div class="node-dropdown-list">
+                  <button
+                    v-for="item in clusterNodes"
+                    :key="item.id"
+                    type="button"
+                    class="node-dropdown-item"
+                    :class="{
+                      'is-current': item.id === selectedNode,
+                      'is-disabled': !item.online && item.id !== 'local'
+                    }"
+                    :disabled="!item.online && item.id !== 'local'"
+                    @click="selectNodeFromMenu(item)"
+                  >
+                    <span
+                      class="live-dot is-menu-dot"
+                      :class="{ 'is-offline': !item.online && item.id !== 'local' }"
+                    ></span>
+                    <div class="node-dropdown-item-main">
+                      <div class="node-dropdown-item-top">
+                        <span class="node-dropdown-item-name">{{ item.name || item.hostname || item.id }}</span>
+                        <span v-if="item.id === 'local'" class="node-dropdown-badge is-master">主控</span>
+                        <span v-else-if="!item.online" class="node-dropdown-badge is-off">离线</span>
+                      </div>
+                      <span v-if="item.address" class="node-dropdown-item-sub zp-tabular">{{ item.address }}</span>
+                    </div>
+                  </button>
+                </div>
+              </div>
+            </n-popover>
+
+            <button
+              type="button"
+              class="node-alias-btn"
+              :title="
+                activeNodeRawHostname
+                  ? `修改当前节点显示别名（底层 Hostname: ${activeNodeRawHostname}）`
+                  : '修改当前节点显示别名'
+              "
+              @click="openAliasModal"
+            >
+              <ZpIcon name="edit" :size="13" />
+            </button>
+          </div>
+
+          <!-- Standalone mode: single clickable node identity -->
           <button
+            v-else
             type="button"
             class="host-identity is-clickable"
             :title="
@@ -890,21 +1191,6 @@ onUnmounted(() => {
             <strong class="host-name">{{ activeNodeDisplayName }}</strong>
             <span class="host-edit-hint"><ZpIcon name="edit" :size="13" /></span>
           </button>
-
-          <n-select
-            v-if="clusterRole === 'master' || clusterNodes.length > 1"
-            :value="selectedNode"
-            size="small"
-            style="width: 215px"
-            :options="
-              clusterNodes.map((n) => ({
-                label: `${n.online ? '●' : '○'} ${n.name || n.hostname || n.id}`,
-                value: n.id,
-                disabled: !n.online && n.id !== 'local'
-              }))
-            "
-            @update:value="switchActiveNode"
-          />
 
           <span v-if="overview?.os" class="os-chip">{{ overview.os }}</span>
 
@@ -1147,6 +1433,241 @@ onUnmounted(() => {
                 </n-card>
               </n-gi>
             </n-grid>
+
+            <!-- Cluster & Child Nodes Status Section (Master / Multi-Node Mode) -->
+            <n-card v-if="isMultiNodeCluster" size="small" class="cluster-overview-card">
+              <template #header>
+                <div class="cluster-ov-head">
+                  <div class="cluster-ov-title">
+                    <ZpIcon name="network" :size="17" style="color: var(--zp-accent)" />
+                    <span>集群与子节点状态</span>
+                  </div>
+                  <div class="cluster-ov-pills zp-tabular">
+                    <span class="cluster-pill is-neutral">
+                      主控 1 · 子节点 {{ clusterOverviewSummary.childOnline }}/{{ clusterOverviewSummary.childTotal }} 在线
+                    </span>
+                    <button
+                      v-if="clusterOverviewSummary.offlineCount > 0"
+                      type="button"
+                      class="cluster-pill is-rose is-interactive"
+                      :class="{ 'is-selected': nodeOverviewFilter === 'abnormal' }"
+                      title="点击筛选异常/离线节点"
+                      @click="toggleAbnormalFilter"
+                    >
+                      ● 离线 {{ clusterOverviewSummary.offlineCount }}
+                    </button>
+                    <button
+                      v-if="clusterOverviewSummary.highLoadCount > 0"
+                      type="button"
+                      class="cluster-pill is-amber is-interactive"
+                      :class="{ 'is-selected': nodeOverviewFilter === 'abnormal' }"
+                      title="点击筛选高负载/异常节点"
+                      @click="toggleAbnormalFilter"
+                    >
+                      ▲ 高负载 {{ clusterOverviewSummary.highLoadCount }}
+                    </button>
+                    <span
+                      v-if="clusterOverviewSummary.offlineCount === 0 && clusterOverviewSummary.highLoadCount === 0 && clusterOverviewSummary.childTotal > 0"
+                      class="cluster-pill is-emerald"
+                    >
+                      ● 全部节点运行正常
+                    </span>
+                  </div>
+                </div>
+              </template>
+
+              <template #header-extra>
+                <div class="cluster-ov-actions">
+                  <span v-if="clusterOverviewSummary.onlineTotal > 0" class="cluster-net-summary zp-tabular">
+                    总吞吐
+                    <em class="is-rx">↓ {{ formatRate(clusterOverviewSummary.totalRxBps) }}</em>
+                    <em class="is-tx">↑ {{ formatRate(clusterOverviewSummary.totalTxBps) }}</em>
+                  </span>
+                  <n-button
+                    v-if="nodeOverviewFilter === 'abnormal'"
+                    size="tiny"
+                    quaternary
+                    type="primary"
+                    @click="nodeOverviewFilter = 'all'"
+                  >
+                    显示全部 ({{ clusterOverviewSummary.total }})
+                  </n-button>
+                  <n-button
+                    size="tiny"
+                    quaternary
+                    :loading="refreshingCluster"
+                    title="立即采样刷新所有在线子节点状态"
+                    @click="refreshClusterNodes(true, true)"
+                  >
+                    <template #icon><ZpIcon name="refresh" :size="13" /></template>
+                    刷新
+                  </n-button>
+                  <n-button size="tiny" type="primary" secondary @click="handleMenuSelect('nodes')">
+                    集群管理
+                  </n-button>
+                </div>
+              </template>
+
+              <div class="cluster-node-grid">
+                <div
+                  v-for="nodeItem in displayedClusterNodes"
+                  :key="nodeItem.id"
+                  class="cluster-node-card"
+                  :class="{
+                    'is-current': nodeItem.id === selectedNode,
+                    'is-clickable': (nodeItem.online || nodeItem.id === 'local') && nodeItem.id !== selectedNode,
+                    'is-offline': !nodeItem.online && nodeItem.id !== 'local',
+                    'is-hot': isNodeHighLoad(nodeItem)
+                  }"
+                  :role="(nodeItem.online || nodeItem.id === 'local') && nodeItem.id !== selectedNode ? 'button' : undefined"
+                  :tabindex="(nodeItem.online || nodeItem.id === 'local') && nodeItem.id !== selectedNode ? 0 : undefined"
+                  @click="selectNodeFromOverviewCard(nodeItem)"
+                  @keydown.enter.prevent="selectNodeFromOverviewCard(nodeItem)"
+                  @keydown.space.prevent="selectNodeFromOverviewCard(nodeItem)"
+                >
+                  <div class="cn-top">
+                    <div class="cn-identity">
+                      <span
+                        class="live-dot"
+                        :class="{
+                          'is-ws': nodeItem.id === selectedNode && (nodeItem.online || nodeItem.id === 'local') && wsConnected,
+                          'is-offline': !nodeItem.online && nodeItem.id !== 'local'
+                        }"
+                      ></span>
+                      <strong class="cn-name" :title="nodeItem.name || nodeItem.hostname || nodeItem.id">
+                        {{ nodeItem.name || nodeItem.hostname || nodeItem.id }}
+                      </strong>
+                      <span class="cn-role-badge" :class="nodeItem.id === 'local' ? 'is-master' : 'is-agent'">
+                        {{ nodeItem.id === 'local' ? '主控' : '子节点' }}
+                      </span>
+                    </div>
+
+                    <div class="cn-state">
+                      <span v-if="nodeItem.id === selectedNode" class="cn-status-tag is-current">当前查看</span>
+                      <span v-else-if="!nodeItem.online && nodeItem.id !== 'local'" class="cn-status-tag is-off">离线</span>
+                      <span v-else-if="isNodeHighLoad(nodeItem)" class="cn-status-tag is-hot">高负载</span>
+                      <span v-else class="cn-switch-hint">切换查看 →</span>
+                    </div>
+                  </div>
+
+                  <div class="cn-meta zp-tabular">
+                    <span class="cn-addr">{{ nodeItem.address || nodeItem.hostname || nodeItem.id }}</span>
+                    <span v-if="nodeItem.os" class="cn-os" :title="`${nodeItem.os} (${nodeItem.arch || '-'})`">
+                      {{ nodeItem.os }}
+                    </span>
+                    <span v-if="formatShortUptime(nodeItem.uptime_sec)" class="cn-uptime">
+                      运行 {{ formatShortUptime(nodeItem.uptime_sec) }}
+                    </span>
+                  </div>
+
+                  <template v-if="!nodeItem.online && nodeItem.id !== 'local'">
+                    <div class="cn-offline-box">
+                      <span>反向隧道已断开，无法采集实时负载</span>
+                      <div class="cn-offline-foot">
+                        <span class="zp-tabular">
+                          上次心跳：{{ nodeItem.last_seen_at ? new Date(nodeItem.last_seen_at).toLocaleString() : '-' }}
+                        </span>
+                        <n-button size="tiny" text type="primary" @click.stop="handleMenuSelect('nodes')">
+                          排查 →
+                        </n-button>
+                      </div>
+                    </div>
+                  </template>
+
+                  <template v-else-if="!nodeItem.metrics_ready">
+                    <div class="cn-waiting-box">
+                      隧道在线，正在等待首次遥测采样...
+                    </div>
+                  </template>
+
+                  <template v-else>
+                    <div class="cn-metrics-grid zp-tabular">
+                      <div class="cn-metric-col">
+                        <div class="cn-metric-head">
+                          <span>CPU</span>
+                          <strong :style="{ color: metricStatusColor(nodeItem.cpu_percent || 0) }">
+                            {{ (nodeItem.cpu_percent || 0).toFixed(0) }}%
+                          </strong>
+                        </div>
+                        <div class="cn-mini-track">
+                          <i
+                            :style="{
+                              width: `${Math.min(100, Math.max(0, nodeItem.cpu_percent || 0))}%`,
+                              background: metricStatusColor(nodeItem.cpu_percent || 0)
+                            }"
+                          ></i>
+                        </div>
+                        <div class="cn-metric-sub">
+                          {{ nodeItem.cpu_cores ? `${nodeItem.cpu_cores} Cores` : `Load ${(nodeItem.load1 || 0).toFixed(2)}` }}
+                        </div>
+                      </div>
+
+                      <div class="cn-metric-col">
+                        <div class="cn-metric-head">
+                          <span>内存</span>
+                          <strong :style="{ color: metricStatusColor(nodeItem.mem_percent || 0) }">
+                            {{ (nodeItem.mem_percent || 0).toFixed(0) }}%
+                          </strong>
+                        </div>
+                        <div class="cn-mini-track">
+                          <i
+                            :style="{
+                              width: `${Math.min(100, Math.max(0, nodeItem.mem_percent || 0))}%`,
+                              background: (nodeItem.mem_percent || 0) >= 72 ? metricStatusColor(nodeItem.mem_percent || 0) : 'var(--zp-sky)'
+                            }"
+                          ></i>
+                        </div>
+                        <div class="cn-metric-sub" :title="formatCompactPair(nodeItem.mem_used, nodeItem.mem_total)">
+                          {{ formatCompactPair(nodeItem.mem_used, nodeItem.mem_total) || '物理内存' }}
+                        </div>
+                      </div>
+
+                      <div class="cn-metric-col">
+                        <div class="cn-metric-head">
+                          <span>磁盘</span>
+                          <strong :style="{ color: metricStatusColor(nodeItem.disk_percent || 0) }">
+                            {{ (nodeItem.disk_percent || 0).toFixed(0) }}%
+                          </strong>
+                        </div>
+                        <div class="cn-mini-track">
+                          <i
+                            :style="{
+                              width: `${Math.min(100, Math.max(0, nodeItem.disk_percent || 0))}%`,
+                              background: (nodeItem.disk_percent || 0) >= 72 ? metricStatusColor(nodeItem.disk_percent || 0) : 'var(--zp-emerald)'
+                            }"
+                          ></i>
+                        </div>
+                        <div class="cn-metric-sub" :title="formatCompactPair(nodeItem.disk_used, nodeItem.disk_total)">
+                          {{ formatCompactPair(nodeItem.disk_used, nodeItem.disk_total) || '根分区 /' }}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div class="cn-foot zp-tabular">
+                      <span class="cn-load">
+                        Load <strong>{{ (nodeItem.load1 || 0).toFixed(2) }}</strong>
+                        <template v-if="nodeItem.version"> · v{{ nodeItem.version }}</template>
+                      </span>
+                      <span class="cn-net">
+                        <em class="is-rx">↓ {{ formatRate(nodeItem.net_rx_bps || 0) }}</em>
+                        <em class="is-tx">↑ {{ formatRate(nodeItem.net_tx_bps || 0) }}</em>
+                      </span>
+                    </div>
+                  </template>
+                </div>
+
+                <!-- Empty child-node guide tile when Master mode has 0 enrolled agents -->
+                <div v-if="clusterOverviewSummary.childTotal === 0" class="cluster-empty-guide">
+                  <div class="cluster-empty-text">
+                    <strong>尚未接入受控子节点</strong>
+                    <span>当前已启用 Master 主控模式，受控服务器无需开放入站端口，执行一行命令即可通过反向隧道纳管。</span>
+                  </div>
+                  <n-button size="small" type="primary" secondary @click="handleMenuSelect('nodes')">
+                    + 接入新子节点
+                  </n-button>
+                </div>
+              </div>
+            </n-card>
 
             <!-- Historical Metrics Area Chart Card -->
             <n-card size="small">
@@ -1424,6 +1945,22 @@ onUnmounted(() => {
 
           <template v-else-if="activeTab === 'cron'">
             <CronView :key="selectedNode" />
+          </template>
+
+          <template v-else-if="activeTab === 'ecs'">
+            <ECSBenchView
+              :key="selectedNode"
+              @open-store="openModuleFromStore('store')"
+              @open-module="openModuleFromStore"
+              @plugins-changed="refreshPluginSummary"
+            />
+          </template>
+
+          <template v-else-if="activeTab === 'netopt'">
+            <NetOptView
+              :key="selectedNode"
+              @plugins-changed="refreshPluginSummary"
+            />
           </template>
 
           <template v-else-if="activeTab === 'firewall'">
@@ -1878,10 +2415,224 @@ onUnmounted(() => {
   box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.18);
 }
 
+.live-dot.is-offline {
+  background: var(--zp-text-muted);
+  box-shadow: none;
+  opacity: 0.55;
+}
+
+.live-dot.is-menu-dot {
+  width: 7.5px;
+  height: 7.5px;
+}
+
 .live-dot.is-subtle {
   width: 6.5px;
   height: 6.5px;
   opacity: 0.9;
+}
+
+.node-switcher-group {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  border-radius: 9px;
+  border: 1px solid var(--zp-border-strong);
+  background: var(--zp-bg-elevated);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.node-switcher-group:hover,
+.node-switcher-group:focus-within {
+  border-color: var(--zp-accent);
+}
+
+.node-switcher-trigger {
+  height: 100%;
+  padding: 0 10px 0 11px;
+  border: none;
+  border-radius: 8px 0 0 8px;
+  background: transparent;
+  color: var(--zp-text-primary);
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.node-switcher-trigger:hover,
+.node-switcher-trigger.is-open {
+  background: var(--zp-bg-surface);
+}
+
+.node-switcher-trigger .host-name {
+  font-size: 14px;
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-switcher-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--zp-text-muted);
+  transition: transform 0.18s ease, color 0.15s ease;
+}
+
+.node-switcher-chevron.is-open {
+  transform: rotate(180deg);
+  color: var(--zp-accent);
+}
+
+.node-alias-btn {
+  height: 100%;
+  width: 30px;
+  padding: 0;
+  border: none;
+  border-left: 1px solid var(--zp-border);
+  border-radius: 0 8px 8px 0;
+  background: transparent;
+  color: var(--zp-text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease;
+}
+
+.node-alias-btn:hover {
+  color: var(--zp-accent);
+  background: var(--zp-bg-surface);
+}
+
+.node-dropdown-panel {
+  min-width: 248px;
+  max-width: 310px;
+  margin-top: 6px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--zp-bg-surface);
+  border: 1px solid var(--zp-border-strong);
+  box-shadow: var(--zp-shadow-md);
+}
+
+.node-dropdown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 9px 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--zp-text-muted);
+  border-bottom: 1px solid var(--zp-border);
+  margin-bottom: 4px;
+}
+
+.node-dropdown-manage {
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--zp-accent);
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.node-dropdown-manage:hover {
+  background: var(--zp-accent-soft);
+}
+
+.node-dropdown-list {
+  max-height: 290px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.node-dropdown-item {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--zp-text-primary);
+  font-family: inherit;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.node-dropdown-item:hover:not(.is-disabled) {
+  background: var(--zp-bg-elevated);
+}
+
+.node-dropdown-item.is-current {
+  background: var(--zp-accent-soft);
+}
+
+.node-dropdown-item.is-disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.node-dropdown-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.node-dropdown-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.node-dropdown-item-name {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.node-dropdown-item.is-current .node-dropdown-item-name {
+  color: var(--zp-accent);
+}
+
+.node-dropdown-item-sub {
+  font-size: 11px;
+  color: var(--zp-text-muted);
+}
+
+.node-dropdown-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
+.node-dropdown-badge.is-master {
+  background: var(--zp-sky-soft);
+  color: var(--zp-sky);
+}
+
+.node-dropdown-badge.is-off {
+  background: var(--zp-rose-soft);
+  color: var(--zp-rose);
 }
 
 .os-chip {
@@ -2398,5 +3149,384 @@ onUnmounted(() => {
 
 .kv-row > span:first-child {
   color: var(--zp-text-secondary);
+}
+
+/* Cluster & Child Nodes Overview Card */
+.cluster-ov-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.cluster-ov-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cluster-ov-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.cluster-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+}
+
+.cluster-pill.is-neutral {
+  background: var(--zp-bg-elevated);
+  border-color: var(--zp-border);
+  color: var(--zp-text-secondary);
+}
+
+.cluster-pill.is-emerald {
+  background: var(--zp-emerald-soft);
+  color: var(--zp-emerald);
+}
+
+.cluster-pill.is-amber {
+  background: var(--zp-amber-soft);
+  color: var(--zp-amber);
+}
+
+.cluster-pill.is-rose {
+  background: var(--zp-rose-soft);
+  color: var(--zp-rose);
+}
+
+.cluster-pill.is-interactive {
+  font-family: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: transform 0.14s ease, border-color 0.14s ease;
+}
+
+.cluster-pill.is-interactive:hover,
+.cluster-pill.is-interactive.is-selected {
+  border-color: currentColor;
+}
+
+.cluster-ov-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cluster-net-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--zp-text-secondary);
+  margin-right: 4px;
+}
+
+.cluster-net-summary em,
+.cn-net em {
+  font-style: normal;
+  font-weight: 600;
+}
+
+.cluster-net-summary em.is-rx,
+.cn-net em.is-rx {
+  color: var(--zp-emerald);
+}
+
+.cluster-net-summary em.is-tx,
+.cn-net em.is-tx {
+  color: var(--zp-sky);
+}
+
+.cluster-node-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(292px, 1fr));
+  gap: 12px;
+}
+
+.cluster-node-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--zp-bg-elevated);
+  border: 1px solid var(--zp-border);
+  transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+
+.cluster-node-card.is-clickable {
+  cursor: pointer;
+}
+
+.cluster-node-card.is-clickable:hover,
+.cluster-node-card.is-clickable:focus-visible {
+  border-color: var(--zp-accent);
+  background: var(--zp-bg-surface);
+  box-shadow: var(--zp-shadow-sm);
+  outline: none;
+}
+
+.cluster-node-card.is-current {
+  border-color: var(--zp-accent);
+  background: var(--zp-bg-surface);
+  box-shadow: 0 0 0 1px var(--zp-accent-soft), var(--zp-shadow-sm);
+}
+
+.cluster-node-card.is-hot:not(.is-current) {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.cluster-node-card.is-offline {
+  border-color: rgba(239, 68, 68, 0.28);
+  opacity: 0.88;
+}
+
+.cn-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cn-identity {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cn-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--zp-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cn-role-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  flex-shrink: 0;
+}
+
+.cn-role-badge.is-master {
+  background: var(--zp-sky-soft);
+  color: var(--zp-sky);
+}
+
+.cn-role-badge.is-agent {
+  background: var(--zp-code-bg);
+  color: var(--zp-text-secondary);
+}
+
+.cn-state {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.cn-status-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1.5px 7px;
+  border-radius: 6px;
+}
+
+.cn-status-tag.is-current {
+  background: var(--zp-accent-soft);
+  color: var(--zp-accent);
+}
+
+.cn-status-tag.is-off {
+  background: var(--zp-rose-soft);
+  color: var(--zp-rose);
+}
+
+.cn-status-tag.is-hot {
+  background: var(--zp-amber-soft);
+  color: var(--zp-amber);
+}
+
+.cn-switch-hint {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--zp-text-muted);
+  opacity: 0.72;
+  transition: color 0.15s ease, opacity 0.15s ease;
+}
+
+.cluster-node-card.is-clickable:hover .cn-switch-hint {
+  color: var(--zp-accent);
+  opacity: 1;
+}
+
+.cn-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--zp-text-muted);
+  min-width: 0;
+}
+
+.cn-addr {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: var(--zp-text-secondary);
+  flex-shrink: 0;
+}
+
+.cn-os {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.cn-uptime {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.cn-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 9px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  background: var(--zp-bg-surface);
+  border: 1px solid var(--zp-border);
+}
+
+.cluster-node-card.is-current .cn-metrics-grid,
+.cluster-node-card.is-clickable:hover .cn-metrics-grid {
+  background: var(--zp-bg-elevated);
+}
+
+.cn-metric-col {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cn-metric-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--zp-text-secondary);
+}
+
+.cn-metric-head strong {
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.cn-mini-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--zp-border-strong);
+  overflow: hidden;
+}
+
+.cn-mini-track > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.28s ease;
+}
+
+.cn-metric-sub {
+  font-size: 10.5px;
+  color: var(--zp-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cn-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--zp-text-muted);
+}
+
+.cn-load strong {
+  color: var(--zp-text-secondary);
+  font-weight: 600;
+}
+
+.cn-net {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cn-offline-box,
+.cn-waiting-box {
+  padding: 10px 11px;
+  border-radius: 9px;
+  font-size: 12px;
+  background: var(--zp-bg-surface);
+  border: 1px dashed var(--zp-border-strong);
+  color: var(--zp-text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cn-offline-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.cluster-empty-guide {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--zp-border-strong);
+  background: var(--zp-bg-elevated);
+}
+
+.cluster-empty-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--zp-text-secondary);
+}
+
+.cluster-empty-text strong {
+  font-size: 13px;
+  color: var(--zp-text-primary);
 }
 </style>

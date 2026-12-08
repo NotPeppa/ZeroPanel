@@ -2,9 +2,12 @@ package store
 
 import (
 	"context"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
+	"os"
 	"strings"
 	"time"
 )
@@ -297,7 +300,12 @@ func (s *Store) GetCertificate(ctx context.Context, id int64) (*Certificate, err
 		`SELECT id, name, domains, source, challenge_type, dns_account_id, acme_email, acme_directory, acct_key_enc,
 		        cert_path, key_path, issuer, not_before, not_after, auto_renew, last_renew_status, last_renew_error, created_at, updated_at
 		 FROM certificates WHERE id = ?`, id)
-	return scanCert(row)
+	c, err := scanCert(row)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.SyncCertificateFromDisk(ctx, c)
+	return c, nil
 }
 
 func (s *Store) ListCertificates(ctx context.Context) ([]Certificate, error) {
@@ -308,17 +316,170 @@ func (s *Store) ListCertificates(ctx context.Context) ([]Certificate, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 
 	var list []Certificate
 	for rows.Next() {
 		c, err := scanCertRows(rows)
 		if err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
 		list = append(list, *c)
 	}
-	return list, rows.Err()
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	// Close rows before SyncCertificateFromDisk runs any UPDATE on the single-connection SQLite pool.
+	_ = rows.Close()
+
+	for i := range list {
+		_, _ = s.SyncCertificateFromDisk(ctx, &list[i])
+	}
+	return list, nil
+}
+
+// SyncCertificateFromDisk re-parses the PEM certificate at c.CertPath (when present on disk)
+// and updates both c and the persisted SQLite record if validity, issuer, or SAN domains changed.
+func (s *Store) SyncCertificateFromDisk(ctx context.Context, c *Certificate) (bool, error) {
+	if c == nil || strings.TrimSpace(c.CertPath) == "" {
+		return false, nil
+	}
+	info, err := os.Stat(c.CertPath)
+	if err != nil || info.IsDir() || info.Size() <= 0 || info.Size() > 1<<20 {
+		return false, nil
+	}
+	certPEM, err := os.ReadFile(c.CertPath)
+	if err != nil {
+		return false, nil
+	}
+	leaf, err := parseLeafCertFromPEM(certPEM)
+	if err != nil {
+		return false, nil
+	}
+
+	nb := leaf.NotBefore.UTC().Truncate(time.Second)
+	na := leaf.NotAfter.UTC().Truncate(time.Second)
+	dbNB := c.NotBefore.UTC().Truncate(time.Second)
+	dbNA := c.NotAfter.UTC().Truncate(time.Second)
+
+	issuer := extractCertIssuer(leaf, c.Issuer)
+	domains := extractCertDomains(leaf)
+	if len(domains) == 0 {
+		domains = c.Domains
+	}
+
+	domainsChanged := !equalDomainsFold(c.Domains, domains)
+	if dbNB.Equal(nb) && dbNA.Equal(na) && c.Issuer == issuer && !domainsChanged {
+		return false, nil
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	c.NotBefore = nb
+	c.NotAfter = na
+	c.Issuer = issuer
+	if domainsChanged {
+		c.Domains = domains
+	}
+	c.UpdatedAt = now
+
+	domBytes, _ := json.Marshal(c.Domains)
+	_, err = s.db.ExecContext(ctx,
+		`UPDATE certificates SET domains = ?, issuer = ?, not_before = ?, not_after = ?, updated_at = ? WHERE id = ?`,
+		string(domBytes), c.Issuer, nb.Format(time.RFC3339), na.Format(time.RFC3339), now.Format(time.RFC3339), c.ID)
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func parseLeafCertFromPEM(certPEM []byte) (*x509.Certificate, error) {
+	var firstCert *x509.Certificate
+	rest := certPEM
+	for len(rest) > 0 {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		parsed, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			if firstCert != nil {
+				return firstCert, nil
+			}
+			return nil, err
+		}
+		if !parsed.IsCA {
+			return parsed, nil
+		}
+		if firstCert == nil {
+			firstCert = parsed
+		}
+	}
+	if firstCert != nil {
+		return firstCert, nil
+	}
+	return nil, errors.New("no X.509 certificate PEM block found")
+}
+
+func extractCertIssuer(leaf *x509.Certificate, fallback string) string {
+	if len(leaf.Issuer.Organization) > 0 && leaf.Issuer.Organization[0] == "ZeroPanel Self-Signed" {
+		return "ZeroPanel Self-Signed"
+	}
+	issuer := strings.TrimSpace(leaf.Issuer.CommonName)
+	if issuer == "" && len(leaf.Issuer.Organization) > 0 {
+		issuer = strings.TrimSpace(leaf.Issuer.Organization[0])
+	}
+	if issuer == "" {
+		if fallback != "" {
+			return fallback
+		}
+		return "Custom"
+	}
+	return issuer
+}
+
+func extractCertDomains(leaf *x509.Certificate) []string {
+	seen := make(map[string]bool)
+	var domains []string
+	for _, d := range leaf.DNSNames {
+		d = strings.TrimSpace(d)
+		key := strings.ToLower(d)
+		if d != "" && !seen[key] {
+			seen[key] = true
+			domains = append(domains, d)
+		}
+	}
+	if len(domains) == 0 {
+		if cn := strings.TrimSpace(leaf.Subject.CommonName); cn != "" {
+			domains = append(domains, cn)
+		}
+	}
+	if len(domains) == 0 {
+		for _, ip := range leaf.IPAddresses {
+			s := ip.String()
+			if s != "" && !seen[s] {
+				seen[s] = true
+				domains = append(domains, s)
+			}
+		}
+	}
+	return domains
+}
+
+func equalDomainsFold(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !strings.EqualFold(strings.TrimSpace(a[i]), strings.TrimSpace(b[i])) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Store) DeleteCertificate(ctx context.Context, id int64) error {

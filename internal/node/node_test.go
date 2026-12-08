@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"testing"
 	"time"
@@ -113,5 +114,57 @@ func TestCrossNodeIdentityTokenVerificationAndScopeIsolation(t *testing.T) {
 	}, now)
 	if _, err := agentVerifier.Verify(otherTok, "GET", "/api/v1/nodes/local/overview", now); !errors.Is(err, ipc.ErrScopeMismatch) {
 		t.Fatalf("expected ErrScopeMismatch for wrong target node token, got %v", err)
+	}
+}
+
+func TestClockOffsetAutoCalibrationForDriftedAgents(t *testing.T) {
+	tmp := t.TempDir()
+	caCert, caKey, caCertPEM, err := EnsureClusterCA(
+		filepath.Join(tmp, "cluster_ca.crt"),
+		filepath.Join(tmp, "cluster_ca.key"),
+	)
+	if err != nil {
+		t.Fatalf("EnsureClusterCA failed: %v", err)
+	}
+
+	csrPEM, agentKeyPEM, err := GenerateAgentCSR("oracle-arm64")
+	if err != nil {
+		t.Fatalf("GenerateAgentCSR failed: %v", err)
+	}
+	nodeID := "node-4xuftuhu"
+	agentCertPEM, _, err := SignAgentCSR(csrPEM, nodeID, caCert, caKey)
+	if err != nil {
+		t.Fatalf("SignAgentCSR failed: %v", err)
+	}
+
+	for _, skew := range []time.Duration{-184 * time.Second, 2 * time.Hour} {
+		masterNow := time.Now().UTC().Truncate(time.Second)
+		driftedAgentNow := masterNow.Add(skew)
+
+		// 1. Uncalibrated proof signed with driftedAgentNow fails Master's ±60s replay window
+		badHdrs, err := BuildTunnelHandshakeHeadersAt(nodeID, "0.1.4", agentCertPEM, agentKeyPEM, driftedAgentNow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyTunnelHandshake(nodeID, badHdrs[HeaderTunnelCertB64], badHdrs[HeaderTunnelProof], caCertPEM, masterNow); err == nil {
+			t.Fatalf("expected uncalibrated %v skew proof to fail verification", skew)
+		}
+
+		// 2. Agent parses Master's standard HTTP Date header from the rejected handshake response
+		dateHdr := masterNow.Format(http.TimeFormat)
+		offsetSec, ok := parseServerClockOffsetSec(dateHdr, driftedAgentNow, driftedAgentNow.Add(40*time.Millisecond))
+		if !ok {
+			t.Fatalf("expected HTTP Date %q to parse cleanly", dateHdr)
+		}
+
+		// 3. Re-signing with calibrated offset passes Master's strict ±60s verification immediately
+		calibratedAt := driftedAgentNow.Add(time.Duration(offsetSec) * time.Second)
+		goodHdrs, err := BuildTunnelHandshakeHeadersAt(nodeID, "0.1.4", agentCertPEM, agentKeyPEM, calibratedAt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyTunnelHandshake(nodeID, goodHdrs[HeaderTunnelCertB64], goodHdrs[HeaderTunnelProof], caCertPEM, masterNow); err != nil {
+			t.Fatalf("expected calibrated proof for skew=%v (offsetSec=%d) to pass, got: %v", skew, offsetSec, err)
+		}
 	}
 }

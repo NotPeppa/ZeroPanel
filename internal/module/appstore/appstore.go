@@ -14,8 +14,10 @@ import (
 
 	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/ipc"
+	"github.com/NotPeppa/ZeroPanel/internal/module/ecs"
 	"github.com/NotPeppa/ZeroPanel/internal/module/fail2ban"
 	"github.com/NotPeppa/ZeroPanel/internal/module/ftp"
+	"github.com/NotPeppa/ZeroPanel/internal/module/netopt"
 	phpMod "github.com/NotPeppa/ZeroPanel/internal/module/php"
 	"github.com/NotPeppa/ZeroPanel/internal/recipe"
 	"github.com/NotPeppa/ZeroPanel/internal/security"
@@ -150,9 +152,11 @@ func (m *Module) handlePluginsSummary(w http.ResponseWriter, r *http.Request) {
 	_, dockerSockErr := os.Stat("/var/run/docker.sock")
 	dockerInst := m.checkDevOverlay(ctx, "dev_plugin_docker", dockerBinErr == nil || dockerSockErr == nil)
 
-	// Fail2ban & FTP
+	// Fail2ban, FTP & ECS Benchmark
 	f2bInst := fail2ban.IsInstalled(ctx, m.plat, m.store)
 	ftpInst := ftp.IsInstalled(ctx, m.plat, m.store)
+	ecsInst := m.checkDevOverlay(ctx, "dev_plugin_ecs", ecs.IsInstalled(m.cfg))
+	netoptInst := netopt.IsInstalled(ctx, m.cfg, m.store)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"websites_ready":         websitesReady,
@@ -165,6 +169,8 @@ func (m *Module) handlePluginsSummary(w http.ResponseWriter, r *http.Request) {
 		"docker_installed":       dockerInst,
 		"fail2ban_installed":     f2bInst,
 		"ftp_installed":          ftpInst,
+		"ecs_installed":          ecsInst,
+		"netopt_installed":       netoptInst,
 	})
 }
 

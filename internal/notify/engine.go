@@ -45,15 +45,22 @@ func SecretKeysForType(chType string) []string {
 }
 
 type NodeResourceOverride struct {
-	Enabled           bool    `json:"enabled"`
-	CPUEnabled        bool    `json:"cpu_enabled"`
-	CPUThreshold      float64 `json:"cpu_threshold"`
-	CPUSustainMinutes int     `json:"cpu_sustain_minutes"`
-	MemEnabled        bool    `json:"mem_enabled"`
-	MemThreshold      float64 `json:"mem_threshold"`
-	MemSustainMinutes int     `json:"mem_sustain_minutes"`
-	DiskEnabled       bool    `json:"disk_enabled"`
-	DiskThreshold     float64 `json:"disk_threshold"`
+	Enabled             bool    `json:"enabled"`
+	CPUEnabled          bool    `json:"cpu_enabled"`
+	CPUThreshold        float64 `json:"cpu_threshold"`
+	CPUSustainMinutes   int     `json:"cpu_sustain_minutes"`
+	MemEnabled          bool    `json:"mem_enabled"`
+	MemThreshold        float64 `json:"mem_threshold"`
+	MemSustainMinutes   int     `json:"mem_sustain_minutes"`
+	DiskEnabled         bool    `json:"disk_enabled"`
+	DiskThreshold       float64 `json:"disk_threshold"`
+	NetUnit             string  `json:"net_unit"`
+	NetTxEnabled        bool    `json:"net_tx_enabled"`
+	NetTxThreshold      float64 `json:"net_tx_threshold"`
+	NetTxSustainMinutes int     `json:"net_tx_sustain_minutes"`
+	NetRxEnabled        bool    `json:"net_rx_enabled"`
+	NetRxThreshold      float64 `json:"net_rx_threshold"`
+	NetRxSustainMinutes int     `json:"net_rx_sustain_minutes"`
 }
 
 type AlertPolicy struct {
@@ -68,6 +75,13 @@ type AlertPolicy struct {
 	MemSustainMinutes    int                             `json:"mem_sustain_minutes"`
 	DiskEnabled          bool                            `json:"disk_enabled"`
 	DiskThreshold        float64                         `json:"disk_threshold"`
+	NetUnit              string                          `json:"net_unit"`
+	NetTxEnabled         bool                            `json:"net_tx_enabled"`
+	NetTxThreshold       float64                         `json:"net_tx_threshold"`
+	NetTxSustainMinutes  int                             `json:"net_tx_sustain_minutes"`
+	NetRxEnabled         bool                            `json:"net_rx_enabled"`
+	NetRxThreshold       float64                         `json:"net_rx_threshold"`
+	NetRxSustainMinutes  int                             `json:"net_rx_sustain_minutes"`
 	NodeOverrides        map[string]NodeResourceOverride `json:"node_overrides"`
 	CertExpiryEnabled    bool                            `json:"cert_expiry_enabled"`
 	CertExpiryDays       int                             `json:"cert_expiry_days"`
@@ -96,6 +110,13 @@ func DefaultAlertPolicy() AlertPolicy {
 		MemSustainMinutes:    3,
 		DiskEnabled:          true,
 		DiskThreshold:        85,
+		NetUnit:              "mbps",
+		NetTxEnabled:         false,
+		NetTxThreshold:       100,
+		NetTxSustainMinutes:  3,
+		NetRxEnabled:         false,
+		NetRxThreshold:       100,
+		NetRxSustainMinutes:  3,
 		NodeOverrides:        map[string]NodeResourceOverride{},
 		CertExpiryEnabled:    true,
 		CertExpiryDays:       14,
@@ -110,6 +131,27 @@ func DefaultAlertPolicy() AlertPolicy {
 		MarkdownTemplate:     DefaultMarkdownTemplate,
 		PlainTemplate:        DefaultPlainTemplate,
 	}
+}
+
+func sanitizeNetUnit(u string) string {
+	if strings.EqualFold(strings.TrimSpace(u), "mbs") {
+		return "mbs"
+	}
+	return "mbps"
+}
+
+func defaultNetThreshold(unit string) float64 {
+	if unit == "mbs" {
+		return 10
+	}
+	return 100
+}
+
+func convertBytesPerSecToUnit(bps uint64, unit string) (float64, string) {
+	if sanitizeNetUnit(unit) == "mbs" {
+		return float64(bps) / (1024.0 * 1024.0), "MB/s"
+	}
+	return (float64(bps) * 8.0) / 1_000_000.0, "Mbps"
 }
 
 func sanitizeNodeOverride(ov NodeResourceOverride) NodeResourceOverride {
@@ -128,6 +170,19 @@ func sanitizeNodeOverride(ov NodeResourceOverride) NodeResourceOverride {
 	if ov.DiskThreshold <= 0 || ov.DiskThreshold > 100 {
 		ov.DiskThreshold = 85
 	}
+	ov.NetUnit = sanitizeNetUnit(ov.NetUnit)
+	if ov.NetTxSustainMinutes < 1 {
+		ov.NetTxSustainMinutes = 1
+	}
+	if ov.NetRxSustainMinutes < 1 {
+		ov.NetRxSustainMinutes = 1
+	}
+	if ov.NetTxThreshold <= 0 {
+		ov.NetTxThreshold = defaultNetThreshold(ov.NetUnit)
+	}
+	if ov.NetRxThreshold <= 0 {
+		ov.NetRxThreshold = defaultNetThreshold(ov.NetUnit)
+	}
 	return ov
 }
 
@@ -142,15 +197,22 @@ func (pol AlertPolicy) EffectiveResourcePolicy(nodeID string) NodeResourceOverri
 		}
 	}
 	return sanitizeNodeOverride(NodeResourceOverride{
-		Enabled:           true,
-		CPUEnabled:        pol.CPUEnabled,
-		CPUThreshold:      pol.CPUThreshold,
-		CPUSustainMinutes: pol.CPUSustainMinutes,
-		MemEnabled:        pol.MemEnabled,
-		MemThreshold:      pol.MemThreshold,
-		MemSustainMinutes: pol.MemSustainMinutes,
-		DiskEnabled:       pol.DiskEnabled,
-		DiskThreshold:     pol.DiskThreshold,
+		Enabled:             true,
+		CPUEnabled:          pol.CPUEnabled,
+		CPUThreshold:        pol.CPUThreshold,
+		CPUSustainMinutes:   pol.CPUSustainMinutes,
+		MemEnabled:          pol.MemEnabled,
+		MemThreshold:        pol.MemThreshold,
+		MemSustainMinutes:   pol.MemSustainMinutes,
+		DiskEnabled:         pol.DiskEnabled,
+		DiskThreshold:       pol.DiskThreshold,
+		NetUnit:             pol.NetUnit,
+		NetTxEnabled:        pol.NetTxEnabled,
+		NetTxThreshold:      pol.NetTxThreshold,
+		NetTxSustainMinutes: pol.NetTxSustainMinutes,
+		NetRxEnabled:        pol.NetRxEnabled,
+		NetRxThreshold:      pol.NetRxThreshold,
+		NetRxSustainMinutes: pol.NetRxSustainMinutes,
 	})
 }
 
@@ -167,20 +229,24 @@ type Engine struct {
 	sealBox *security.SealBox
 	hooks   Hooks
 
-	mu          sync.Mutex
-	cpuStreaks  map[string]int
-	memStreaks  map[string]int
-	firingState map[string]bool // event_key -> currently in firing state (for recovery notifications)
+	mu           sync.Mutex
+	cpuStreaks   map[string]int
+	memStreaks   map[string]int
+	netTxStreaks map[string]int
+	netRxStreaks map[string]int
+	firingState  map[string]bool // event_key -> currently in firing state (for recovery notifications)
 }
 
 func NewEngine(st *store.Store, sealBox *security.SealBox, hooks Hooks) *Engine {
 	return &Engine{
-		store:       st,
-		sealBox:     sealBox,
-		hooks:       hooks,
-		cpuStreaks:  make(map[string]int),
-		memStreaks:  make(map[string]int),
-		firingState: make(map[string]bool),
+		store:        st,
+		sealBox:      sealBox,
+		hooks:        hooks,
+		cpuStreaks:   make(map[string]int),
+		memStreaks:   make(map[string]int),
+		netTxStreaks: make(map[string]int),
+		netRxStreaks: make(map[string]int),
+		firingState:  make(map[string]bool),
 	}
 }
 
@@ -202,6 +268,19 @@ func (e *Engine) LoadPolicy(ctx context.Context) AlertPolicy {
 	}
 	if pol.MemSustainMinutes < 1 {
 		pol.MemSustainMinutes = 1
+	}
+	pol.NetUnit = sanitizeNetUnit(pol.NetUnit)
+	if pol.NetTxSustainMinutes < 1 {
+		pol.NetTxSustainMinutes = 1
+	}
+	if pol.NetRxSustainMinutes < 1 {
+		pol.NetRxSustainMinutes = 1
+	}
+	if pol.NetTxThreshold <= 0 {
+		pol.NetTxThreshold = defaultNetThreshold(pol.NetUnit)
+	}
+	if pol.NetRxThreshold <= 0 {
+		pol.NetRxThreshold = defaultNetThreshold(pol.NetUnit)
 	}
 	if pol.CertExpiryDays < 1 {
 		pol.CertExpiryDays = 7
@@ -243,6 +322,19 @@ func (e *Engine) SavePolicy(ctx context.Context, pol AlertPolicy) error {
 	}
 	if pol.MemSustainMinutes < 1 {
 		pol.MemSustainMinutes = 1
+	}
+	pol.NetUnit = sanitizeNetUnit(pol.NetUnit)
+	if pol.NetTxSustainMinutes < 1 {
+		pol.NetTxSustainMinutes = 1
+	}
+	if pol.NetRxSustainMinutes < 1 {
+		pol.NetRxSustainMinutes = 1
+	}
+	if pol.NetTxThreshold <= 0 {
+		pol.NetTxThreshold = defaultNetThreshold(pol.NetUnit)
+	}
+	if pol.NetRxThreshold <= 0 {
+		pol.NetRxThreshold = defaultNetThreshold(pol.NetUnit)
 	}
 	if pol.CertExpiryDays < 1 {
 		pol.CertExpiryDays = 1
@@ -484,6 +576,11 @@ func channelSubscribes(events []string, category string) bool {
 
 // EvaluateResourceSample checks CPU, Memory, and Disk thresholds (+ sustained streaks and hysteresis recovery).
 func (e *Engine) EvaluateResourceSample(ctx context.Context, nodeID, hostname string, cpuPct, memPct, diskPct float64) {
+	e.EvaluateResourceSampleWithNet(ctx, nodeID, hostname, cpuPct, memPct, diskPct, 0, 0)
+}
+
+// EvaluateResourceSampleWithNet checks CPU, Memory, Disk, and Network Rx/Tx bandwidth thresholds (+ sustained streaks and hysteresis recovery).
+func (e *Engine) EvaluateResourceSampleWithNet(ctx context.Context, nodeID, hostname string, cpuPct, memPct, diskPct float64, netRxBps, netTxBps uint64) {
 	if e == nil || e.store == nil {
 		return
 	}
@@ -498,22 +595,34 @@ func (e *Engine) EvaluateResourceSample(ctx context.Context, nodeID, hostname st
 	cpuKey := "resource.cpu." + nodeID
 	memKey := "resource.mem." + nodeID
 	diskKey := "resource.disk." + nodeID
+	netTxKey := "resource.net_tx." + nodeID
+	netRxKey := "resource.net_rx." + nodeID
 
 	if !eff.Enabled {
 		e.mu.Lock()
 		delete(e.cpuStreaks, nodeID)
 		delete(e.memStreaks, nodeID)
+		delete(e.netTxStreaks, nodeID)
+		delete(e.netRxStreaks, nodeID)
 		delete(e.firingState, cpuKey)
 		delete(e.firingState, memKey)
 		delete(e.firingState, diskKey)
+		delete(e.firingState, netTxKey)
+		delete(e.firingState, netRxKey)
 		e.mu.Unlock()
 		return
 	}
 
+	txVal, netUnitLabel := convertBytesPerSecToUnit(netTxBps, eff.NetUnit)
+	rxVal, _ := convertBytesPerSecToUnit(netRxBps, eff.NetUnit)
+
 	e.mu.Lock()
 	// 1. CPU
 	var fireCPU, recoverCPU bool
-	if eff.CPUEnabled && cpuPct >= eff.CPUThreshold {
+	if !eff.CPUEnabled {
+		e.cpuStreaks[nodeID] = 0
+		delete(e.firingState, cpuKey)
+	} else if cpuPct >= eff.CPUThreshold {
 		e.cpuStreaks[nodeID]++
 		if e.cpuStreaks[nodeID] >= eff.CPUSustainMinutes {
 			fireCPU = true
@@ -529,7 +638,10 @@ func (e *Engine) EvaluateResourceSample(ctx context.Context, nodeID, hostname st
 
 	// 2. Memory
 	var fireMem, recoverMem bool
-	if eff.MemEnabled && memPct >= eff.MemThreshold {
+	if !eff.MemEnabled {
+		e.memStreaks[nodeID] = 0
+		delete(e.firingState, memKey)
+	} else if memPct >= eff.MemThreshold {
 		e.memStreaks[nodeID]++
 		if e.memStreaks[nodeID] >= eff.MemSustainMinutes {
 			fireMem = true
@@ -545,12 +657,52 @@ func (e *Engine) EvaluateResourceSample(ctx context.Context, nodeID, hostname st
 
 	// 3. Disk
 	var fireDisk, recoverDisk bool
-	if eff.DiskEnabled && diskPct >= eff.DiskThreshold {
+	if !eff.DiskEnabled {
+		delete(e.firingState, diskKey)
+	} else if diskPct >= eff.DiskThreshold {
 		fireDisk = true
 		e.firingState[diskKey] = true
 	} else if e.firingState[diskKey] && diskPct <= eff.DiskThreshold-2 {
 		delete(e.firingState, diskKey)
 		recoverDisk = pol.NotifyRecovery
+	}
+
+	// 4. Outbound Upload Bandwidth (Tx)
+	var fireNetTx, recoverNetTx bool
+	if !eff.NetTxEnabled {
+		e.netTxStreaks[nodeID] = 0
+		delete(e.firingState, netTxKey)
+	} else if txVal >= eff.NetTxThreshold {
+		e.netTxStreaks[nodeID]++
+		if e.netTxStreaks[nodeID] >= eff.NetTxSustainMinutes {
+			fireNetTx = true
+			e.firingState[netTxKey] = true
+		}
+	} else {
+		e.netTxStreaks[nodeID] = 0
+		if e.firingState[netTxKey] && txVal <= eff.NetTxThreshold*0.85 {
+			delete(e.firingState, netTxKey)
+			recoverNetTx = pol.NotifyRecovery
+		}
+	}
+
+	// 5. Inbound Download Bandwidth (Rx)
+	var fireNetRx, recoverNetRx bool
+	if !eff.NetRxEnabled {
+		e.netRxStreaks[nodeID] = 0
+		delete(e.firingState, netRxKey)
+	} else if rxVal >= eff.NetRxThreshold {
+		e.netRxStreaks[nodeID]++
+		if e.netRxStreaks[nodeID] >= eff.NetRxSustainMinutes {
+			fireNetRx = true
+			e.firingState[netRxKey] = true
+		}
+	} else {
+		e.netRxStreaks[nodeID] = 0
+		if e.firingState[netRxKey] && rxVal <= eff.NetRxThreshold*0.85 {
+			delete(e.firingState, netRxKey)
+			recoverNetRx = pol.NotifyRecovery
+		}
 	}
 	e.mu.Unlock()
 
@@ -629,6 +781,58 @@ func (e *Engine) EvaluateResourceSample(ctx context.Context, nodeID, hostname st
 			Hostname: hostname,
 			Title:    fmt.Sprintf("磁盘空间使用率已回落正常 (%.1f%%)", diskPct),
 			Body:     fmt.Sprintf("根分区磁盘使用率已降至 %.1f%%。", diskPct),
+		}, true)
+	}
+
+	if fireNetTx {
+		sev := "warning"
+		if txVal >= eff.NetTxThreshold*1.5 {
+			sev = "critical"
+		}
+		_, _ = e.Emit(ctx, Message{
+			EventKey: netTxKey,
+			Category: "resource",
+			Severity: sev,
+			NodeID:   nodeID,
+			Hostname: hostname,
+			Title:    fmt.Sprintf("出站上行带宽持续过高 (%.1f %s)", txVal, netUnitLabel),
+			Body:     fmt.Sprintf("节点出站上行速率已连续 %d 分钟达到 %.1f %s（告警阈值 %.1f %s），请排查异常外发流量或高并发响应。", eff.NetTxSustainMinutes, txVal, netUnitLabel, eff.NetTxThreshold, netUnitLabel),
+		}, false)
+	} else if recoverNetTx {
+		_, _ = e.Emit(ctx, Message{
+			EventKey: netTxKey,
+			Category: "resource",
+			Severity: "recovery",
+			NodeID:   nodeID,
+			Hostname: hostname,
+			Title:    fmt.Sprintf("出站上行带宽已恢复正常 (%.1f %s)", txVal, netUnitLabel),
+			Body:     fmt.Sprintf("节点出站上行速率已回落至 %.1f %s（低于告警阈值 %.1f %s）。", txVal, netUnitLabel, eff.NetTxThreshold, netUnitLabel),
+		}, true)
+	}
+
+	if fireNetRx {
+		sev := "warning"
+		if rxVal >= eff.NetRxThreshold*1.5 {
+			sev = "critical"
+		}
+		_, _ = e.Emit(ctx, Message{
+			EventKey: netRxKey,
+			Category: "resource",
+			Severity: sev,
+			NodeID:   nodeID,
+			Hostname: hostname,
+			Title:    fmt.Sprintf("入站下行带宽持续过高 (%.1f %s)", rxVal, netUnitLabel),
+			Body:     fmt.Sprintf("节点入站下行速率已连续 %d 分钟达到 %.1f %s（告警阈值 %.1f %s），请排查异常入站流量、大体积拉取或流量攻击。", eff.NetRxSustainMinutes, rxVal, netUnitLabel, eff.NetRxThreshold, netUnitLabel),
+		}, false)
+	} else if recoverNetRx {
+		_, _ = e.Emit(ctx, Message{
+			EventKey: netRxKey,
+			Category: "resource",
+			Severity: "recovery",
+			NodeID:   nodeID,
+			Hostname: hostname,
+			Title:    fmt.Sprintf("入站下行带宽已恢复正常 (%.1f %s)", rxVal, netUnitLabel),
+			Body:     fmt.Sprintf("节点入站下行速率已回落至 %.1f %s（低于告警阈值 %.1f %s）。", rxVal, netUnitLabel, eff.NetRxThreshold, netUnitLabel),
 		}, true)
 	}
 }

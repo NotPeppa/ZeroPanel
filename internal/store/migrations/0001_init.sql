@@ -346,3 +346,18 @@ CREATE TABLE IF NOT EXISTS ftp_users (
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ecs_reports (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    preset        TEXT NOT NULL DEFAULT 'quick',
+    options_json  TEXT NOT NULL DEFAULT '{}',
+    duration_sec  INTEGER NOT NULL DEFAULT 0,
+    overall_score INTEGER NOT NULL DEFAULT 0,
+    grade         TEXT NOT NULL DEFAULT 'B',
+    headline      TEXT NOT NULL DEFAULT '',
+    analysis_json TEXT NOT NULL DEFAULT '{}',
+    raw_output    TEXT NOT NULL DEFAULT '',
+    share_url     TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ecs_reports_created ON ecs_reports(created_at DESC);

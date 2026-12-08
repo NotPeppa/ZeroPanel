@@ -166,6 +166,12 @@ func SignAgentCSR(csrPEM []byte, nodeID string, caCert *x509.Certificate, caKey 
 
 // BuildTunnelHandshakeHeaders produces CA-bound client certificate + ECDSA proof-of-possession headers for `/_tunnel/ws`.
 func BuildTunnelHandshakeHeaders(nodeID, agentVersion string, certPEM, keyPEM []byte) (map[string]string, error) {
+	return BuildTunnelHandshakeHeadersAt(nodeID, agentVersion, certPEM, keyPEM, time.Now())
+}
+
+// BuildTunnelHandshakeHeadersAt signs `/_tunnel/ws` proof-of-possession headers at a caller-supplied reference time
+// (allowing Agents on clock-drifted VMs to apply an HTTP `Date`-derived offset without weakening Master's ±60s replay window).
+func BuildTunnelHandshakeHeadersAt(nodeID, agentVersion string, certPEM, keyPEM []byte, signTime time.Time) (map[string]string, error) {
 	cert, signer, err := parseCertAndKey(certPEM, keyPEM)
 	if err != nil {
 		return nil, err
@@ -179,7 +185,10 @@ func BuildTunnelHandshakeHeaders(nodeID, agentVersion string, certPEM, keyPEM []
 	if _, err := rand.Read(nonceBuf); err != nil {
 		return nil, err
 	}
-	tsStr := strconv.FormatInt(time.Now().Unix(), 10)
+	if signTime.IsZero() {
+		signTime = time.Now()
+	}
+	tsStr := strconv.FormatInt(signTime.Unix(), 10)
 	nonceHex := hex.EncodeToString(nonceBuf)
 	msg := fmt.Sprintf("zp-tunnel-v1|%s|%s|%s", nodeID, tsStr, nonceHex)
 	digest := sha256.Sum256([]byte(msg))

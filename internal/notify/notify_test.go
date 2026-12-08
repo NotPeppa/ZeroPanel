@@ -499,3 +499,97 @@ func TestPerNodeResourceThresholdOverridesAndMute(t *testing.T) {
 		t.Fatalf("expected node-default alert body to cite global 85%% threshold, got: %s", string(mt.requests[1].Body))
 	}
 }
+
+func TestNetworkBandwidthAlertsUnitsOverridesAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "panel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mk, err := security.LoadOrCreateSecretKey(filepath.Join(tmp, "secret.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, err := security.NewSealBox(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mt := &mockTransport{}
+	eng := NewEngine(st, sb, Hooks{
+		HTTPClient: &http.Client{Transport: mt, Timeout: 5 * time.Second},
+	})
+
+	secEnc, _ := eng.EncryptSecrets(map[string]string{"app_token": "AT_net_bandwidth_test"})
+	_, _ = st.CreateNotifyChannel(ctx, &store.NotifyChannelRecord{
+		Name:       "带宽告警通知",
+		Type:       "wxpusher",
+		Enabled:    true,
+		Config:     map[string]string{"uids": "UID_net"},
+		SecretsEnc: secEnc,
+		Events:     []string{"resource"},
+	})
+
+	pol := DefaultAlertPolicy()
+	pol.NotifyRecovery = true
+	pol.NetUnit = "mbps"
+	pol.NetTxEnabled = true
+	pol.NetTxThreshold = 100 // 100 Mbps = 12,500,000 B/s
+	pol.NetTxSustainMinutes = 2
+	pol.NetRxEnabled = false
+	pol.NodeOverrides = map[string]NodeResourceOverride{
+		// Sub-node configured in MB/s for inbound Rx
+		"node-cdn": {
+			Enabled:             true,
+			NetUnit:             "mbs",
+			NetRxEnabled:        true,
+			NetRxThreshold:      20, // 20 MB/s = 20 * 1024 * 1024 B/s
+			NetRxSustainMinutes: 1,
+		},
+	}
+	if err := eng.SavePolicy(ctx, pol); err != nil {
+		t.Fatalf("SavePolicy failed: %v", err)
+	}
+
+	// 1. Local Tx @ 120 Mbps (15,000,000 B/s) sample 1 -> streak 1 (< 2) -> no alert yet
+	eng.EvaluateResourceSampleWithNet(ctx, "local", "master-sg", 10, 20, 30, 0, 15_000_000)
+	if len(mt.requests) != 0 {
+		t.Fatalf("expected 0 alerts on 1st Tx sample, got %d", len(mt.requests))
+	}
+
+	// 2. Local Tx @ 160 Mbps (20,000,000 B/s >= 1.5x threshold -> critical) sample 2 -> FIRES!
+	eng.EvaluateResourceSampleWithNet(ctx, "local", "master-sg", 10, 20, 30, 0, 20_000_000)
+	if len(mt.requests) != 1 {
+		t.Fatalf("expected 1 Tx alert on 2nd sustained sample, got %d", len(mt.requests))
+	}
+	if !strings.Contains(string(mt.requests[0].Body), "出站上行带宽持续过高") || !strings.Contains(string(mt.requests[0].Body), "160.0 Mbps") {
+		t.Fatalf("unexpected Tx alert body: %s", string(mt.requests[0].Body))
+	}
+
+	// 3. Local Tx drops slightly to 92 Mbps (> 85 Mbps hysteresis threshold) -> stays in firing state, no premature recovery
+	eng.EvaluateResourceSampleWithNet(ctx, "local", "master-sg", 10, 20, 30, 0, 11_500_000)
+	if len(mt.requests) != 1 {
+		t.Fatalf("expected hysteresis to prevent premature recovery at 92 Mbps, got %d", len(mt.requests))
+	}
+
+	// 4. Local Tx drops to 24 Mbps (<= 85 Mbps hysteresis) -> emits recovery notification!
+	eng.EvaluateResourceSampleWithNet(ctx, "local", "master-sg", 10, 20, 30, 0, 3_000_000)
+	if len(mt.requests) != 2 {
+		t.Fatalf("expected Tx recovery notification, got %d", len(mt.requests))
+	}
+	if !strings.Contains(string(mt.requests[1].Body), "出站上行带宽已恢复正常") {
+		t.Fatalf("unexpected Tx recovery body: %s", string(mt.requests[1].Body))
+	}
+
+	// 5. Sub-node `node-cdn` inbound Rx @ 25 MB/s (override in MB/s, sustain 1m) -> FIRES in MB/s!
+	eng.EvaluateResourceSampleWithNet(ctx, "node-cdn", "cdn-hk", 15, 25, 30, 25*1024*1024, 0)
+	if len(mt.requests) != 3 {
+		t.Fatalf("expected node-cdn MB/s Rx override alert to fire, got %d", len(mt.requests))
+	}
+	if !strings.Contains(string(mt.requests[2].Body), "入站下行带宽持续过高") || !strings.Contains(string(mt.requests[2].Body), "25.0 MB/s") {
+		t.Fatalf("unexpected node-cdn Rx alert body: %s", string(mt.requests[2].Body))
+	}
+}

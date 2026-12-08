@@ -1842,7 +1842,12 @@ onUnmounted(() => {
     >
       <template #extra>
         <n-space :size="8" align="center">
-          <n-button size="small" secondary :loading="loadingSites || loadingExternalWeb" @click="refreshAllData">
+          <n-button
+            size="small"
+            secondary
+            :loading="loadingSites || loadingCerts || loadingDNS || loadingExternalWeb"
+            @click="refreshAllData"
+          >
             <template #icon><ZpIcon name="refresh" :size="14" /></template>
             刷新
           </n-button>

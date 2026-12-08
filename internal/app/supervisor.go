@@ -28,10 +28,12 @@ import (
 	cronMod "github.com/NotPeppa/ZeroPanel/internal/module/cron"
 	"github.com/NotPeppa/ZeroPanel/internal/module/database"
 	"github.com/NotPeppa/ZeroPanel/internal/module/docker"
+	"github.com/NotPeppa/ZeroPanel/internal/module/ecs"
 	"github.com/NotPeppa/ZeroPanel/internal/module/fail2ban"
 	"github.com/NotPeppa/ZeroPanel/internal/module/files"
 	"github.com/NotPeppa/ZeroPanel/internal/module/firewall"
 	"github.com/NotPeppa/ZeroPanel/internal/module/ftp"
+	"github.com/NotPeppa/ZeroPanel/internal/module/netopt"
 	"github.com/NotPeppa/ZeroPanel/internal/module/overview"
 	phpMod "github.com/NotPeppa/ZeroPanel/internal/module/php"
 	"github.com/NotPeppa/ZeroPanel/internal/module/process"
@@ -159,6 +161,8 @@ func RunCore(cfgPath string) error {
 		docker.New(plat, cfg, st, authSvc, taskMgr, runner),
 		fail2ban.New(plat, cfg, st, taskMgr, runner),
 		ftp.New(plat, cfg, st, sealBox, taskMgr, runner),
+		ecs.New(plat, cfg, st, taskMgr),
+		netopt.New(plat, cfg, st),
 	}
 	for _, mod := range mods {
 		if ok, _ := mod.Available(plat); ok {
@@ -204,7 +208,7 @@ func RunCore(cfgPath string) error {
 		if disp == "" {
 			disp = snap.Hostname
 		}
-		notifyEngine.EvaluateResourceSample(sampleCtx, snap.NodeID, disp, snap.CPUPercent, snap.MemPercent, snap.DiskPercent)
+		notifyEngine.EvaluateResourceSampleWithNet(sampleCtx, snap.NodeID, disp, snap.CPUPercent, snap.MemPercent, snap.DiskPercent, snap.NetRxBps, snap.NetTxBps)
 		notifyEngine.EvaluateCertificatesExpiring(sampleCtx)
 		coreSrv.EvaluateClusterNodesHealth(sampleCtx)
 	})

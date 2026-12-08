@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, h } from 'vue'
+import { ref, onMounted, onUnmounted, h } from 'vue'
 import {
   NCard,
   NSpace,
@@ -107,14 +107,30 @@ const thresholdForm = ref<NodeResourceOverride>({
   mem_threshold: 90,
   mem_sustain_minutes: 3,
   disk_enabled: true,
-  disk_threshold: 85
+  disk_threshold: 85,
+  net_unit: 'mbps',
+  net_tx_enabled: false,
+  net_tx_threshold: 100,
+  net_tx_sustain_minutes: 3,
+  net_rx_enabled: false,
+  net_rx_threshold: 100,
+  net_rx_sustain_minutes: 3
 })
 
 async function openNodeThresholdModal(row: ClusterNodeItem) {
   thresholdNode.value = row
   if (row.has_alert_override && row.alert_override) {
     thresholdMode.value = 'custom'
-    thresholdForm.value = { ...row.alert_override }
+    thresholdForm.value = {
+      net_unit: 'mbps',
+      net_tx_enabled: false,
+      net_tx_threshold: 100,
+      net_tx_sustain_minutes: 3,
+      net_rx_enabled: false,
+      net_rx_threshold: 100,
+      net_rx_sustain_minutes: 3,
+      ...row.alert_override
+    }
   } else {
     thresholdMode.value = 'inherit'
     try {
@@ -129,7 +145,14 @@ async function openNodeThresholdModal(row: ClusterNodeItem) {
         mem_threshold: p.mem_threshold,
         mem_sustain_minutes: p.mem_sustain_minutes,
         disk_enabled: p.disk_enabled,
-        disk_threshold: p.disk_threshold
+        disk_threshold: p.disk_threshold,
+        net_unit: p.net_unit || 'mbps',
+        net_tx_enabled: Boolean(p.net_tx_enabled),
+        net_tx_threshold: p.net_tx_threshold ?? 100,
+        net_tx_sustain_minutes: p.net_tx_sustain_minutes ?? 3,
+        net_rx_enabled: Boolean(p.net_rx_enabled),
+        net_rx_threshold: p.net_rx_threshold ?? 100,
+        net_rx_sustain_minutes: p.net_rx_sustain_minutes ?? 3
       }
     } catch {
       // keep sensible defaults
@@ -162,17 +185,37 @@ async function saveNodeThreshold() {
   }
 }
 
-async function fetchNodes() {
-  loading.value = true
+let pollTimer: number | undefined
+let fetchingNodes = false
+
+async function fetchNodes(silent = false) {
+  if (fetchingNodes) return
+  fetchingNodes = true
+  if (!silent) {
+    loading.value = true
+  }
   try {
-    const res = await apiRequest<{ role: 'standalone' | 'master' | 'agent'; items: ClusterNodeItem[] }>('/nodes')
+    const res = await apiRequest<{ role: 'standalone' | 'master' | 'agent'; items: ClusterNodeItem[] }>(
+      silent ? '/nodes' : '/nodes?refresh=1'
+    )
     clusterRole.value = res.role || 'standalone'
     nodes.value = res.items || []
     emit('nodes-updated', nodes.value, clusterRole.value)
   } catch (err: any) {
-    message.error(err?.message || '加载节点列表失败')
+    if (!silent) {
+      message.error(err?.message || '加载节点列表失败')
+    }
   } finally {
-    loading.value = false
+    fetchingNodes = false
+    if (!silent) {
+      loading.value = false
+    }
+  }
+}
+
+function onVisibilityOrFocus() {
+  if (document.visibilityState === 'visible') {
+    fetchNodes(true)
   }
 }
 
@@ -460,7 +503,23 @@ const columns: DataTableColumns<ClusterNodeItem> = [
 ]
 
 onMounted(() => {
-  fetchNodes()
+  fetchNodes(false)
+  pollTimer = window.setInterval(() => {
+    if (document.visibilityState !== 'hidden') {
+      fetchNodes(true)
+    }
+  }, 8000)
+  document.addEventListener('visibilitychange', onVisibilityOrFocus)
+  window.addEventListener('focus', onVisibilityOrFocus)
+})
+
+onUnmounted(() => {
+  if (pollTimer) {
+    window.clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+  document.removeEventListener('visibilitychange', onVisibilityOrFocus)
+  window.removeEventListener('focus', onVisibilityOrFocus)
 })
 </script>
 
@@ -474,7 +533,7 @@ onMounted(() => {
       <template v-if="clusterRole !== 'standalone'" #extra>
         <n-button size="small" type="primary" @click="openJoinTokenModal">+ 接入新 Agent 节点</n-button>
         <n-button size="small" secondary @click="openBatchUpgradeModal">批量升级节点</n-button>
-        <n-button size="small" @click="fetchNodes" :loading="loading">刷新</n-button>
+        <n-button size="small" @click="fetchNodes(false)" :loading="loading">刷新</n-button>
       </template>
     </PageHeader>
 
@@ -639,7 +698,7 @@ onMounted(() => {
             <span class="zp-mode-card-icon"><ZpIcon name="settings" :size="16" /></span>
             <div>
               <div class="zp-mode-card-title">使用该节点独立阈值</div>
-              <div class="zp-mode-card-desc">单独定制此机器的 CPU / 内存 / 磁盘阈值或静默</div>
+              <div class="zp-mode-card-desc">单独定制此机器的 CPU / 内存 / 磁盘 / 网络速率阈值或静默</div>
             </div>
           </button>
         </div>
@@ -693,6 +752,61 @@ onMounted(() => {
                   <span style="font-size: 12px">≥</span>
                   <n-input-number v-model:value="thresholdForm.disk_threshold" size="tiny" :min="10" :max="100" style="width: 88px" />
                   <span style="font-size: 12px">%</span>
+                </n-space>
+              </div>
+
+              <div style="border-top: 1px dashed var(--zp-border); padding-top: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+                <span style="font-size: 12px; color: var(--zp-text-secondary)">网络速率告警单位</span>
+                <n-select
+                  v-model:value="thresholdForm.net_unit"
+                  size="tiny"
+                  style="width: 148px"
+                  :options="[
+                    { label: 'Mbps (兆比特/秒)', value: 'mbps' },
+                    { label: 'MB/s (兆字节/秒)', value: 'mbs' }
+                  ]"
+                />
+              </div>
+
+              <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+                <n-space align="center">
+                  <n-switch v-model:value="thresholdForm.net_tx_enabled" size="small" />
+                  <span>出站上行速率 (Tx)</span>
+                </n-space>
+                <n-space align="center" :size="6">
+                  <span style="font-size: 12px">≥</span>
+                  <n-input-number
+                    v-model:value="thresholdForm.net_tx_threshold"
+                    size="tiny"
+                    :min="0.1"
+                    :max="100000"
+                    :step="thresholdForm.net_unit === 'mbs' ? 1 : 10"
+                    style="width: 88px"
+                  />
+                  <span style="font-size: 12px">{{ thresholdForm.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} 持续</span>
+                  <n-input-number v-model:value="thresholdForm.net_tx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 72px" />
+                  <span style="font-size: 12px">分钟</span>
+                </n-space>
+              </div>
+
+              <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px">
+                <n-space align="center">
+                  <n-switch v-model:value="thresholdForm.net_rx_enabled" size="small" />
+                  <span>入站下行速率 (Rx)</span>
+                </n-space>
+                <n-space align="center" :size="6">
+                  <span style="font-size: 12px">≥</span>
+                  <n-input-number
+                    v-model:value="thresholdForm.net_rx_threshold"
+                    size="tiny"
+                    :min="0.1"
+                    :max="100000"
+                    :step="thresholdForm.net_unit === 'mbs' ? 1 : 10"
+                    style="width: 88px"
+                  />
+                  <span style="font-size: 12px">{{ thresholdForm.net_unit === 'mbs' ? 'MB/s' : 'Mbps' }} 持续</span>
+                  <n-input-number v-model:value="thresholdForm.net_rx_sustain_minutes" size="tiny" :min="1" :max="60" style="width: 72px" />
+                  <span style="font-size: 12px">分钟</span>
                 </n-space>
               </div>
             </template>
