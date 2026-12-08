@@ -392,4 +392,80 @@ func TestAnalyzeGoECSV0229TorontoReport(t *testing.T) {
 		t.Fatalf("unexpected China metrics: lat=%.1f chinaUp=%.2f pingLoss=%d%%",
 			res.Network.ChinaLatencyMs, res.Network.ChinaUpPeakMbps, res.Network.ChinaPingLossPct)
 	}
+	if len(res.Network.PingNodes) != 9 || res.Network.ChinaPingAvgMs != 225 {
+		t.Fatalf("expected 9 parsed ping nodes with avg 225ms, got len=%d avg=%d nodes=%+v",
+			len(res.Network.PingNodes), res.Network.ChinaPingAvgMs, res.Network.PingNodes)
+	}
+}
+
+func TestAnalyzeNationwidePingMatrixAndProvinceMapping(t *testing.T) {
+	rawPingPaste := `
+电信天津             81 | 电信海南             85 | 电信福建             87 |
+电信辽宁             90 | 电信山东             91 | 电信新疆             97 |
+电信江西             98 | 电信云南             99 | 电信上海            101 |
+电信内蒙古          101 | 电信浙江            103 | 电信重庆            104 |
+电信湖北            104 | 电信贵州            114 | 电信四川            117 |
+电信宁夏            118 | 电信南京            118 | 电信江苏            119 |
+电信西藏            124 | 电信甘肃            124 | 电信武汉            187 |
+电信山西            195 | 电信广东            200 | 电信安徽            204 |
+电信广西壮族        207 | 电信河南            208 | 电信黑龙江          210 |
+电信青海            213 | 电信Suzhou5G       9999 | 电信Zhenjiang5G    9999 |
+电信北京           9999 | 电信吉林           9999 | 电信宁波           9999 |
+电信成都           9999 | 电信扬州           9999 | 电信杭州           9999 |
+电信河北           9999 | 电信湖南           9999 | 电信苏州           9999 |
+电信陕西           9999 |
+移动山东             46 | 移动福建             66 | 移动广西壮族         73 |
+移动贵州             73 | 移动北京             78 | 移动海南             79 |
+移动重庆             96 | 移动成都            100 | 移动吉林            106 |
+移动陕西            115 | 移动Suzhou         9999 | 移动福州           9999 |
+联通上海5G           85 | 联通太原市          242 |
+`
+	res := AnalyzeReport(rawPingPaste)
+	if !res.Network.Tested {
+		t.Fatalf("expected Network.Tested=true for standalone Ping matrix paste")
+	}
+	if len(res.Network.PingNodes) != 54 {
+		t.Fatalf("expected 54 Ping nodes parsed, got %d", len(res.Network.PingNodes))
+	}
+
+	byName := make(map[string]PingNodeItem, len(res.Network.PingNodes))
+	for _, n := range res.Network.PingNodes {
+		byName[n.Name] = n
+	}
+
+	cases := []struct {
+		name     string
+		carrier  string
+		province string
+		region   string
+		latency  int
+		timeout  bool
+	}{
+		{"电信天津", "中国电信", "天津", "华北地区", 81, false},
+		{"电信内蒙古", "中国电信", "内蒙古", "华北地区", 101, false},
+		{"电信武汉", "中国电信", "湖北", "华中地区", 187, false},
+		{"电信广西壮族", "中国电信", "广西", "华南地区", 207, false},
+		{"电信黑龙江", "中国电信", "黑龙江", "东北地区", 210, false},
+		{"电信Suzhou5G", "中国电信", "江苏", "华东地区", 9999, true},
+		{"电信Zhenjiang5G", "中国电信", "江苏", "华东地区", 9999, true},
+		{"电信宁波", "中国电信", "浙江", "华东地区", 9999, true},
+		{"移动山东", "中国移动", "山东", "华东地区", 46, false},
+		{"移动成都", "中国移动", "四川", "西南地区", 100, false},
+		{"移动陕西", "中国移动", "陕西", "西北地区", 115, false},
+		{"移动Suzhou", "中国移动", "江苏", "华东地区", 9999, true},
+		{"移动福州", "中国移动", "福建", "华东地区", 9999, true},
+		{"联通上海5G", "中国联通", "上海", "华东地区", 85, false},
+		{"联通太原市", "中国联通", "山西", "华北地区", 242, false},
+	}
+
+	for _, tc := range cases {
+		got, ok := byName[tc.name]
+		if !ok {
+			t.Fatalf("missing node %q in parsed output", tc.name)
+		}
+		if got.Carrier != tc.carrier || got.Province != tc.province || got.Region != tc.region || got.LatencyMs != tc.latency || got.Timeout != tc.timeout {
+			t.Fatalf("node %q mismatch: got %+v, want carrier=%s prov=%s reg=%s lat=%d timeout=%v",
+				tc.name, got, tc.carrier, tc.province, tc.region, tc.latency, tc.timeout)
+		}
+	}
 }

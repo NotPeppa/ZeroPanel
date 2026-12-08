@@ -30,6 +30,7 @@ import {
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import ZpIcon from '../components/ZpIcon.vue'
+import ChinaPingMapCard from '../components/ChinaPingMapCard.vue'
 
 const emit = defineEmits<{
   (e: 'open-store'): void
@@ -99,13 +100,13 @@ const PRESET_CARDS: PresetCardMeta[] = [
     key: 'full',
     title: '全量深度融合测评',
     badge: '约 3–5 分钟 · 全维度',
-    desc: '完整运行 Sysbench 多核、Stream 内存、FIO 4K/1M 随机读写、全平台解锁、IP 质量、三网回程路由与实测带宽。'
+    desc: '完整运行 Sysbench 多核、Stream 内存、FIO 4K/1M 随机读写、全平台解锁、IP 质量、三网回程带宽与全国 Ping 延迟热力地图。'
   },
   {
     key: 'network',
     title: '网络 · 解锁 · IP 纯净度专项',
     badge: '约 1 分钟 · 生产零压测',
-    desc: '跳过 CPU 与磁盘重负载压测，专注检测流媒体/AI 解锁、IP 欺诈分、25 邮件端口、三网回程线路与带宽。'
+    desc: '跳过 CPU 与磁盘重负载压测，专注检测流媒体/AI 解锁、IP 欺诈分、25 邮件端口、三网回程测速与全国 Ping 延迟地图。'
   },
   {
     key: 'hardware',
@@ -1175,6 +1176,10 @@ onUnmounted(() => {
                           <span class="ecs-kpi-label">回程大陆均延</span>
                           <strong class="ecs-kpi-num zp-tabular">{{ activeReport.analysis.network.china_latency_ms.toFixed(0) }} ms</strong>
                         </div>
+                        <div v-else-if="activeReport.analysis.network.china_ping_avg_ms && activeReport.analysis.network.china_ping_avg_ms > 0" class="ecs-kpi-box">
+                          <span class="ecs-kpi-label">全国 Ping 均延</span>
+                          <strong class="ecs-kpi-num zp-tabular">{{ activeReport.analysis.network.china_ping_avg_ms }} ms</strong>
+                        </div>
                         <div v-else-if="activeReport.analysis.network.best_latency_ms > 0" class="ecs-kpi-box">
                           <span class="ecs-kpi-label">最近测速延迟</span>
                           <strong class="ecs-kpi-num zp-tabular">{{ activeReport.analysis.network.best_latency_ms.toFixed(1) }} ms</strong>
@@ -1353,6 +1358,38 @@ onUnmounted(() => {
                   </n-card>
                 </n-gi>
               </n-grid>
+
+              <!-- Full-Width Nationwide China Ping Heatmap & Regional/Carrier Summary Table -->
+              <n-card
+                v-if="activeReport.analysis.network.ping_nodes?.length"
+                size="small"
+                title="全国三网 Ping 延迟热力地图与区域/运营商统计"
+              >
+                <template #header-extra>
+                  <n-space :size="6" align="center">
+                    <n-tag
+                      v-if="activeReport.analysis.network.china_ping_avg_ms"
+                      size="tiny"
+                      type="info"
+                      :bordered="false"
+                      class="zp-tabular"
+                    >
+                      全国均延 {{ activeReport.analysis.network.china_ping_avg_ms }} ms
+                    </n-tag>
+                    <n-tag
+                      v-if="activeReport.analysis.network.china_ping_loss_pct !== undefined && activeReport.analysis.network.china_ping_loss_pct > 0"
+                      size="tiny"
+                      :type="activeReport.analysis.network.china_ping_loss_pct >= 15 ? 'error' : 'warning'"
+                      :bordered="false"
+                      class="zp-tabular"
+                    >
+                      超时率 {{ activeReport.analysis.network.china_ping_loss_pct }}%
+                    </n-tag>
+                  </n-space>
+                </template>
+
+                <ChinaPingMapCard :nodes="activeReport.analysis.network.ping_nodes" />
+              </n-card>
             </n-space>
           </n-tab-pane>
 
@@ -1371,7 +1408,17 @@ onUnmounted(() => {
                   {{ sec.title }}
                 </button>
               </div>
-              <pre class="zp-log-viewer ecs-sec-viewer">{{ currentSection?.content || '' }}</pre>
+              <div class="ecs-sec-body">
+                <ChinaPingMapCard
+                  v-if="
+                    activeReport.analysis.network.ping_nodes?.length &&
+                    currentSection &&
+                    (currentSection.title.toLowerCase().includes('ping') || currentSection.title.includes('延迟'))
+                  "
+                  :nodes="activeReport.analysis.network.ping_nodes"
+                />
+                <pre class="zp-log-viewer ecs-sec-viewer">{{ currentSection?.content || '' }}</pre>
+              </div>
             </div>
           </n-tab-pane>
 
@@ -2016,6 +2063,13 @@ onUnmounted(() => {
   background: var(--zp-accent-soft);
   color: var(--zp-accent);
   font-weight: 600;
+}
+
+.ecs-sec-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
 }
 
 .ecs-sec-viewer {

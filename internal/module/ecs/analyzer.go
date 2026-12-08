@@ -19,7 +19,6 @@ var (
 	botRatioRe      = regexp.MustCompile(`机器人[^0-9]*([0-9]+(?:\.[0-9]+)?)\s*%`)
 	elapsedMinSecRe = regexp.MustCompile(`(?:总共花费|总耗时|花费|耗时|Time\s*Taken)[^0-9\n]*(?:([0-9]+)\s*(?:分|m|min)[^0-9\n]*)?([0-9]+)\s*(?:秒|s|sec)`)
 	streamRateRe    = regexp.MustCompile(`(?i)^(copy|scale|add|triad)\s*:\s*([0-9]+(?:\.[0-9]+)?)`)
-	chinaPingCellRe = regexp.MustCompile(`(电信|联通|移动)[^|\n:：]{1,18}?\s+([0-9]{2,4})\b`)
 )
 
 type ReportSection struct {
@@ -137,6 +136,7 @@ type NetworkInsight struct {
 	RouteTier        string             `json:"route_tier"`
 	UpstreamTransit  string             `json:"upstream_transit,omitempty"`
 	ChinaLatencyMs   float64            `json:"china_latency_ms,omitempty"`
+	ChinaPingAvgMs   int                `json:"china_ping_avg_ms,omitempty"`
 	ChinaUpPeakMbps  float64            `json:"china_up_peak_mbps,omitempty"`
 	ChinaPingLossPct int                `json:"china_ping_loss_pct,omitempty"`
 	Carriers         []CarrierRouteItem `json:"carriers"`
@@ -144,6 +144,7 @@ type NetworkInsight struct {
 	PeakDownMbps     float64            `json:"peak_down_mbps"`
 	BestLatencyMs    float64            `json:"best_latency_ms"`
 	SpeedNodes       []SpeedNodeItem    `json:"speed_nodes"`
+	PingNodes        []PingNodeItem     `json:"ping_nodes,omitempty"`
 	Verdict          string             `json:"verdict"`
 }
 
@@ -1546,7 +1547,6 @@ func parseNetworkAndSpeed(sections []ReportSection) NetworkInsight {
 	}
 	var transits []string
 	var serverInNorthAmerica bool
-	var chinaPingTotal, chinaPingTimeout int
 
 	for _, sec := range sections {
 		if sec.Category == "route" {
@@ -1689,23 +1689,41 @@ func parseNetworkAndSpeed(sections []ReportSection) NetworkInsight {
 				}
 
 				// Parse nationwide China Ping matrix cells (`电信武汉  213 | 电信北京  9999 |`)
-				for _, pm := range chinaPingCellRe.FindAllStringSubmatch(trim, -1) {
-					v, err := strconv.Atoi(pm[2])
-					if err != nil {
-						continue
-					}
-					chinaPingTotal++
-					if v >= 9000 {
-						chinaPingTimeout++
-					}
+				if nodes := extractPingNodesFromLine(trim, false); len(nodes) > 0 {
+					netInfo.PingNodes = append(netInfo.PingNodes, nodes...)
+				}
+			}
+		} else if sec.Category == "basic" || sec.Category == "other" {
+			// Also support standalone raw Ping matrix pastes without a section banner
+			for _, ln := range strings.Split(sec.Content, "\n") {
+				if nodes := extractPingNodesFromLine(ln, true); len(nodes) > 0 {
+					netInfo.PingNodes = append(netInfo.PingNodes, nodes...)
 				}
 			}
 		}
 	}
 
-	if chinaPingTotal >= 6 {
+	if len(netInfo.PingNodes) > 0 {
 		netInfo.Tested = true
-		netInfo.ChinaPingLossPct = int(math.Round(float64(chinaPingTimeout) * 100.0 / float64(chinaPingTotal)))
+		var pingValidSum, pingValidCnt, pingTimeoutCnt, chinaTotalCnt int
+		for _, pn := range netInfo.PingNodes {
+			if pn.Region == "海外地区" && pn.Province == "" {
+				continue
+			}
+			chinaTotalCnt++
+			if pn.Timeout {
+				pingTimeoutCnt++
+			} else if pn.LatencyMs > 0 {
+				pingValidSum += pn.LatencyMs
+				pingValidCnt++
+			}
+		}
+		if pingValidCnt > 0 {
+			netInfo.ChinaPingAvgMs = int(math.Round(float64(pingValidSum) / float64(pingValidCnt)))
+		}
+		if chinaTotalCnt >= 3 || (chinaTotalCnt > 0 && pingTimeoutCnt > 0) {
+			netInfo.ChinaPingLossPct = int(math.Round(float64(pingTimeoutCnt) * 100.0 / float64(chinaTotalCnt)))
+		}
 	}
 
 	if len(transits) > 0 {
@@ -1795,6 +1813,15 @@ func parseNetworkAndSpeed(sections []ReportSection) NetworkInsight {
 	default:
 		if netInfo.PeakDownMbps >= 500 || netInfo.PeakUpMbps >= 500 {
 			netInfo.RouteTier = "大带宽高速接入"
+		} else if netInfo.ChinaPingAvgMs > 0 {
+			switch {
+			case netInfo.ChinaPingAvgMs <= 80:
+				netInfo.RouteTier = "全国低延迟直连"
+			case netInfo.ChinaPingAvgMs <= 180:
+				netInfo.RouteTier = "全国常规直连延迟"
+			default:
+				netInfo.RouteTier = "跨境高延迟链路"
+			}
 		}
 	}
 
@@ -1818,6 +1845,9 @@ func parseNetworkAndSpeed(sections []ReportSection) NetworkInsight {
 	}
 	if netInfo.ChinaUpPeakMbps > 0 && netInfo.ChinaUpPeakMbps < netInfo.PeakUpMbps*0.2 {
 		parts = append(parts, fmt.Sprintf("回程大陆三网上行峰值 %.1f Mbps", netInfo.ChinaUpPeakMbps))
+	}
+	if netInfo.ChinaPingAvgMs > 0 {
+		parts = append(parts, fmt.Sprintf("全国三网 Ping 均延 %d ms", netInfo.ChinaPingAvgMs))
 	}
 	if netInfo.ChinaPingLossPct > 0 {
 		parts = append(parts, fmt.Sprintf("全国三网 Ping 节点超时率 %d%%", netInfo.ChinaPingLossPct))

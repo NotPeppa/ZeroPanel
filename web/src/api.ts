@@ -449,11 +449,21 @@ export interface ECSSpeedNodeItem {
   latency_ms: number
 }
 
+export interface ECSPingNodeItem {
+  name: string
+  carrier: '中国电信' | '中国联通' | '中国移动' | '其他' | string
+  province: string
+  region: string
+  latency_ms: number
+  timeout: boolean
+}
+
 export interface ECSNetworkInsight {
   tested: boolean
   route_tier: string
   upstream_transit?: string
   china_latency_ms?: number
+  china_ping_avg_ms?: number
   china_up_peak_mbps?: number
   china_ping_loss_pct?: number
   carriers?: ECSCarrierRouteItem[]
@@ -461,6 +471,7 @@ export interface ECSNetworkInsight {
   peak_down_mbps: number
   best_latency_ms: number
   speed_nodes?: ECSSpeedNodeItem[]
+  ping_nodes?: ECSPingNodeItem[]
   verdict: string
 }
 
