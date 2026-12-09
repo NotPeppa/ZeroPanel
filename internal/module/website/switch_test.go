@@ -4,17 +4,21 @@ package website
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/store"
+	"github.com/NotPeppa/ZeroPanel/internal/system"
 	sysExec "github.com/NotPeppa/ZeroPanel/internal/system/exec"
 	"github.com/NotPeppa/ZeroPanel/internal/system/platform"
+	"github.com/NotPeppa/ZeroPanel/internal/webserver"
 )
 
 func TestSwitchEngineUninstalledGuardPrecheckAndBidirectionalRender(t *testing.T) {
@@ -120,3 +124,125 @@ func TestSwitchEngineUninstalledGuardPrecheckAndBidirectionalRender(t *testing.T
 		t.Fatalf("expected Nginx site conf rendered with proxy_pass, err=%v", err)
 	}
 }
+
+func TestSwitchEngineFailureRestoresOriginalSitePermissions(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to exercise engine handover")
+	}
+	cfg, err := config.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	cfg.Paths.DataDir, cfg.Paths.RunDir = tmp, filepath.Join(tmp, "run")
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SetActiveWebServer(t.Context(), "caddy"); err != nil {
+		t.Fatal(err)
+	}
+
+	siteDir := filepath.Join(tmp, "site")
+	if err := os.Mkdir(siteDir, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(siteDir, "custom")
+	if err := os.WriteFile(file, []byte("original"), 0o751); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(file, 0o751|os.ModeSetuid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateSite(t.Context(), &store.Site{
+		Name: "test", RootDir: siteDir, SiteType: "static", SiteUser: "nobody", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	service := &switchTestService{running: true}
+	plat := switchTestPlatform{Platform: platform.Detect(logger), service: service}
+	mod := New(plat, cfg, st, nil, sysExec.NewRunner(logger))
+	applyErr := errors.New("target engine failed")
+	mod.engines["caddy"] = switchTestEngine{}
+	mod.engines["nginx"] = switchTestEngine{apply: func() error {
+		info, err := os.Stat(file)
+		if err != nil || info.Mode().Perm() != 0o640 {
+			t.Errorf("permission repair did not run before Apply: %v, %v", info, err)
+		}
+		return applyErr
+	}}
+	if _, err := mod.SwitchEngine(t.Context(), "nginx"); !errors.Is(err, applyErr) {
+		t.Fatalf("expected target Apply error, got %v", err)
+	}
+	after, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre, post := before.Sys().(*syscall.Stat_t), after.Sys().(*syscall.Stat_t)
+	if before.Mode() != after.Mode() || pre.Uid != post.Uid || pre.Gid != post.Gid {
+		t.Fatalf("permissions changed from %v %d:%d to %v %d:%d", before.Mode(), pre.Uid, pre.Gid, after.Mode(), post.Uid, post.Gid)
+	}
+	if active, err := st.GetActiveWebServer(t.Context()); err != nil || active != "caddy" || !service.running || service.enabled {
+		t.Fatalf("original service state not restored: %q %v, %+v", active, err, service)
+	}
+}
+
+type switchTestPlatform struct {
+	system.Platform
+	service system.ServiceManager
+}
+
+func (p switchTestPlatform) Info() system.OSInfo            { return system.OSInfo{} }
+func (p switchTestPlatform) Service() system.ServiceManager { return p.service }
+
+type switchTestService struct {
+	system.ServiceManager
+	running, enabled bool
+}
+
+func (s *switchTestService) Name() string { return "none" }
+
+func (s *switchTestService) Status(name string) (system.ServiceStatus, error) {
+	return system.ServiceStatus{Running: name == "caddy" && s.running, Enabled: s.enabled}, nil
+}
+func (s *switchTestService) Stop(name string) error {
+	if name == "caddy" {
+		s.running = false
+	}
+	return nil
+}
+func (s *switchTestService) Start(string) error {
+	s.running = true
+	return nil
+}
+func (s *switchTestService) Enable(string) error {
+	s.enabled = true
+	return nil
+}
+func (s *switchTestService) Disable(string) error {
+	s.enabled = false
+	return nil
+}
+
+type switchTestEngine struct {
+	webserver.WebServer
+	apply func() error
+}
+
+func (e switchTestEngine) Name() string { return "test engine" }
+func (e switchTestEngine) Detect() (webserver.EngineStatus, error) {
+	return webserver.EngineStatus{Installed: true}, nil
+}
+func (e switchTestEngine) VersionOptions(string) []webserver.VersionOption { return nil }
+func (e switchTestEngine) Render([]store.Site, map[int64]store.Certificate, string) (*webserver.Bundle, error) {
+	return &webserver.Bundle{}, nil
+}
+func (e switchTestEngine) Validate(*webserver.Bundle) error { return nil }
+func (e switchTestEngine) Apply(*webserver.Bundle) error    { return e.apply() }

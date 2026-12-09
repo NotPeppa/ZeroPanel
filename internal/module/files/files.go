@@ -17,14 +17,16 @@ import (
 	"time"
 
 	"github.com/NotPeppa/ZeroPanel/internal/ipc"
+	"github.com/NotPeppa/ZeroPanel/internal/mcp"
 	"github.com/NotPeppa/ZeroPanel/internal/security"
 	"github.com/NotPeppa/ZeroPanel/internal/store"
 	"github.com/NotPeppa/ZeroPanel/internal/system"
+	"golang.org/x/sys/unix"
 )
 
 const (
-	maxTextEditBytes   = 2 * 1024 * 1024  // 2 MiB text editor limit
-	maxChunkSizeBytes  = 32 * 1024 * 1024 // 32 MiB per upload chunk
+	maxTextEditBytes  = 2 * 1024 * 1024  // 2 MiB text editor limit
+	maxChunkSizeBytes = 32 * 1024 * 1024 // 32 MiB per upload chunk
 )
 
 var protectedSystemPaths = map[string]bool{
@@ -48,11 +50,11 @@ func New(st *store.Store, rootJail string) *Module {
 	}
 }
 
-func (m *Module) ID() string                                { return "files" }
-func (m *Module) Name() string                              { return "文件管理" }
+func (m *Module) ID() string                                 { return "files" }
+func (m *Module) Name() string                               { return "文件管理" }
 func (m *Module) Available(p system.Platform) (bool, string) { return true, "" }
-func (m *Module) Start(ctx context.Context) error           { return nil }
-func (m *Module) Stop(ctx context.Context) error            { return nil }
+func (m *Module) Start(ctx context.Context) error            { return nil }
+func (m *Module) Stop(ctx context.Context) error             { return nil }
 
 func (m *Module) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/nodes/{node}/files/list", m.handleList)
@@ -72,15 +74,34 @@ func (m *Module) Register(mux *http.ServeMux) {
 
 func (m *Module) resolvePath(userPath string) (realPath string, virtualPath string, err error) {
 	cleaned := filepath.Clean("/" + strings.TrimSpace(userPath))
-	if m.rootJail == "/" {
-		return cleaned, cleaned, nil
-	}
 	joined := filepath.Join(m.rootJail, strings.TrimPrefix(cleaned, "/"))
-	prefix := m.rootJail + string(os.PathSeparator)
-	if joined != m.rootJail && !strings.HasPrefix(joined, prefix) {
-		return "", "", errors.New("路径越界拒绝访问")
+	if cleaned == "/" {
+		// Operations on the jail root must validate the root itself.
+		realPath, err = security.ResolveTrustedRootDir(joined)
+	} else {
+		realPath, err = security.ResolveTrustedParent(joined)
 	}
-	return joined, cleaned, nil
+	if err != nil {
+		return "", "", err
+	}
+	if err := m.checkJail(realPath); err != nil {
+		return "", "", err
+	}
+	return realPath, cleaned, nil
+}
+
+func (m *Module) checkJail(path string) error {
+	if m.rootJail == "/" {
+		return nil
+	}
+	root, err := security.ResolveTrustedRootDir(m.rootJail)
+	if err != nil {
+		return err
+	}
+	if path != root && !strings.HasPrefix(path, root+string(os.PathSeparator)) {
+		return errors.New("路径越界拒绝访问")
+	}
+	return nil
 }
 
 type FileEntry struct {
@@ -107,6 +128,23 @@ func (m *Module) handleList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
 		return
 	}
+	dir, err := security.OpenTrustedDir(realDir)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	defer dir.Close()
+	realDir = dir.Name()
+	if err := m.checkJail(realDir); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	if claims, ok := ipc.ClaimsFromContext(r.Context()); ok && claims.IsRestrictedAPIKey() {
+		if mcp.IsSensitivePathBlockedForMCP(realDir) {
+			writeErr(w, http.StatusForbidden, "SENSITIVE_PATH_BLOCKED", "受限 API Key 禁止访问敏感凭据目录")
+			return
+		}
+	}
 
 	page, _ := strconv.Atoi(q.Get("page"))
 	if page < 1 {
@@ -118,7 +156,7 @@ func (m *Module) handleList(w http.ResponseWriter, r *http.Request) {
 	}
 	search := strings.ToLower(strings.TrimSpace(q.Get("search")))
 
-	dirEntries, err := os.ReadDir(realDir)
+	dirEntries, err := dir.ReadDir(-1)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "READ_DIR_FAILED", err.Error())
 		return
@@ -157,42 +195,38 @@ func (m *Module) handleList(w http.ResponseWriter, r *http.Request) {
 	for _, de := range matched[start:end] {
 		fullReal := filepath.Join(realDir, de.Name())
 		fullVirt := filepath.Join(virtDir, de.Name())
-		info, err := os.Lstat(fullReal)
-		if err != nil {
+		var info unix.Stat_t
+		if err := unix.Fstatat(int(dir.Fd()), de.Name(), &info, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			continue
 		}
-		isSym := info.Mode()&os.ModeSymlink != 0
-		isDir := info.IsDir()
+		isSym := info.Mode&unix.S_IFMT == unix.S_IFLNK
+		isDir := info.Mode&unix.S_IFMT == unix.S_IFDIR
 		if isSym {
-			if targetInfo, err := os.Stat(fullReal); err == nil {
-				isDir = targetInfo.IsDir()
+			if target, err := security.ResolveTrustedRootDir(fullReal); err == nil {
+				isDir = m.checkJail(target) == nil
 			}
 		}
 
-		owner, group := "-", "-"
-		if uid, gid, ok := fileOwnerIDs(info); ok {
-			var okU, okG bool
-			if owner, okU = uidCache[uid]; !okU {
-				owner, group = resolveOwnerNames(uid, gid)
-				uidCache[uid] = owner
-				gidCache[gid] = group
-			} else if group, okG = gidCache[gid]; !okG {
-				_, group = resolveOwnerNames(uid, gid)
-				gidCache[gid] = group
-			}
+		uid, gid := int(info.Uid), int(info.Gid)
+		owner, haveOwner := uidCache[uid]
+		group, haveGroup := gidCache[gid]
+		if !haveOwner || !haveGroup {
+			owner, group = resolveOwnerNames(uid, gid)
+			uidCache[uid], gidCache[gid] = owner, group
 		}
+		mode := unixFileMode(uint32(info.Mode))
 
 		items = append(items, FileEntry{
 			Name:      de.Name(),
 			Path:      fullVirt,
 			IsDir:     isDir,
 			IsSymlink: isSym,
-			Size:      info.Size(),
-			ModeOctal: fmt.Sprintf("%04o", info.Mode().Perm()),
-			ModeStr:   info.Mode().String(),
+			Size:      info.Size,
+			ModeOctal: fmt.Sprintf("%04o", mode.Perm()),
+			ModeStr:   mode.String(),
 			Owner:     owner,
 			Group:     group,
-			ModTime:   info.ModTime(),
+			ModTime:   time.Unix(info.Mtim.Unix()),
 		})
 	}
 
@@ -213,22 +247,34 @@ func (m *Module) handleReadContent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
 		return
 	}
-	info, err := os.Stat(realPath)
+	if claims, ok := ipc.ClaimsFromContext(r.Context()); ok && claims.IsRestrictedAPIKey() {
+		if mcp.IsSensitivePathBlockedForMCP(realPath) {
+			writeErr(w, http.StatusForbidden, "SENSITIVE_PATH_BLOCKED", "受限 API Key 禁止读取敏感凭据文件")
+			return
+		}
+	}
+	f, err := security.OpenFileNoFollow(realPath)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "FILE_NOT_FOUND", err.Error())
 		return
 	}
-	if info.IsDir() {
-		writeErr(w, http.StatusBadRequest, "IS_DIRECTORY", "无法将目录作为文本文件打开")
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		writeErr(w, http.StatusBadRequest, "NOT_REGULAR_FILE", "仅支持在编辑器中打开普通文件")
 		return
 	}
 	if info.Size() > maxTextEditBytes {
 		writeErr(w, http.StatusBadRequest, "FILE_TOO_LARGE", "文件超过 2 MB，请下载到本地编辑")
 		return
 	}
-	raw, err := os.ReadFile(realPath)
+	raw, err := io.ReadAll(io.LimitReader(f, maxTextEditBytes+1))
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "READ_FAILED", err.Error())
+		return
+	}
+	if len(raw) > maxTextEditBytes {
+		writeErr(w, http.StatusBadRequest, "FILE_TOO_LARGE", "文件超过 2 MB，请下载到本地编辑")
 		return
 	}
 	sample := raw
@@ -242,7 +288,7 @@ func (m *Module) handleReadContent(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path":    virtPath,
 		"content": string(raw),
-		"size":    info.Size(),
+		"size":    int64(len(raw)),
 	})
 }
 
@@ -261,34 +307,66 @@ func (m *Module) handleWriteContent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var mode os.FileMode = 0o640
-	var origUID, origGID int = -1, -1
-	if st, err := os.Stat(realPath); err == nil {
-		if st.IsDir() {
-			writeErr(w, http.StatusBadRequest, "IS_DIRECTORY", "目标是目录")
+	dir, err := security.OpenTrustedDir(filepath.Dir(realPath))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	defer dir.Close()
+	dirFD, name := int(dir.Fd()), filepath.Base(realPath)
+	mode := os.FileMode(0o640)
+	var original unix.Stat_t
+	exists := false
+	if err := unix.Fstatat(dirFD, name, &original, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		switch original.Mode & unix.S_IFMT {
+		case unix.S_IFLNK:
+			writeErr(w, http.StatusForbidden, "SYMLINK_FORBIDDEN", "出于安全策略，禁止通过编辑器直接写入符号链接目标")
+			return
+		case unix.S_IFREG:
+			mode = os.FileMode(original.Mode) & 0o777
+			exists = true
+		default:
+			writeErr(w, http.StatusBadRequest, "NOT_REGULAR_FILE", "目标必须是普通文件")
 			return
 		}
-		mode = st.Mode().Perm()
-		if u, g, ok := fileOwnerIDs(st); ok {
-			origUID, origGID = u, g
-		}
+	} else if !errors.Is(err, unix.ENOENT) {
+		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
 	}
-
-	tmpPath := realPath + ".zp-edit.tmp"
-	if err := os.WriteFile(tmpPath, []byte(req.Content), mode); err != nil {
+	tmpFile, err := createTempAt(dir, ".zp-edit-")
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "WRITE_FAILED", err.Error())
 		return
 	}
-	if origUID >= 0 && os.Geteuid() == 0 {
-		_ = os.Chown(tmpPath, origUID, origGID)
-	} else {
-		inheritParentOwnership(tmpPath, filepath.Dir(realPath))
+	committed := false
+	defer func() {
+		if !committed {
+			_ = unix.Unlinkat(dirFD, tmpFile.Name(), 0)
+		}
+	}()
+	defer tmpFile.Close()
+	if _, err := tmpFile.WriteString(req.Content); err != nil {
+		writeErr(w, http.StatusInternalServerError, "WRITE_FAILED", err.Error())
+		return
 	}
-	if err := os.Rename(tmpPath, realPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := tmpFile.Chmod(mode); err != nil {
+		writeErr(w, http.StatusInternalServerError, "WRITE_FAILED", err.Error())
+		return
+	}
+	if exists && os.Geteuid() == 0 {
+		_ = tmpFile.Chown(int(original.Uid), int(original.Gid))
+	} else {
+		inheritDirOwnership(tmpFile, dir)
+	}
+	if err := tmpFile.Close(); err != nil {
+		writeErr(w, http.StatusInternalServerError, "WRITE_FAILED", err.Error())
+		return
+	}
+	if err := unix.Renameat(dirFD, tmpFile.Name(), dirFD, name); err != nil {
 		writeErr(w, http.StatusInternalServerError, "RENAME_FAILED", err.Error())
 		return
 	}
+	committed = true
 	m.audit(r, "files.edit", virtPath, "success", fmt.Sprintf("bytes=%d", len(req.Content)))
 	writeJSON(w, http.StatusOK, map[string]any{"saved": true})
 }
@@ -306,11 +384,16 @@ func (m *Module) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
 		return
 	}
-	if err := os.MkdirAll(realPath, 0o750); err != nil {
+	dir, err := security.OpenOrCreateTrustedDir(realPath, 0o750)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "MKDIR_FAILED", err.Error())
 		return
 	}
-	inheritParentOwnership(realPath, filepath.Dir(realPath))
+	defer dir.Close()
+	if parent, err := openAt(dir, "..", unix.O_RDONLY|unix.O_DIRECTORY, 0); err == nil {
+		inheritDirOwnership(dir, parent)
+		_ = parent.Close()
+	}
 	m.audit(r, "files.mkdir", virtPath, "success", "")
 	writeJSON(w, http.StatusOK, map[string]any{"created": true})
 }
@@ -328,13 +411,19 @@ func (m *Module) handleTouch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
 		return
 	}
-	f, err := os.OpenFile(realPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	dir, err := security.OpenTrustedDir(filepath.Dir(realPath))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	defer dir.Close()
+	f, err := openAt(dir, filepath.Base(realPath), unix.O_CREAT|unix.O_EXCL|unix.O_WRONLY, 0o640)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "TOUCH_FAILED", err.Error())
 		return
 	}
+	inheritDirOwnership(f, dir)
 	_ = f.Close()
-	inheritParentOwnership(realPath, filepath.Dir(realPath))
 	m.audit(r, "files.touch", virtPath, "success", "")
 	writeJSON(w, http.StatusOK, map[string]any{"created": true})
 }
@@ -362,7 +451,19 @@ func (m *Module) handleRename(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "PROTECTED_PATH", "禁止移动系统关键目录")
 		return
 	}
-	if err := os.Rename(realSrc, realDst); err != nil {
+	srcDir, err := security.OpenTrustedDir(filepath.Dir(realSrc))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	defer srcDir.Close()
+	dstDir, err := security.OpenTrustedDir(filepath.Dir(realDst))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	defer dstDir.Close()
+	if err := unix.Renameat(int(srcDir.Fd()), filepath.Base(realSrc), int(dstDir.Fd()), filepath.Base(realDst)); err != nil {
 		writeErr(w, http.StatusBadRequest, "RENAME_FAILED", err.Error())
 		return
 	}
@@ -388,7 +489,15 @@ func (m *Module) handleDelete(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusForbidden, "PROTECTED_PATH", fmt.Sprintf("禁止删除受保护的系统目录 %s", virtPath))
 			return
 		}
-		if err := os.RemoveAll(realPath); err != nil {
+		dir, err := security.OpenTrustedDir(filepath.Dir(realPath))
+		if os.IsNotExist(err) || errors.Is(err, unix.ENOENT) {
+			continue
+		}
+		if err == nil {
+			err = removeAllAt(dir, filepath.Base(realPath))
+			_ = dir.Close()
+		}
+		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "DELETE_FAILED", err.Error())
 			return
 		}
@@ -419,14 +528,19 @@ func (m *Module) handleChmod(w http.ResponseWriter, r *http.Request) {
 	}
 	mode := os.FileMode(parsed)
 	if req.Recursive {
-		err = filepath.Walk(realPath, func(cur string, info os.FileInfo, walkErr error) error {
-			if walkErr != nil || info.Mode()&os.ModeSymlink != 0 {
-				return walkErr
+		err = security.WalkNoFollow(realPath, func(dirFD int, name, _ string, st security.SafeStat) error {
+			if !st.IsRegular() && !st.IsDir() {
+				return nil
 			}
-			return os.Chmod(cur, mode)
+			file, err := security.OpenVerifiedEntry(dirFD, name, st)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			return unix.Fchmod(int(file.Fd()), uint32(mode))
 		})
 	} else {
-		err = os.Chmod(realPath, mode)
+		err = security.ChmodPathNoFollow(realPath, mode)
 	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "CHMOD_FAILED", err.Error())
@@ -477,14 +591,19 @@ func (m *Module) handleChown(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Recursive {
-		err = filepath.Walk(realPath, func(cur string, info os.FileInfo, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
+		err = security.WalkNoFollow(realPath, func(dirFD int, name, _ string, st security.SafeStat) error {
+			if !st.IsRegular() && !st.IsDir() {
+				return nil
 			}
-			return os.Lchown(cur, uid, gid)
+			file, err := security.OpenVerifiedEntry(dirFD, name, st)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			return file.Chown(uid, gid)
 		})
 	} else {
-		err = os.Lchown(realPath, uid, gid)
+		err = security.ChownPathNoFollow(realPath, uid, gid)
 	}
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "CHOWN_FAILED", err.Error())
@@ -495,20 +614,24 @@ func (m *Module) handleChown(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Module) handleDownload(w http.ResponseWriter, r *http.Request) {
+	if claims, ok := ipc.ClaimsFromContext(r.Context()); ok && claims.IsRestrictedAPIKey() {
+		writeErr(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", "受限 API Key 禁止下载服务器文件")
+		return
+	}
 	realPath, _, err := m.resolvePath(r.URL.Query().Get("path"))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
 		return
 	}
-	f, err := os.Open(realPath)
+	f, err := security.OpenFileNoFollow(realPath)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "FILE_NOT_FOUND", err.Error())
 		return
 	}
 	defer f.Close()
 	st, err := f.Stat()
-	if err != nil || st.IsDir() {
-		writeErr(w, http.StatusBadRequest, "NOT_REGULAR_FILE", "仅支持下载单个文件（目录请先压缩）")
+	if err != nil || !st.Mode().IsRegular() {
+		writeErr(w, http.StatusBadRequest, "NOT_REGULAR_FILE", "仅支持下载单个普通文件（目录请先压缩）")
 		return
 	}
 	filename := strings.ReplaceAll(filepath.Base(realPath), `"`, "_")
@@ -534,41 +657,53 @@ func (m *Module) handleUploadChunk(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
 		return
 	}
-	if st, err := os.Stat(realDir); err != nil || !st.IsDir() {
-		writeErr(w, http.StatusBadRequest, "DIR_NOT_FOUND", "目标上传目录不存在")
+	dir, err := security.OpenTrustedDir(realDir)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "DIR_NOT_FOUND", err.Error())
 		return
 	}
+	defer dir.Close()
+	if err := m.checkJail(dir.Name()); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
+		return
+	}
+	dirFD := int(dir.Fd())
 
-	partName := fmt.Sprintf(".zp-upload-%s.part", security.SHA256Hex(uploadID+"|"+fileName)[:16])
-	partPath := filepath.Join(realDir, partName)
-	finalPath := filepath.Join(realDir, fileName)
-
-	flags := os.O_WRONLY
+	partName := fmt.Sprintf(".zp-upload-%s.part", security.SHA256Hex(uploadID + "|" + fileName)[:16])
+	flags := unix.O_WRONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
 	if idx == 0 {
-		flags |= os.O_CREATE | os.O_TRUNC
+		flags |= unix.O_CREAT | unix.O_TRUNC
 	} else {
-		flags |= os.O_APPEND
+		flags |= unix.O_APPEND
 	}
 
-	out, err := os.OpenFile(partPath, flags, 0o640)
+	partFD, err := unix.Openat(dirFD, partName, flags, 0o640)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "OPEN_PART_FAILED", err.Error())
 		return
 	}
+	out := os.NewFile(uintptr(partFD), partName)
+	if pst, err := out.Stat(); err != nil || !pst.Mode().IsRegular() {
+		_ = out.Close()
+		writeErr(w, http.StatusBadRequest, "OPEN_PART_FAILED", "拒绝写入非普通上传分片文件")
+		return
+	}
 	limitedBody := http.MaxBytesReader(w, r.Body, maxChunkSizeBytes)
 	written, copyErr := io.Copy(out, limitedBody)
+	completed := idx == total-1
+	if copyErr == nil && completed {
+		inheritDirOwnership(out, dir)
+	}
 	_ = out.Close()
 	if copyErr != nil {
-		_ = os.Remove(partPath)
+		_ = unix.Unlinkat(dirFD, partName, 0)
 		writeErr(w, http.StatusBadRequest, "WRITE_CHUNK_FAILED", copyErr.Error())
 		return
 	}
 
-	completed := idx == total-1
 	if completed {
-		inheritParentOwnership(partPath, realDir)
-		if err := os.Rename(partPath, finalPath); err != nil {
-			_ = os.Remove(partPath)
+		if err := unix.Renameat(dirFD, partName, dirFD, fileName); err != nil {
+			_ = unix.Unlinkat(dirFD, partName, 0)
 			writeErr(w, http.StatusInternalServerError, "FINALIZE_UPLOAD_FAILED", err.Error())
 			return
 		}
@@ -611,7 +746,6 @@ func (m *Module) handleCompress(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "COMPRESS_FAILED", err.Error())
 		return
 	}
-	inheritParentOwnership(realOut, filepath.Dir(realOut))
 	m.audit(r, "files.compress", virtOut, "success", fmt.Sprintf("sources=%d", len(realSources)))
 	writeJSON(w, http.StatusOK, map[string]any{"output": virtOut})
 }
@@ -639,7 +773,15 @@ func (m *Module) handleExtract(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "INVALID_PATH", err.Error())
 		return
 	}
-	if err := ExtractArchive(realArc, realDest); err != nil {
+	dest, err := security.OpenOrCreateTrustedDir(realDest, 0o750)
+	if err == nil {
+		defer dest.Close()
+		err = m.checkJail(dest.Name())
+		if err == nil {
+			err = extractArchiveInto(realArc, dest)
+		}
+	}
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, "EXTRACT_FAILED", err.Error())
 		return
 	}

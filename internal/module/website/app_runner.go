@@ -14,9 +14,11 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/NotPeppa/ZeroPanel/internal/config"
+	"github.com/NotPeppa/ZeroPanel/internal/security"
 	"github.com/NotPeppa/ZeroPanel/internal/store"
 	"github.com/NotPeppa/ZeroPanel/internal/system"
 	sysExec "github.com/NotPeppa/ZeroPanel/internal/system/exec"
@@ -219,7 +221,10 @@ func FormatValidatedEnv(raw string, defaults map[string]string) (string, error) 
 			if !envLineRe.MatchString(clean) {
 				return "", fmt.Errorf("环境变量第 %d 行格式无效（须为 KEY=VALUE）", idx+1)
 			}
-			key, _, _ := strings.Cut(clean, "=")
+			key, val, _ := strings.Cut(clean, "=")
+			if strings.Contains(val, "$(") || strings.ContainsRune(val, '`') {
+				return "", fmt.Errorf("环境变量第 %d 行禁止包含命令替换语法 ($(...) 或反引号)", idx+1)
+			}
 			upperKey := strings.ToUpper(key)
 			if upperKey == "LD_PRELOAD" || upperKey == "LD_LIBRARY_PATH" {
 				return "", fmt.Errorf("出于安全策略禁止设置环境变量 %s", key)
@@ -449,15 +454,31 @@ func ValidateRawServiceUnit(raw string) error {
 	if trimmed == "" {
 		return fmt.Errorf("自定义系统服务单元内容不能为空")
 	}
+	hasNonRootUser := false
 	for _, line := range strings.Split(trimmed, "\n") {
 		clean := strings.TrimSpace(line)
-		if strings.HasPrefix(clean, "#") {
+		if clean == "" || strings.HasPrefix(clean, "#") || strings.HasPrefix(clean, ";") {
 			continue
 		}
-		lower := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(clean, " ", ""), `"`, ""))
-		if lower == "user=root" || strings.HasPrefix(lower, "command_user=root") {
-			return fmt.Errorf("安全策略拦截：禁止将网站应用守护服务设置为以 root 用户运行")
+		lower := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(clean, " ", ""), `"`, ""), `'`, ""))
+		if strings.HasPrefix(lower, "user=") {
+			val := strings.TrimPrefix(lower, "user=")
+			if val == "" || val == "root" || val == "0" {
+				return fmt.Errorf("安全策略拦截：禁止将网站应用守护服务设置为以 root 用户运行")
+			}
+			hasNonRootUser = true
 		}
+		if strings.HasPrefix(lower, "command_user=") {
+			val := strings.TrimPrefix(lower, "command_user=")
+			userPart, _, _ := strings.Cut(val, ":")
+			if userPart == "" || userPart == "root" || userPart == "0" {
+				return fmt.Errorf("安全策略拦截：禁止将网站应用守护服务设置为以 root 用户运行")
+			}
+			hasNonRootUser = true
+		}
+	}
+	if !hasNonRootUser {
+		return fmt.Errorf("安全策略拦截：自定义服务单元必须显式指定非 root 的 User= 或 command_user=")
 	}
 	return nil
 }
@@ -624,6 +645,46 @@ func writeFileIfChanged(path string, content []byte, mode os.FileMode) (bool, er
 	return true, nil
 }
 
+// runCommandAsSiteUser runs an external command dropped to the site's unprivileged UID/GID
+// so untrusted site files (e.g. requirements.txt, setup.py, .pth, .venv/bin/pip) can never execute as root.
+func runCommandAsSiteUser(ctx context.Context, timeout time.Duration, siteUser, workDir string, name string, args ...string) (string, error) {
+	if strings.TrimSpace(siteUser) == "" || siteUser == "root" {
+		return "", fmt.Errorf("拒绝以未隔离用户 %q 执行站点构建命令", siteUser)
+	}
+	u, err := osuser.Lookup(siteUser)
+	if err != nil {
+		return "", fmt.Errorf("查找站点运行用户 %q 失败: %w", siteUser, err)
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil || uid <= 0 || gid <= 0 {
+		return "", fmt.Errorf("拒绝以特权 UID/GID (%d:%d) 执行站点构建命令", uid, gid)
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := osexec.CommandContext(runCtx, name, args...)
+	cmd.Dir = workDir
+	cmd.Env = []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"LANG=C.UTF-8",
+		"HOME=" + workDir,
+		"PIP_NO_USER=1",
+		"PIP_DISABLE_PIP_VERSION_CHECK=1",
+		"PYTHONNOUSERSITE=1",
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{
+			Uid:    uint32(uid),
+			Gid:    uint32(gid),
+			Groups: []uint32{uint32(gid)},
+		},
+	}
+	outBytes, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(outBytes)), err
+}
+
 // BuildPythonVenv creates `<root_dir>/.venv` using the site's chosen Python interpreter and installs dependencies (§9.3.2).
 func BuildPythonVenv(ctx context.Context, runner *sysExec.Runner, plat system.Platform, st *store.Store, site store.Site, activeEngine string, logOut io.Writer) error {
 	if site.SiteType != "python" {
@@ -633,15 +694,20 @@ func BuildPythonVenv(ctx context.Context, runner *sysExec.Runner, plat system.Pl
 		return err
 	}
 	venvDir := filepath.Join(site.RootDir, ".venv")
+	if linfo, err := os.Lstat(venvDir); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("安全策略拦截：拒绝在符号链接目录 %s 上构建虚拟环境", venvDir)
+	}
 	pySys := ResolveSitePythonBaseBinary(ctx, st, site.PythonRuntime)
 	fmt.Fprintf(logOut, "==> 使用基础解释器 %s 准备虚拟环境: %s\n", pySys, venvDir)
 
 	if os.Geteuid() == 0 && runner != nil {
-		if res, err := runner.Run(ctx, 3*time.Minute, pySys, "-m", "venv", venvDir); err != nil {
-			out := ""
-			if res != nil {
-				out = strings.TrimSpace(res.Stderr + "\n" + res.Stdout)
-			}
+		// Ensure site.RootDir is owned by the unprivileged site user BEFORE dropping privileges to create .venv.
+		_, _ = InspectOrFixSitePermissions(plat, site, activeEngine, true)
+		if linfo, err := os.Lstat(venvDir); err == nil && linfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("安全策略拦截：拒绝在符号链接目录 %s 上构建虚拟环境", venvDir)
+		}
+
+		if out, err := runCommandAsSiteUser(ctx, 3*time.Minute, site.SiteUser, site.RootDir, pySys, "-m", "venv", venvDir); err != nil {
 			return fmt.Errorf("创建 Python venv 失败 (请确认已安装 python3-venv): %v %s", err, out)
 		}
 		fmt.Fprintln(logOut, "==> .venv 创建完成")
@@ -656,24 +722,16 @@ func BuildPythonVenv(ctx context.Context, runner *sysExec.Runner, plat system.Pl
 		}
 		if len(basePkgs) > 0 {
 			fmt.Fprintf(logOut, "==> 安装运行框架依赖: %v\n", basePkgs)
-			args := append([]string{"install", "--disable-pip-version-check"}, basePkgs...)
-			if res, err := runner.Run(ctx, 5*time.Minute, pipBin, args...); err != nil {
-				out := ""
-				if res != nil {
-					out = strings.TrimSpace(res.Stderr)
-				}
+			args := append([]string{"install", "--disable-pip-version-check", "--no-user"}, basePkgs...)
+			if out, err := runCommandAsSiteUser(ctx, 5*time.Minute, site.SiteUser, site.RootDir, pipBin, args...); err != nil {
 				return fmt.Errorf("安装 %v 失败: %v %s", basePkgs, err, out)
 			}
 		}
 
 		reqFile := filepath.Join(site.RootDir, "requirements.txt")
-		if st, err := os.Stat(reqFile); err == nil && !st.IsDir() {
-			fmt.Fprintf(logOut, "==> 检测到 requirements.txt，正在安装项目依赖...\n")
-			if res, err := runner.Run(ctx, 10*time.Minute, pipBin, "install", "--disable-pip-version-check", "-r", reqFile); err != nil {
-				out := ""
-				if res != nil {
-					out = strings.TrimSpace(res.Stderr)
-				}
+		if lst, err := os.Lstat(reqFile); err == nil && lst.Mode().IsRegular() {
+			fmt.Fprintf(logOut, "==> 检测到 requirements.txt，正在以低权限用户 %s 安装项目依赖...\n", site.SiteUser)
+			if out, err := runCommandAsSiteUser(ctx, 10*time.Minute, site.SiteUser, site.RootDir, pipBin, "install", "--disable-pip-version-check", "--no-user", "-r", reqFile); err != nil {
 				return fmt.Errorf("安装 requirements.txt 失败: %v %s", err, out)
 			}
 			fmt.Fprintln(logOut, "==> requirements.txt 安装完成")
@@ -690,14 +748,16 @@ func BuildPythonVenv(ctx context.Context, runner *sysExec.Runner, plat system.Pl
 		fmt.Fprintf(logOut, "[dev-mode] 已基于 %s 创建模拟虚拟环境 %s (runtime=%s)\n", pySys, venvDir, site.AppRuntime)
 	}
 
-	// Fix permissions & preserve executable bit on .venv/bin/*
+	// Fix permissions & preserve executable bit on .venv/bin/* without following symlinks
 	_, _ = InspectOrFixSitePermissions(plat, site, activeEngine, true)
-	if entries, err := os.ReadDir(filepath.Join(venvDir, "bin")); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
-				_ = os.Chmod(filepath.Join(venvDir, "bin", e.Name()), 0o750)
+	venvBinDir := filepath.Join(venvDir, "bin")
+	if linfo, err := os.Lstat(venvBinDir); err == nil && linfo.IsDir() && linfo.Mode()&os.ModeSymlink == 0 {
+		_ = security.WalkNoFollow(venvBinDir, func(dirFD int, name, relPath string, st security.SafeStat) error {
+			if relPath != "." && st.IsRegular() {
+				_ = security.ChmodAtNoFollow(dirFD, name, 0o750)
 			}
-		}
+			return nil
+		})
 	}
 	return nil
 }

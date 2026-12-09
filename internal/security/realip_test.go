@@ -61,4 +61,16 @@ func TestExtractRealClientIP(t *testing.T) {
 			t.Fatalf("got %q, want 127.0.0.1", got)
 		}
 	})
+
+	t.Run("untrusted loopback ignores spoofed X-Real-IP and XFF by default", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9800/", nil)
+		req.RemoteAddr = "127.0.0.1:60002"
+		req.Header.Set("X-Real-IP", "203.0.113.9")
+		req.Header.Set("X-Forwarded-For", "203.0.113.9")
+		req.Header.Set("CF-Connecting-IP", "203.0.113.9")
+
+		if got := ExtractRealClientIPWithTrust(req, false); got != "127.0.0.1" {
+			t.Fatalf("expected untrusted loopback to ignore spoofed headers and keep 127.0.0.1, got %q", got)
+		}
+	})
 }

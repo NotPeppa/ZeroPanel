@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -124,6 +126,11 @@ func TestMCPProtocolAndScopeGuardrails(t *testing.T) {
 		"/etc/zeropanel/config.toml",
 		"/etc/shadow",
 		"/root/.ssh/id_ed25519",
+		"/proc/self/root/etc/shadow",
+		"/proc/1/environ",
+		"/sys/kernel/notes",
+		"/dev/zero",
+		"/srv/app/.env",
 	} {
 		before := len(dispatchedPaths)
 		isErr, text := callTool(t, srv, "read_text_file", map[string]any{"path": blockedPath})
@@ -132,6 +139,16 @@ func TestMCPProtocolAndScopeGuardrails(t *testing.T) {
 		}
 		if len(dispatchedPaths) != before {
 			t.Fatalf("sensitive path %s must not dispatch backend request", blockedPath)
+		}
+	}
+	// Symlink pointing to sensitive secret.key must also be blocked after EvalSymlinks
+	tmp := t.TempDir()
+	secretFile := filepath.Join(tmp, "secret.key")
+	_ = os.WriteFile(secretFile, []byte("top-secret"), 0o600)
+	symPath := filepath.Join(tmp, "innocent.log")
+	if err := os.Symlink(secretFile, symPath); err == nil {
+		if !IsSensitivePathBlockedForMCP(symPath) {
+			t.Fatalf("expected symlink to secret.key (%s) to be blocked for MCP", symPath)
 		}
 	}
 

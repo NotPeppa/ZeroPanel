@@ -684,7 +684,7 @@ type wsClientFrame struct {
 
 func (m *Module) handleWSContainerExec(w http.ResponseWriter, r *http.Request) {
 	claims, ok := ipc.ClaimsFromContext(r.Context())
-	if !ok || (!claims.Reverified && (m.auth == nil || !m.auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, time.Now()))) {
+	if !ok || claims.IsRestrictedAPIKey() || (!claims.Reverified && (m.auth == nil || !m.auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, time.Now()))) {
 		http.Error(w, "REVERIFY_REQUIRED", http.StatusForbidden)
 		return
 	}
@@ -862,9 +862,17 @@ func (m *Module) handleListCompose(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	redactSecrets := false
+	if claims, ok := ipc.ClaimsFromContext(r.Context()); ok && claims.IsReadOnlyAPIKey() {
+		redactSecrets = true
+	}
+
 	out := make([]ComposeProjectView, 0, len(projects))
 	for _, p := range projects {
 		fileExists := syncProjectFromDisk(&p)
+		if redactSecrets {
+			p.EnvContent = ""
+		}
 		out = append(out, ComposeProjectView{
 			ComposeProject: p,
 			IsExternal:     m.isExternalComposeProject(&p),
@@ -1332,7 +1340,7 @@ func (m *Module) handlePruneVolumes(w http.ResponseWriter, r *http.Request) {
 
 func (m *Module) checkReverified(w http.ResponseWriter, r *http.Request, msg string) bool {
 	claims, ok := ipc.ClaimsFromContext(r.Context())
-	if !ok || (!claims.Reverified && (m.auth == nil || !m.auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, time.Now()))) {
+	if !ok || claims.IsRestrictedAPIKey() || (!claims.Reverified && (m.auth == nil || !m.auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, time.Now()))) {
 		writeErr(w, http.StatusForbidden, "REVERIFY_REQUIRED", msg, nil)
 		return false
 	}

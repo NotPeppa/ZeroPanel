@@ -3,9 +3,11 @@ package node
 import (
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -24,13 +26,15 @@ import (
 const ProtocolVersion = 1
 
 const (
-	HeaderTunnelNodeID      = "X-ZP-Tunnel-Node"
-	HeaderTunnelCertB64     = "X-ZP-Tunnel-Cert"
-	HeaderTunnelProof       = "X-ZP-Tunnel-Proof"
-	HeaderTunnelAgentVer    = "X-ZP-Tunnel-Version"
-	HeaderTunnelProtoVer    = "X-ZP-Tunnel-Proto"
-	HeaderEnrollToken       = "X-ZP-Enroll-Token"
-	HeaderStealthAgentRoute = "X-ZP-Stealth-Route"
+	HeaderTunnelNodeID          = "X-ZP-Tunnel-Node"
+	HeaderTunnelCertB64         = "X-ZP-Tunnel-Cert"
+	HeaderTunnelProof           = "X-ZP-Tunnel-Proof"
+	HeaderTunnelAgentVer        = "X-ZP-Tunnel-Version"
+	HeaderTunnelProtoVer        = "X-ZP-Tunnel-Proto"
+	HeaderTunnelMasterProof     = "X-ZP-Master-Proof"
+	HeaderTunnelMasterCertProof = "X-ZP-Master-Cert-Proof"
+	HeaderEnrollToken           = "X-ZP-Enroll-Token"
+	HeaderStealthAgentRoute     = "X-ZP-Stealth-Route"
 )
 
 // EnsureClusterCA loads or generates the Master's built-in ECDSA P-256 Cluster CA (§15.2).
@@ -172,6 +176,10 @@ func BuildTunnelHandshakeHeaders(nodeID, agentVersion string, certPEM, keyPEM []
 // BuildTunnelHandshakeHeadersAt signs `/_tunnel/ws` proof-of-possession headers at a caller-supplied reference time
 // (allowing Agents on clock-drifted VMs to apply an HTTP `Date`-derived offset without weakening Master's ±60s replay window).
 func BuildTunnelHandshakeHeadersAt(nodeID, agentVersion string, certPEM, keyPEM []byte, signTime time.Time) (map[string]string, error) {
+	return buildAgentProofHeaders(nodeID, agentVersion, certPEM, keyPEM, signTime, "zp-tunnel-v1")
+}
+
+func buildAgentProofHeaders(nodeID, agentVersion string, certPEM, keyPEM []byte, signTime time.Time, purpose string) (map[string]string, error) {
 	cert, signer, err := parseCertAndKey(certPEM, keyPEM)
 	if err != nil {
 		return nil, err
@@ -190,7 +198,7 @@ func BuildTunnelHandshakeHeadersAt(nodeID, agentVersion string, certPEM, keyPEM 
 	}
 	tsStr := strconv.FormatInt(signTime.Unix(), 10)
 	nonceHex := hex.EncodeToString(nonceBuf)
-	msg := fmt.Sprintf("zp-tunnel-v1|%s|%s|%s", nodeID, tsStr, nonceHex)
+	msg := fmt.Sprintf("%s|%s|%s|%s", purpose, nodeID, tsStr, nonceHex)
 	digest := sha256.Sum256([]byte(msg))
 	sig, err := ecdsa.SignASN1(rand.Reader, ecKey, digest[:])
 	if err != nil {
@@ -208,6 +216,20 @@ func BuildTunnelHandshakeHeadersAt(nodeID, agentVersion string, certPEM, keyPEM 
 
 // VerifyTunnelHandshake verifies the Agent's CA-signed client certificate, CN==nodeID, and ECDSA proof-of-possession.
 func VerifyTunnelHandshake(nodeID, certB64, proof string, caCertPEM []byte, now time.Time) (serialHex string, err error) {
+	return verifyAgentProof(nodeID, certB64, proof, caCertPEM, now, "zp-tunnel-v1")
+}
+
+const masterChallengePurpose = "zp-master-challenge-request-v1"
+
+func VerifyMasterChallengeRequest(nodeID, certB64, proof string, caCertPEM []byte, now time.Time) (string, error) {
+	return verifyAgentProof(nodeID, certB64, proof, caCertPEM, now, masterChallengePurpose)
+}
+
+func MasterChallengeMessage(nodeID, proof, fingerprint string) []byte {
+	return []byte("zp-master-challenge-response-v1|" + nodeID + "|" + proof + "|" + fingerprint)
+}
+
+func verifyAgentProof(nodeID, certB64, proof string, caCertPEM []byte, now time.Time, purpose string) (serialHex string, err error) {
 	if nodeID == "" || certB64 == "" || proof == "" {
 		return "", errors.New("missing tunnel authentication headers")
 	}
@@ -255,7 +277,7 @@ func VerifyTunnelHandshake(nodeID, certB64, proof string, caCertPEM []byte, now 
 	if !ok {
 		return "", errors.New("client certificate public key is not ECDSA")
 	}
-	msg := fmt.Sprintf("zp-tunnel-v1|%s|%s|%s", nodeID, parts[0], parts[1])
+	msg := fmt.Sprintf("%s|%s|%s|%s", purpose, nodeID, parts[0], parts[1])
 	digest := sha256.Sum256([]byte(msg))
 	if !ecdsa.VerifyASN1(ecPub, digest[:], sig) {
 		return "", errors.New("tunnel proof signature invalid")
@@ -294,4 +316,86 @@ func parseCertAndKey(certPEM, keyPEM []byte) (*x509.Certificate, crypto.Signer, 
 func randSerial() (*big.Int, error) {
 	limit := new(big.Int).Lsh(big.NewInt(1), 128)
 	return rand.Int(rand.Reader, limit)
+}
+
+// NormalizeCertFingerprint validates and normalizes a SHA-256 certificate fingerprint to 64 lowercase hex characters.
+func NormalizeCertFingerprint(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(s), "sha256:") {
+		s = s[len("sha256:"):]
+	}
+	s = strings.ReplaceAll(s, ":", "")
+	s = strings.ToLower(strings.TrimSpace(s))
+	if len(s) != 64 {
+		return "", errors.New("无效的 SHA-256 证书指纹（应为 64 位十六进制字符串）")
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return "", errors.New("无效的 SHA-256 证书指纹编码")
+	}
+	return s, nil
+}
+
+// CertDERFingerprintHex returns the lowercase SHA-256 hex digest of a DER-encoded X.509 certificate.
+func CertDERFingerprintHex(der []byte) string {
+	sum := sha256.Sum256(der)
+	return hex.EncodeToString(sum[:])
+}
+
+// CertFileSHA256Fingerprint reads the first CERTIFICATE PEM block from path and returns its SHA-256 hex digest.
+func CertFileSHA256Fingerprint(certPath string) (string, error) {
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		return "", err
+	}
+	rest := raw
+	for len(rest) > 0 {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type == "CERTIFICATE" && len(blk.Bytes) > 0 {
+			return CertDERFingerprintHex(blk.Bytes), nil
+		}
+	}
+	return "", errors.New("no CERTIFICATE PEM block found")
+}
+
+// VerifyPinnedCertFingerprint returns a tls.Config.VerifyPeerCertificate callback that pins the leaf certificate SHA-256 digest.
+func VerifyPinnedCertFingerprint(expectedHex string) func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if len(rawCerts) == 0 {
+			return errors.New("master did not present a TLS certificate")
+		}
+		got := CertDERFingerprintHex(rawCerts[0])
+		if subtle.ConstantTimeCompare([]byte(got), []byte(expectedHex)) != 1 {
+			return fmt.Errorf("master TLS certificate fingerprint mismatch (got %s)", got)
+		}
+		return nil
+	}
+}
+
+// MasterTunnelProofMessage builds the domain-separated payload signed by Master's Ed25519 identity key.
+// When certFingerprint is non-empty, the signature channel-binds the handshake to Master's active TLS leaf certificate.
+func MasterTunnelProofMessage(nodeID, agentProof, certFingerprint string) []byte {
+	if certFingerprint != "" {
+		return []byte(fmt.Sprintf("zp-master-cert-v1|%s|%s|%s", nodeID, agentProof, strings.ToLower(certFingerprint)))
+	}
+	return []byte(fmt.Sprintf("zp-master-v1|%s|%s", nodeID, agentProof))
+}
+
+// VerifyMasterTunnelProof verifies Master's Ed25519 mutual-auth handshake proof.
+func VerifyMasterTunnelProof(masterPub ed25519.PublicKey, nodeID, agentProof, certFingerprint, sigB64 string) error {
+	if len(masterPub) != ed25519.PublicKeySize {
+		return errors.New("missing master identity public key")
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(sigB64))
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return errors.New("invalid master proof signature encoding")
+	}
+	msg := MasterTunnelProofMessage(nodeID, agentProof, certFingerprint)
+	if !ed25519.Verify(masterPub, msg, sig) {
+		return errors.New("master tunnel proof signature verification failed")
+	}
+	return nil
 }

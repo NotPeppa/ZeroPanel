@@ -64,13 +64,18 @@ func ExtractRemoteHost(remoteAddr string) string {
 	return strings.Trim(remoteAddr, "[]")
 }
 
-// ExtractRealClientIP resolves the authentic client IP for an incoming HTTP request:
+// ExtractRealClientIP resolves the authentic client IP assuming loopback peers are trusted local reverse proxies.
+// For default-deny hardening against local untrusted processes spoofing X-Real-IP/XFF, use ExtractRealClientIPWithTrust.
+func ExtractRealClientIP(r *http.Request) string {
+	return ExtractRealClientIPWithTrust(r, true)
+}
+
+// ExtractRealClientIPWithTrust resolves the authentic client IP for an incoming HTTP request:
 //   - Direct external TCP peers (`!ip.IsLoopback()`) NEVER trust client-supplied X-Real-IP / X-Forwarded-For headers
 //     (preventing IP-whitelist or audit-log spoofing), except CF-Connecting-IP when the TCP peer itself is a Cloudflare edge IP.
-//   - Trusted local reverse-proxy peers (`127.0.0.0/8` or `::1`, e.g. local Nginx, Caddy, HAProxy, or cloudflared)
-//     unwrap X-Real-IP or the rightmost non-loopback hop in X-Forwarded-For, and further unwrap CF-Connecting-IP when
-//     that upstream hop is a Cloudflare CDN edge IP.
-func ExtractRealClientIP(r *http.Request) string {
+//   - Loopback peers (`127.0.0.0/8` or `::1`) ONLY unwrap proxy forwarding headers when trustLoopbackProxy is explicitly enabled
+//     (preventing local unprivileged site users/webshells from spoofing X-Real-IP to bypass IP allowlists or rate limits).
+func ExtractRealClientIPWithTrust(r *http.Request, trustLoopbackProxy bool) string {
 	if r == nil {
 		return ""
 	}
@@ -86,6 +91,10 @@ func ExtractRealClientIP(r *http.Request) string {
 				return canonicalIP(cfIP)
 			}
 		}
+		return canonicalIP(directIP)
+	}
+
+	if !trustLoopbackProxy {
 		return canonicalIP(directIP)
 	}
 

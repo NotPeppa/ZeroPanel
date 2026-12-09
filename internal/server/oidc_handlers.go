@@ -57,7 +57,7 @@ func (s *CoreServer) handleAuthProviders(w http.ResponseWriter, r *http.Request)
 func (s *CoreServer) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 	clientIP := clientIPFromHeader(r)
 	entry, _ := s.externalEntryAndOrigin(r)
-	if !s.checkIPAllowed(r.Context(), clientIP) {
+	if !s.checkIPAllowed(r.Context(), clientIP, r.Header.Get("X-ZP-Has-Proxy-Headers") == "1") {
 		s.redirectOIDCLoginError(w, r, entry, "当前 IP 不在面板访问白名单内")
 		return
 	}
@@ -102,7 +102,7 @@ func (s *CoreServer) handleOIDCCallback(w http.ResponseWriter, r *http.Request) 
 		MaxAge:   -1,
 	})
 
-	if !s.checkIPAllowed(r.Context(), clientIP) {
+	if !s.checkIPAllowed(r.Context(), clientIP, r.Header.Get("X-ZP-Has-Proxy-Headers") == "1") {
 		s.redirectOIDCLoginError(w, r, entry, "当前 IP 不在面板访问白名单内")
 		return
 	}

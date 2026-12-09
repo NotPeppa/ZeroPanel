@@ -33,17 +33,19 @@ import (
 )
 
 type Gateway struct {
-	cfgSnap   atomic.Pointer[config.Config]
-	logger    *slog.Logger
-	coreTrans *http.Transport
-	coreHTTP  *http.Client
-	proxy     *httputil.ReverseProxy
-	tunnelHub *node.TunnelHub
-	uiFS      fs.FS
-	indexHTML []byte
+	cfgSnap        atomic.Pointer[config.Config]
+	logger         *slog.Logger
+	coreTrans      *http.Transport
+	coreHTTP       *http.Client
+	proxy          *httputil.ReverseProxy
+	tunnelHub      *node.TunnelHub
+	tlsFingerprint string
+	uiFS           fs.FS
+	indexHTML      []byte
 
-	rateMu  sync.Mutex
-	ipRates map[string]*coarseWindow
+	rateMu            sync.Mutex
+	ipRates           map[string]*coarseWindow
+	lastProxyWarnUnix atomic.Int64
 }
 
 type coarseWindow struct {
@@ -67,9 +69,9 @@ func New(cfg *config.Config, logger *slog.Logger) (*Gateway, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, "unix", sockPath)
 		},
-		MaxIdleConns:        64,
-		IdleConnTimeout:     60 * time.Second,
-		DisableCompression:  true,
+		MaxIdleConns:          64,
+		IdleConnTimeout:       60 * time.Second,
+		DisableCompression:    true,
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
 
@@ -151,7 +153,7 @@ func RunChild(cfgPath string) error {
 		return fmt.Errorf("reconstruct inherited listener: %w", err)
 	}
 
-	ln, err := wrapTLSIfConfigured(baseLn, cfg)
+	ln, fingerprint, err := wrapTLSIfConfigured(baseLn, cfg)
 	if err != nil {
 		_ = baseLn.Close()
 		return err
@@ -162,6 +164,8 @@ func RunChild(cfgPath string) error {
 		_ = ln.Close()
 		return err
 	}
+
+	gw.tlsFingerprint = fingerprint
 
 	httpSrv := &http.Server{
 		Handler:           gw,
@@ -188,13 +192,13 @@ func RunChild(cfgPath string) error {
 	}
 }
 
-func wrapTLSIfConfigured(ln net.Listener, cfg *config.Config) (net.Listener, error) {
+func wrapTLSIfConfigured(ln net.Listener, cfg *config.Config) (net.Listener, string, error) {
 	if cfg.Server.TLSMode == "off" {
-		return ln, nil
+		return ln, "", nil
 	}
 	cert, err := tls.LoadX509KeyPair(cfg.TLSCertPath(), cfg.TLSKeyPath())
 	if err != nil {
-		return nil, fmt.Errorf("load gateway TLS keypair: %w", err)
+		return nil, "", fmt.Errorf("load gateway TLS keypair: %w", err)
 	}
 	tlsCfg := &tls.Config{
 		MinVersion:   tls.VersionTLS12,
@@ -208,7 +212,7 @@ func wrapTLSIfConfigured(ln net.Listener, cfg *config.Config) (net.Listener, err
 			tlsCfg.ClientAuth = tls.VerifyClientCertIfGiven
 		}
 	}
-	return tls.NewListener(ln, tlsCfg), nil
+	return tls.NewListener(ln, tlsCfg), node.CertDERFingerprintHex(cert.Certificate[0]), nil
 }
 
 // ServeHTTP enforces safety entry prefix, static UI serving, and auth_request + reverse proxy to Core.
@@ -220,6 +224,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Decoupled stealth Agent endpoints (do NOT require or expose the admin Web safety entry!):
 	// Any probe missing a valid Cluster-CA tunnel proof or an active unconsumed 15m join token receives
 	// a bare empty 404 with zero fingerprinting headers — byte-for-byte identical to unknown paths.
+	if reqPath == node.MasterChallengePath || reqPath == entry+node.MasterChallengePath {
+		g.tunnelHub.HandleMasterChallenge(w, r, g.tlsFingerprint)
+		return
+	}
 	if reqPath == "/_tunnel/ws" {
 		if strings.TrimSpace(r.Header.Get(node.HeaderTunnelNodeID)) == "" ||
 			strings.TrimSpace(r.Header.Get(node.HeaderTunnelCertB64)) == "" ||
@@ -227,7 +235,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		g.tunnelHub.HandleIncomingWSWithMode(w, r, security.ExtractRealClientIP(r), true)
+		clientIP, _ := g.resolveClientIP(r, cfg)
+		g.tunnelHub.HandleIncomingWSWithMode(w, r, clientIP, true)
 		return
 	}
 	if reqPath == "/api/v1/nodes/enroll" {
@@ -235,7 +244,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		g.handleStealthEnroll(w, r, security.ExtractRealClientIP(r))
+		clientIP, _ := g.resolveClientIP(r, cfg)
+		g.handleStealthEnroll(w, r, clientIP)
 		return
 	}
 
@@ -265,7 +275,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if subPath == "" {
 		subPath = "/"
 	}
-	clientIP := security.ExtractRealClientIP(r)
+	clientIP, hasProxyHdrs := g.resolveClientIP(r, cfg)
 
 	// Agent mTLS/cert-authenticated reverse tunnel endpoint (§15.2)
 	if subPath == "/_tunnel/ws" {
@@ -275,7 +285,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// API and WebSocket routes -> Core or Remote Agent Tunnel (§15.3)
 	if strings.HasPrefix(subPath, "/api/") || strings.HasPrefix(subPath, "/ws/") {
-		g.handleAPIOrWS(w, r, subPath, clientIP)
+		g.handleAPIOrWS(w, r, subPath, clientIP, hasProxyHdrs)
 		return
 	}
 
@@ -330,9 +340,28 @@ func (g *Gateway) handleStealthEnroll(w http.ResponseWriter, r *http.Request, cl
 	_, _ = io.Copy(w, io.LimitReader(resp.Body, 256*1024))
 }
 
-func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath, clientIP string) {
+func (g *Gateway) resolveClientIP(r *http.Request, cfg *config.Config) (string, bool) {
+	hasProxyHdrs := strings.TrimSpace(r.Header.Get("X-Real-IP")) != "" ||
+		strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "" ||
+		strings.TrimSpace(r.Header.Get("CF-Connecting-IP")) != ""
+	trustProxy := cfg != nil && cfg.Server.TrustLoopbackProxy
+	ipStr := security.ExtractRealClientIPWithTrust(r, trustProxy)
+	if hasProxyHdrs && !trustProxy {
+		if parsed := net.ParseIP(ipStr); parsed != nil && parsed.IsLoopback() {
+			nowSec := time.Now().Unix()
+			prev := g.lastProxyWarnUnix.Load()
+			if nowSec-prev >= 300 && g.lastProxyWarnUnix.CompareAndSwap(prev, nowSec) {
+				g.logger.Warn("ignored proxy forwarding headers from loopback peer because trust_loopback_proxy=false; enable server.trust_loopback_proxy=true if running behind local Nginx/Caddy/cloudflared")
+			}
+		}
+	}
+	return ipStr, hasProxyHdrs
+}
+
+func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath, clientIP string, hasProxyHdrs bool) {
+	isWS := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 	// Guard WebSocket upgrades against Cross-Site WebSocket Hijacking (CSWSH).
-	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	if isWS {
 		if origin := r.Header.Get("Origin"); origin != "" && !sameOriginHost(origin, r.Host) {
 			server.WriteError(w, http.StatusForbidden, "ORIGIN_MISMATCH", "cross-origin WebSocket request denied", nil)
 			return
@@ -364,6 +393,11 @@ func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath,
 		outReq.URL.Path = subPath
 		outReq.RequestURI = ""
 		outReq.Header.Set("X-Real-IP", clientIP)
+		if hasProxyHdrs {
+			outReq.Header.Set("X-ZP-Has-Proxy-Headers", "1")
+		} else {
+			outReq.Header.Del("X-ZP-Has-Proxy-Headers")
+		}
 		outReq.Header.Set("X-ZP-Entry", cfg.Server.Entry)
 		outReq.Header.Set("X-ZP-Proto", proto)
 		outReq.Header.Del(ipc.HeaderIdentityToken)
@@ -381,12 +415,14 @@ func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath,
 	nodeID := extractNodeID(subPath)
 
 	checkPayload, _ := json.Marshal(server.AuthCheckRequest{
-		RequestID: reqID,
-		NodeID:    nodeID,
-		Method:    r.Method,
-		Path:      subPath,
-		ClientIP:  clientIP,
-		CSRFToken: r.Header.Get(auth.HeaderCSRFToken),
+		RequestID:       reqID,
+		NodeID:          nodeID,
+		Method:          r.Method,
+		Path:            subPath,
+		ClientIP:        clientIP,
+		CSRFToken:       r.Header.Get(auth.HeaderCSRFToken),
+		IsWebSocket:     isWS,
+		HasProxyHeaders: hasProxyHdrs,
 	})
 	checkReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://core/_auth/check", bytes.NewReader(checkPayload))
 	if err != nil {
@@ -441,6 +477,15 @@ func (g *Gateway) handleAPIOrWS(w http.ResponseWriter, r *http.Request, subPath,
 	outReq.Header.Del(ipc.HeaderInternalMCPToken)
 
 	if nodeID != "" && nodeID != "local" {
+		// Strip Master admin session/API credentials so a compromised managed Agent
+		// can never harvest browser cookies, CSRF tokens, or Bearer API keys.
+		// Target Agents authenticate strictly via the node-scoped Ed25519 identity token.
+		outReq.Header.Del("Cookie")
+		outReq.Header.Del("Authorization")
+		outReq.Header.Del(auth.HeaderCSRFToken)
+		outReq.Header.Del(ipc.HeaderInternalMCPToken)
+		outReq.Header.Del("X-ZP-Entry")
+		outReq.Header.Del("X-ZP-Proto")
 		g.tunnelHub.ProxyToNode(nodeID, w, outReq)
 		return
 	}

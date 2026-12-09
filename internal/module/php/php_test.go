@@ -1,9 +1,13 @@
 package php
 
 import (
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/store"
 	"github.com/NotPeppa/ZeroPanel/internal/system"
 )
@@ -116,3 +120,53 @@ func TestRenderFPMPoolAndINIDropIn(t *testing.T) {
 		t.Fatal("expected invalid INI key to be rejected")
 	}
 }
+
+func TestFPMPoolHandoverRestoresOriginalConfig(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("non-root layout keeps FPM test configuration in the temporary directory")
+	}
+	tmp := t.TempDir()
+	cfg := &config.Config{Paths: config.PathsConfig{DataDir: tmp, RunDir: filepath.Join(tmp, "run")}}
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.CreateSite(t.Context(), &store.Site{
+		Name: "test", SiteType: "php", SiteUser: "nobody", PHPVersion: "8.4", Enabled: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	poolDir := ResolveLayout(system.OSInfo{}, "8.4", tmp, "all", nil).PoolDir
+	if err := os.MkdirAll(poolDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(poolDir, "zp-site-1.conf")
+	original := []byte("[custom]\nlisten.group = legacy-group\n")
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handoverErr := errors.New("handover failed")
+	err = WithFPMPoolsForEngine(t.Context(), testFPMPlatform{}, cfg, st, "caddy", func() error {
+		next, err := os.ReadFile(path)
+		if err != nil || string(next) == string(original) {
+			t.Errorf("target pool was not installed: %s, %v", next, err)
+		}
+		return handoverErr
+	})
+	if !errors.Is(err, handoverErr) {
+		t.Fatalf("expected handover error, got %v", err)
+	}
+	actual, err := os.ReadFile(path)
+	if err != nil || string(actual) != string(original) {
+		t.Fatalf("pool contents were not restored: %s, %v", actual, err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("pool permissions were not restored: %v, %v", info, err)
+	}
+}
+
+type testFPMPlatform struct{ system.Platform }
+
+func (testFPMPlatform) Info() system.OSInfo { return system.OSInfo{} }

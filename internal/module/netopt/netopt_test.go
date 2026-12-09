@@ -70,4 +70,14 @@ func TestBuildTargetSysctlMapFixesAllBbrShFlaws(t *testing.T) {
 	if _, exists := unsafeKV["net.ipv4.tcp_mem"]; exists {
 		t.Fatalf("expected net.ipv4.tcp_mem custom override to be blocked")
 	}
+
+	// 4. Reject newline / arbitrary kernel module injection in CongestionCtrl & Qdisc
+	injOpt := NormalizeApplyOptions(ApplyOptions{
+		Profile:        "custom",
+		CongestionCtrl: "bbr\nmalicious_mod",
+		Qdisc:          "fq\nrootkit_mod",
+	}, 2*gib, []string{"cubic", "bbr"})
+	if injOpt.CongestionCtrl != "bbr" || injOpt.Qdisc != "fq" {
+		t.Fatalf("expected injected CC/Qdisc to be sanitized to bbr/fq, got cc=%q qdisc=%q", injOpt.CongestionCtrl, injOpt.Qdisc)
+	}
 }

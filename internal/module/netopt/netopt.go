@@ -8,6 +8,7 @@ import (
 	"os"
 	osexec "os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -352,6 +353,20 @@ func DetectMemTier(memTotalBytes uint64) (tier string, autoBufferMB int) {
 	}
 }
 
+var allowedKernelIdentRe = regexp.MustCompile(`^[a-z0-9_]{1,16}$`)
+
+var allowedCongestionCtrls = map[string]bool{
+	"bbr": true, "bbr2": true, "bbr3": true, "cubic": true, "reno": true,
+	"vegas": true, "westwood": true, "hybla": true, "htcp": true,
+	"bic": true, "yeah": true, "illinois": true, "scalable": true,
+	"lp": true, "veno": true, "cdg": true, "dctcp": true,
+}
+
+var allowedQdiscs = map[string]bool{
+	"fq": true, "fq_codel": true, "cake": true, "fq_pie": true,
+	"pfifo_fast": true, "codel": true, "pie": true,
+}
+
 func NormalizeApplyOptions(in ApplyOptions, memTotalBytes uint64, availCC []string) ApplyOptions {
 	out := in
 	out.Profile = strings.ToLower(strings.TrimSpace(out.Profile))
@@ -361,15 +376,22 @@ func NormalizeApplyOptions(in ApplyOptions, memTotalBytes uint64, availCC []stri
 		out.Profile = "cross_border"
 	}
 
-	if strings.TrimSpace(out.CongestionCtrl) == "" {
+	cc := strings.ToLower(strings.TrimSpace(out.CongestionCtrl))
+	if cc == "" || !allowedKernelIdentRe.MatchString(cc) || (!allowedCongestionCtrls[cc] && !slices.Contains(availCC, cc)) {
 		if len(availCC) == 0 || slices.Contains(availCC, "bbr") {
 			out.CongestionCtrl = "bbr"
 		} else {
 			out.CongestionCtrl = availCC[0]
 		}
+	} else {
+		out.CongestionCtrl = cc
 	}
-	if strings.TrimSpace(out.Qdisc) == "" {
+
+	qdisc := strings.ToLower(strings.TrimSpace(out.Qdisc))
+	if !allowedKernelIdentRe.MatchString(qdisc) || !allowedQdiscs[qdisc] {
 		out.Qdisc = "fq"
+	} else {
+		out.Qdisc = qdisc
 	}
 	if out.FastOpen != 0 && out.FastOpen != 1 && out.FastOpen != 3 {
 		out.FastOpen = 1 // outbound-only safe default for cross-border ISP middleboxes
@@ -900,10 +922,10 @@ func (m *Module) handleApply(w http.ResponseWriter, r *http.Request) {
 		modPath := managedModulesPath(m.cfg)
 		_ = os.MkdirAll(filepath.Dir(modPath), 0o755)
 		var modLines []string
-		if opt.CongestionCtrl != "" && opt.CongestionCtrl != "cubic" && opt.CongestionCtrl != "reno" {
+		if opt.CongestionCtrl != "" && opt.CongestionCtrl != "cubic" && opt.CongestionCtrl != "reno" && allowedKernelIdentRe.MatchString(opt.CongestionCtrl) {
 			modLines = append(modLines, "tcp_"+opt.CongestionCtrl)
 		}
-		if opt.Qdisc != "" && opt.Qdisc != "pfifo_fast" {
+		if opt.Qdisc != "" && opt.Qdisc != "pfifo_fast" && allowedKernelIdentRe.MatchString(opt.Qdisc) {
 			modLines = append(modLines, "sch_"+opt.Qdisc)
 		}
 		if len(modLines) > 0 {

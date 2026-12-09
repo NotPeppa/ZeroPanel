@@ -25,12 +25,14 @@ import (
 	"github.com/NotPeppa/ZeroPanel/internal/store"
 	"github.com/NotPeppa/ZeroPanel/internal/system"
 	"github.com/NotPeppa/ZeroPanel/internal/version"
+	"golang.org/x/mod/semver"
 )
 
 var (
 	ErrHashMismatch        = errors.New("更新包 SHA-256 校验值不匹配，拒绝替换二进制")
 	ErrSignatureInvalid    = errors.New("更新包 Minisign 签名校验失败，拒绝安装")
 	ErrInsecureDownloadURL = errors.New("未签名更新包必须通过 HTTPS 加密通道下载")
+	ErrDowngradeBlocked    = errors.New("拒绝降级安装：目标版本低于当前运行版本")
 	ErrUpgradeRolledBack   = errors.New("新版启动后健康检查未通过，已自动回滚至上一版本与升级前数据库")
 	ErrNoRollbackSnapshot  = errors.New("未找到可回滚的上一版本二进制 (.prev)")
 )
@@ -91,6 +93,7 @@ type UpgradeSpec struct {
 	ExpectedSHA256 string `json:"expected_sha256"`
 	Minisig        string `json:"minisig"`
 	PubKey         string `json:"pub_key,omitempty"`
+	AllowDowngrade bool   `json:"allow_downgrade,omitempty"`
 	Actor          string `json:"actor"`
 }
 
@@ -161,6 +164,9 @@ func CheckForUpdate(ctx context.Context, manifestURL, channel, dataDir string, h
 		httpClient = &http.Client{Timeout: 15 * time.Second}
 	}
 
+	if !isAllowedUnsignedDownloadURL(manifestURL) {
+		return nil, fmt.Errorf("%w: manifest URL 必须使用 HTTPS", ErrInsecureDownloadURL)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, manifestURL, nil)
 	if err != nil {
 		return nil, err
@@ -189,11 +195,12 @@ func CheckForUpdate(ctx context.Context, manifestURL, channel, dataDir string, h
 	curVer := strings.TrimPrefix(version.Short(), "v")
 	latestVer := strings.TrimPrefix(strings.TrimSpace(chInfo.Version), "v")
 
+	cmp, comparable := CompareSemVer(latestVer, curVer)
 	res := &UpdateCheckResult{
 		Channel:        channel,
 		CurrentVersion: curVer,
 		LatestVersion:  latestVer,
-		HasUpdate:      latestVer != "" && compareSemver(latestVer, curVer) > 0,
+		HasUpdate:      comparable && cmp > 0,
 		PublishedAt:    chInfo.PublishedAt,
 		Notes:          chInfo.Notes,
 		PlatformKey:    platKey,
@@ -294,6 +301,16 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 		targetBin = resolved
 	}
 
+	if !spec.AllowDowngrade && strings.TrimSpace(spec.TargetVersion) != "" {
+		cmp, ok := CompareSemVer(spec.TargetVersion, version.Short())
+		if !ok {
+			return fmt.Errorf("无法比较更新版本 (target=%q, current=%q)", spec.TargetVersion, version.Short())
+		}
+		if cmp < 0 {
+			return fmt.Errorf("%w (target=%s < current=%s)", ErrDowngradeBlocked, spec.TargetVersion, version.Short())
+		}
+	}
+
 	expectedSHA := strings.TrimSpace(spec.ExpectedSHA256)
 	if expectedSHA == "" {
 		return ErrHashMismatch
@@ -301,9 +318,13 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 	dlURL := strings.TrimSpace(spec.DownloadURL)
 	sigText := strings.TrimSpace(spec.Minisig)
 
-	pubKey := strings.TrimSpace(spec.PubKey)
+	explicitPubKey := strings.TrimSpace(spec.PubKey)
+	pubKey := explicitPubKey
 	if pubKey == "" {
 		pubKey = version.ReleaseMinisignPubKey
+	}
+	if explicitPubKey != "" && sigText == "" {
+		return ErrSignatureInvalid
 	}
 	if sigText != "" && pubKey == "" {
 		return ErrSignatureInvalid
@@ -346,6 +367,9 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 	}
 
 	if strings.HasPrefix(sigText, "http://") || strings.HasPrefix(sigText, "https://") {
+		if !isAllowedUnsignedDownloadURL(sigText) {
+			return ErrInsecureDownloadURL
+		}
 		sigBytes, err := downloadBytes(ctx, httpCli, sigText, 16*1024)
 		if err != nil {
 			writeUpgradeStatus(cfg.Paths.DataDir, UpgradeStatusRecord{
@@ -374,8 +398,21 @@ func ExecuteUpgrade(ctx context.Context, plat system.Platform, spec UpgradeSpec,
 	}
 
 	if sigText != "" {
-		if _, err := security.VerifyMinisign(binBytes, sigText, pubKey); err != nil {
+		trustedComment, err := security.VerifyMinisign(binBytes, sigText, pubKey)
+		if err != nil {
 			sigErr := fmt.Errorf("%w: %v", ErrSignatureInvalid, err)
+			writeUpgradeStatus(cfg.Paths.DataDir, UpgradeStatusRecord{
+				Status:          "failed",
+				TargetVersion:   spec.TargetVersion,
+				PreviousVersion: prevVer,
+				Message:         sigErr.Error(),
+			})
+			return sigErr
+		}
+		// Bind signed trusted comment to exact target version token to prevent downgrade/prefix-collision replay attacks.
+		normTarget := strings.TrimSpace(spec.TargetVersion)
+		if normTarget != "" && trustedComment != "" && !trustedCommentMatchesVersion(trustedComment, normTarget) {
+			sigErr := fmt.Errorf("%w: 签名版本注释 %q 与目标版本 %q 不匹配", ErrSignatureInvalid, trustedComment, spec.TargetVersion)
 			writeUpgradeStatus(cfg.Paths.DataDir, UpgradeStatusRecord{
 				Status:          "failed",
 				TargetVersion:   spec.TargetVersion,
@@ -580,6 +617,43 @@ func isAllowedUnsignedDownloadURL(rawURL string) bool {
 		strings.HasPrefix(lower, "http://localhost/")
 }
 
+// CompareSemVer compares two semantic version strings (e.g. "0.2.0", "v0.1.7-beta.1").
+// Returns -1 if a < b, 0 if a == b, +1 if a > b, and ok=false if either is not a valid semver.
+func CompareSemVer(a, b string) (int, bool) {
+	a, b = "v"+trimVersionPrefix(a), "v"+trimVersionPrefix(b)
+	if !semver.IsValid(a) || !semver.IsValid(b) {
+		return 0, false
+	}
+	return semver.Compare(a, b), true
+}
+
+func trimVersionPrefix(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s != "" && (s[0] == 'v' || s[0] == 'V') {
+		return s[1:]
+	}
+	return s
+}
+
+// trustedCommentMatchesVersion checks that trustedComment contains targetVersion as an exact token
+// (e.g. "ZeroPanel v0.1.10" matches "0.1.10" but NEVER substring-matches "0.1.1").
+func trustedCommentMatchesVersion(trustedComment, normTarget string) bool {
+	want := trimVersionPrefix(normTarget)
+	if want == "" {
+		return true
+	}
+	tokens := strings.FieldsFunc(trustedComment, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == ',' || r == ';' || r == '(' || r == ')' || r == '[' || r == ']' || r == '/' || r == ':' || r == '='
+	})
+	for _, tok := range tokens {
+		normTok := trimVersionPrefix(tok)
+		if normTok == want {
+			return true
+		}
+	}
+	return false
+}
+
 func downloadBytes(ctx context.Context, cli *http.Client, url string, maxBytes int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -606,45 +680,4 @@ func writeAuditBestEffort(dbPath, actor, action, target, result, detail string) 
 	}
 	defer db.Close()
 	_ = db.WriteAudit(context.Background(), actor, "127.0.0.1", action, target, result, detail)
-}
-
-func compareSemver(a, b string) int {
-	pa := parseSemverParts(a)
-	pb := parseSemverParts(b)
-	for i := 0; i < 3; i++ {
-		if pa[i] > pb[i] {
-			return 1
-		}
-		if pa[i] < pb[i] {
-			return -1
-		}
-	}
-	if a == b {
-		return 0
-	}
-	// Pre-release (e.g. 0.2.0-beta.1) < release (0.2.0) when numeric core matches
-	aPre := strings.Contains(a, "-")
-	bPre := strings.Contains(b, "-")
-	if !aPre && bPre {
-		return 1
-	}
-	if aPre && !bPre {
-		return -1
-	}
-	return strings.Compare(a, b)
-}
-
-func parseSemverParts(v string) [3]int {
-	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
-		v = v[:idx]
-	}
-	parts := strings.Split(v, ".")
-	var out [3]int
-	for i := 0; i < len(parts) && i < 3; i++ {
-		var n int
-		_, _ = fmt.Sscanf(parts[i], "%d", &n)
-		out[i] = n
-	}
-	return out
 }

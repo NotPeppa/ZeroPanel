@@ -96,6 +96,11 @@ func Open(dbPath string) (*Store, error) {
 	existed := false
 	if st, err := os.Stat(dbPath); err == nil && st.Size() > 0 {
 		existed = true
+	} else if os.IsNotExist(err) {
+		// Pre-create panel.db with strict 0600 permissions before SQLite opens it so WAL/SHM inherit tighter exposure bounds.
+		if f, cErr := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600); cErr == nil {
+			_ = f.Close()
+		}
 	}
 
 	dsn := fmt.Sprintf("file:%s?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=synchronous(NORMAL)", dbPath)
@@ -110,6 +115,8 @@ func Open(dbPath string) (*Store, error) {
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
 	_ = os.Chmod(dbPath, 0o600)
+	_ = os.Chmod(dbPath+"-wal", 0o600)
+	_ = os.Chmod(dbPath+"-shm", 0o600)
 
 	s := &Store{db: db, path: dbPath}
 	if err := s.migrate(existed); err != nil {

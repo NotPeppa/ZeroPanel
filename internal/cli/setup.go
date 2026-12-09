@@ -176,7 +176,7 @@ func (a *Actions) RunSetup(ctx context.Context, opts SetupOptions) (*SetupResult
 	if err := os.MkdirAll(cfg.Paths.LogDir, 0o750); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(cfg.Paths.RunDir, 0o750); err != nil {
+	if err := os.MkdirAll(cfg.Paths.RunDir, 0o751); err != nil {
 		return nil, err
 	}
 
@@ -418,7 +418,7 @@ func (a *Actions) ensureAgentBootstrap(ctx context.Context, cfgPath string, opts
 	if err := os.MkdirAll(cfg.Paths.LogDir, 0o750); err != nil {
 		return nil, 0, false, err
 	}
-	if err := os.MkdirAll(cfg.Paths.RunDir, 0o750); err != nil {
+	if err := os.MkdirAll(cfg.Paths.RunDir, 0o751); err != nil {
 		return nil, 0, false, err
 	}
 

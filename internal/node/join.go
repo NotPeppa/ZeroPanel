@@ -43,6 +43,11 @@ type EnrollResponse struct {
 
 // JoinMaster enrolls the current server into a Master node via CSR + 15m single-use token (§15.2).
 func JoinMaster(ctx context.Context, cfgPath, masterURL, token string, insecureTLS bool, plat system.Platform, httpCli *http.Client) (*EnrollResponse, error) {
+	return JoinMasterWithFingerprint(ctx, cfgPath, masterURL, token, insecureTLS, "", plat, httpCli)
+}
+
+// JoinMasterWithFingerprint enrolls the current server into a Master node, pinning Master's leaf TLS SHA-256 fingerprint when provided (or via TOFU on --insecure).
+func JoinMasterWithFingerprint(ctx context.Context, cfgPath, masterURL, token string, insecureTLS bool, certFingerprint string, plat system.Platform, httpCli *http.Client) (*EnrollResponse, error) {
 	cfgPath = config.ResolvePath(cfgPath)
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -56,6 +61,15 @@ func JoinMaster(ctx context.Context, cfgPath, masterURL, token string, insecureT
 	}
 	if !strings.HasPrefix(masterURL, "http://") && !strings.HasPrefix(masterURL, "https://") {
 		return nil, errors.New("master URL 必须包含协议与端口（如 https://1.2.3.4:9800）")
+	}
+
+	var pinnedFP string
+	if strings.TrimSpace(certFingerprint) != "" {
+		norm, err := NormalizeCertFingerprint(certFingerprint)
+		if err != nil {
+			return nil, err
+		}
+		pinnedFP = norm
 	}
 
 	host, _ := os.Hostname()
@@ -89,13 +103,19 @@ func JoinMaster(ctx context.Context, cfgPath, masterURL, token string, insecureT
 	})
 
 	if httpCli == nil {
+		tlsCfg := &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		}
+		if pinnedFP != "" {
+			tlsCfg.InsecureSkipVerify = true
+			tlsCfg.VerifyPeerCertificate = VerifyPinnedCertFingerprint(pinnedFP)
+		} else {
+			tlsCfg.InsecureSkipVerify = insecureTLS
+		}
 		httpCli = &http.Client{
 			Timeout: 20 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					MinVersion:         tls.VersionTLS12,
-					InsecureSkipVerify: insecureTLS,
-				},
+				TLSClientConfig: tlsCfg,
 			},
 		}
 	}
@@ -136,6 +156,12 @@ func JoinMaster(ctx context.Context, cfgPath, masterURL, token string, insecureT
 		return nil, errors.New("Master 返回的身份公钥无效")
 	}
 
+	// If joined with --insecure (without explicit --fingerprint), pin the observed leaf TLS cert (TOFU)
+	// so subsequent tunnel reconnects cannot be MITM'd.
+	if pinnedFP == "" && insecureTLS && resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		pinnedFP = CertDERFingerprintHex(resp.TLS.PeerCertificates[0].Raw)
+	}
+
 	if err := os.MkdirAll(cfg.TLSDir(), 0o750); err != nil {
 		return nil, err
 	}
@@ -163,7 +189,13 @@ func JoinMaster(ctx context.Context, cfgPath, masterURL, token string, insecureT
 	cfg.Node.Role = "agent"
 	cfg.Node.ID = enrollRes.NodeID
 	cfg.Node.MasterURL = persistedMasterURL
-	cfg.Node.MasterInsecureTLS = insecureTLS
+	if pinnedFP != "" {
+		cfg.Node.MasterCertFingerprint = pinnedFP
+		cfg.Node.MasterInsecureTLS = false
+	} else {
+		cfg.Node.MasterCertFingerprint = ""
+		cfg.Node.MasterInsecureTLS = insecureTLS
+	}
 	if err := cfg.Save(cfgPath); err != nil {
 		return nil, err
 	}
@@ -187,6 +219,7 @@ func LeaveMaster(cfgPath string) error {
 	cfg.Node.ID = ""
 	cfg.Node.MasterURL = ""
 	cfg.Node.MasterInsecureTLS = false
+	cfg.Node.MasterCertFingerprint = ""
 	return cfg.Save(cfgPath)
 }
 

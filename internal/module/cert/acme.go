@@ -14,7 +14,9 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	osuser "os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -267,6 +269,20 @@ func SaveCertFiles(certsBaseDir string, certID int64, certPEM, keyPEM []byte) (c
 	}
 	if err := os.Rename(keyPath+".tmp", keyPath); err != nil {
 		return "", "", err
+	}
+	// Allow unprivileged Caddy (running as group `caddy`) to read site TLS private keys
+	// while keeping keys inaccessible to site users and all other local accounts.
+	if os.Geteuid() == 0 {
+		if g, err := osuser.LookupGroup("caddy"); err == nil {
+			if gid, err := strconv.Atoi(g.Gid); err == nil && gid > 0 {
+				_ = os.Chown(certsBaseDir, 0, gid)
+				_ = os.Chmod(certsBaseDir, 0o750)
+				_ = os.Chown(dir, 0, gid)
+				_ = os.Chmod(dir, 0o750)
+				_ = os.Chown(keyPath, 0, gid)
+				_ = os.Chmod(keyPath, 0o640)
+			}
+		}
 	}
 	return certPath, keyPath, nil
 }

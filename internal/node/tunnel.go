@@ -3,8 +3,10 @@ package node
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,13 +30,27 @@ import (
 	"github.com/NotPeppa/ZeroPanel/internal/version"
 )
 
+const MasterChallengePath = "/_tunnel/challenge"
+
+type MasterChallengeResponse struct {
+	Fingerprint string `json:"fingerprint"`
+	Signature   string `json:"signature"`
+}
+
 type AuthorizeTunnelRequest struct {
-	NodeID       string `json:"node_id"`
-	CertB64      string `json:"cert_b64"`
-	Proof        string `json:"proof"`
-	RemoteAddr   string `json:"remote_addr"`
-	AgentVersion string `json:"agent_version"`
-	ProtoVersion int    `json:"proto_version"`
+	NodeID               string `json:"node_id"`
+	CertB64              string `json:"cert_b64"`
+	Proof                string `json:"proof"`
+	RemoteAddr           string `json:"remote_addr"`
+	AgentVersion         string `json:"agent_version"`
+	ProtoVersion         int    `json:"proto_version"`
+	ChallengeFingerprint string `json:"challenge_fingerprint,omitempty"`
+}
+
+type AuthorizeTunnelResponse struct {
+	Authorized      bool   `json:"authorized"`
+	MasterProof     string `json:"master_proof,omitempty"`
+	MasterCertProof string `json:"master_cert_proof,omitempty"`
 }
 
 type ExpiringCertBrief struct {
@@ -126,6 +142,41 @@ func (h *TunnelHub) Disconnect(nodeID string) {
 	}
 }
 
+// HandleMasterChallenge forwards separately scoped agent proof to Core for signing.
+func (h *TunnelHub) HandleMasterChallenge(w http.ResponseWriter, r *http.Request, fingerprint string) {
+	if r.Method != http.MethodPost || r.TLS == nil || fingerprint == "" ||
+		r.Header.Get(HeaderTunnelNodeID) == "" || r.Header.Get(HeaderTunnelCertB64) == "" ||
+		r.Header.Get(HeaderTunnelProof) == "" {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	body, _ := json.Marshal(AuthorizeTunnelRequest{
+		NodeID: r.Header.Get(HeaderTunnelNodeID), CertB64: r.Header.Get(HeaderTunnelCertB64),
+		Proof: r.Header.Get(HeaderTunnelProof), ChallengeFingerprint: fingerprint,
+	})
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://core/_internal/nodes/challenge", bytes.NewReader(body))
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	req.Header.Set(ipc.HeaderPeerRole, "gateway")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := h.coreHTTP.Do(req)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	defer resp.Body.Close()
+	var result MasterChallengeResponse
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result) != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(result)
+}
+
 // HandleIncomingWS authenticates an Agent tunnel via Core `/_internal/nodes/authorize`, upgrades to WebSocket, and starts yamux.Server.
 func (h *TunnelHub) HandleIncomingWS(w http.ResponseWriter, r *http.Request, remoteIP string) {
 	h.HandleIncomingWSWithMode(w, r, remoteIP, false)
@@ -180,7 +231,16 @@ func (h *TunnelHub) HandleIncomingWSWithMode(w http.ResponseWriter, r *http.Requ
 		http.Error(w, string(msg), resp.StatusCode)
 		return
 	}
+	var authRes AuthorizeTunnelResponse
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&authRes)
 	_ = resp.Body.Close()
+
+	if authRes.MasterProof != "" {
+		w.Header().Set(HeaderTunnelMasterProof, authRes.MasterProof)
+	}
+	if authRes.MasterCertProof != "" {
+		w.Header().Set(HeaderTunnelMasterCertProof, authRes.MasterCertProof)
+	}
 
 	wsConn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Authenticated via CA client certificate + proof-of-possession
@@ -218,6 +278,35 @@ func (h *TunnelHub) HandleIncomingWSWithMode(w http.ResponseWriter, r *http.Requ
 		Director: func(req *http.Request) {
 			req.URL.Scheme = "http"
 			req.URL.Host = "agent-tunnel"
+			// Defense-in-depth: never forward Master admin credentials to managed Agents.
+			req.Header.Del("Cookie")
+			req.Header.Del("Authorization")
+			req.Header.Del("X-CSRF-Token")
+			req.Header.Del(ipc.HeaderInternalMCPToken)
+			req.Header.Del("X-ZP-Entry")
+			req.Header.Del("X-ZP-Proto")
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			// Prevent a compromised Agent from planting cookies or serving active HTML/SVG on Master's origin.
+			resp.Header.Del("Set-Cookie")
+			resp.Header.Del("Set-Cookie2")
+			resp.Header.Set("X-Content-Type-Options", "nosniff")
+			resp.Header.Set("X-Frame-Options", "DENY")
+			if resp.StatusCode != http.StatusSwitchingProtocols {
+				ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+				isSafeAPI := strings.HasPrefix(ct, "application/json") ||
+					strings.HasPrefix(ct, "text/event-stream") ||
+					strings.HasPrefix(ct, "text/plain") ||
+					strings.HasPrefix(ct, "application/octet-stream")
+				if !isSafeAPI {
+					resp.Header.Set("Content-Security-Policy", "sandbox")
+					cd := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Disposition")))
+					if !strings.HasPrefix(cd, "attachment") {
+						resp.Header.Set("Content-Disposition", "attachment")
+					}
+				}
+			}
+			return nil
 		},
 		Transport: trans,
 		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, pErr error) {
@@ -520,53 +609,72 @@ func connectAndServeAgentOnce(
 		return fmt.Errorf("read agent.key: %w", err)
 	}
 
-	var curOffsetSec int64
-	if clockOffsetSec != nil {
-		curOffsetSec = clockOffsetSec.Load()
-	}
-	signAt := nowFn().Add(time.Duration(curOffsetSec) * time.Second)
-	hdrMap, err := BuildTunnelHandshakeHeadersAt(cfg.Node.ID, version.Short(), certPEM, keyPEM, signAt)
-	if err != nil {
-		return err
-	}
+	masterPub := LoadSavedMasterIdentityPub(cfg)
+	wsURL := toWebSocketTunnelURL(cfg.Node.MasterURL)
+	isWSS := strings.HasPrefix(strings.ToLower(wsURL), "wss://")
 
-	tlsCfg := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: cfg.Node.MasterInsecureTLS,
-		Time: func() time.Time {
-			var off int64
-			if clockOffsetSec != nil {
-				off = clockOffsetSec.Load()
-			}
-			return nowFn().Add(time.Duration(off) * time.Second)
-		},
+	nowFunc := func() time.Time {
+		var off int64
+		if clockOffsetSec != nil {
+			off = clockOffsetSec.Load()
+		}
+		return nowFn().Add(time.Duration(off) * time.Second)
 	}
-	if tlsCert, err := tls.X509KeyPair(certPEM, keyPEM); err == nil {
-		tlsCfg.Certificates = []tls.Certificate{tlsCert}
-	}
-	if !cfg.Node.MasterInsecureTLS {
-		if caPEM, err := os.ReadFile(cfg.MasterCACertPath()); err == nil {
-			pool, _ := x509.SystemCertPool()
-			if pool == nil {
-				pool = x509.NewCertPool()
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, Time: nowFunc}
+	if isWSS {
+		// Legacy master_insecure_tls never relaxes TLS verification for a tunnel.
+		if fp := strings.TrimSpace(cfg.Node.MasterCertFingerprint); fp != "" {
+			pinnedFP, err := NormalizeCertFingerprint(fp)
+			if err != nil {
+				return fmt.Errorf("invalid master_cert_fingerprint in config: %w", err)
 			}
-			pool.AppendCertsFromPEM(caPEM)
-			tlsCfg.RootCAs = pool
+			tlsCfg.InsecureSkipVerify = true
+			tlsCfg.VerifyPeerCertificate = VerifyPinnedCertFingerprint(pinnedFP)
+		} else {
+			tlsCfg.RootCAs, _ = x509.SystemCertPool()
+			if tlsCfg.RootCAs == nil {
+				tlsCfg.RootCAs = x509.NewCertPool()
+			}
+			if caPEM, err := os.ReadFile(cfg.MasterCACertPath()); err == nil {
+				tlsCfg.RootCAs.AppendCertsFromPEM(caPEM)
+			}
+		}
+
+		if len(masterPub) == ed25519.PublicKeySize {
+			fp, err := authenticateMasterCertificate(ctx, wsURL, cfg.Node.ID, certPEM, keyPEM, masterPub, nowFunc())
+			if err != nil {
+				return err
+			}
+			if fp != "" {
+				tlsCfg.InsecureSkipVerify = true
+				tlsCfg.VerifyPeerCertificate = VerifyPinnedCertFingerprint(fp)
+			}
 		}
 	}
 
-	wsURL := toWebSocketTunnelURL(cfg.Node.MasterURL)
+	hdrMap, err := BuildTunnelHandshakeHeadersAt(cfg.Node.ID, version.Short(), certPEM, keyPEM, nowFunc())
+	if err != nil {
+		return err
+	}
+	// The challenge never offers a client TLS certificate, and the tunnel only
+	// sends the HTTP proof once the pinned leaf or the host's CA chain has verified.
 	httpHdr := make(http.Header, len(hdrMap))
 	for k, v := range hdrMap {
 		httpHdr.Set(k, v)
 	}
+	if tlsCert, err := tls.X509KeyPair(certPEM, keyPEM); err == nil {
+		tlsCfg.Certificates = []tls.Certificate{tlsCert}
+	}
+	tunnelTransport := &http.Transport{TLSClientConfig: tlsCfg}
+	defer tunnelTransport.CloseIdleConnections()
 
 	dialStarted := nowFn()
 	dialCtx, cancelDial := context.WithTimeout(ctx, 15*time.Second)
 	wsConn, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPHeader: httpHdr,
 		HTTPClient: &http.Client{
-			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+			Transport:     tunnelTransport,
+			CheckRedirect: rejectTunnelRedirect,
 		},
 	})
 	cancelDial()
@@ -591,6 +699,16 @@ func connectAndServeAgentOnce(
 		}
 		return err
 	}
+
+	if resp != nil && len(masterPub) == ed25519.PublicKeySize {
+		if masterProof := strings.TrimSpace(resp.Header.Get(HeaderTunnelMasterProof)); masterProof != "" {
+			if err := VerifyMasterTunnelProof(masterPub, cfg.Node.ID, hdrMap[HeaderTunnelProof], "", masterProof); err != nil {
+				_ = wsConn.CloseNow()
+				return fmt.Errorf("rejected untrusted master tunnel handshake: %w", err)
+			}
+		}
+	}
+
 	wsConn.SetReadLimit(64 * 1024 * 1024)
 
 	sessCtx, cancelSess := context.WithCancel(ctx)
@@ -622,12 +740,73 @@ func connectAndServeAgentOnce(
 	return httpSrv.Serve(ymCli)
 }
 
+func rejectTunnelRedirect(*http.Request, []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+// authenticateMasterCertificate only sends a proof scoped to the challenge. An
+// empty fingerprint permits compatibility via the tunnel's strict TLS verifier.
+func authenticateMasterCertificate(ctx context.Context, wsURL, nodeID string, certPEM, keyPEM []byte, masterPub ed25519.PublicKey, now time.Time) (string, error) {
+	headers, err := buildAgentProofHeaders(nodeID, "", certPEM, keyPEM, now, masterChallengePurpose)
+	if err != nil {
+		return "", err
+	}
+	challengeURL := "https://" + strings.TrimSuffix(strings.TrimPrefix(wsURL, "wss://"), "/_tunnel/ws") + MasterChallengePath
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, challengeURL, nil)
+	if err != nil {
+		return "", err
+	}
+	for key, value := range headers {
+		req.Header.Set(key, value)
+	}
+	// The Ed25519 response binds this unauthenticated TLS leaf to the enrolled
+	// master. The subsequent tunnel handshake independently verifies that leaf.
+	transport := &http.Transport{TLSClientConfig: &tls.Config{
+		MinVersion: tls.VersionTLS12, InsecureSkipVerify: true,
+	}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 10 * time.Second, CheckRedirect: rejectTunnelRedirect}
+	resp, err := client.Do(req)
+	if err != nil {
+		// A failed probe supplies no pin. The tunnel must independently
+		// authenticate via its configured pin or CA before sending credentials.
+		return "", ctx.Err()
+	}
+	defer resp.Body.Close()
+	// Older gateways and proxies may deny POST or return an HTML page.
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		return "", nil
+	}
+	if resp.TLS == nil || len(resp.TLS.PeerCertificates) == 0 {
+		return "", errors.New("master certificate challenge did not use TLS")
+	}
+	var result MasterChallengeResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result); err != nil {
+		return "", fmt.Errorf("decode master certificate challenge: %w", err)
+	}
+	fingerprint, err := NormalizeCertFingerprint(result.Fingerprint)
+	if err != nil || fingerprint != result.Fingerprint {
+		return "", errors.New("invalid master certificate challenge fingerprint")
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(result.Signature)
+	if err != nil || !ed25519.Verify(masterPub, MasterChallengeMessage(nodeID, headers[HeaderTunnelProof], fingerprint), signature) {
+		return "", errors.New("invalid master certificate challenge signature")
+	}
+	if fingerprint != CertDERFingerprintHex(resp.TLS.PeerCertificates[0].Raw) {
+		// A TLS-terminating proxy may use a separate leaf. A signed leaf
+		// mismatch can only fall back to the configured strict verifier.
+		return "", nil
+	}
+	return fingerprint, nil
+}
+
 func toWebSocketTunnelURL(masterURL string) string {
 	u := strings.TrimRight(strings.TrimSpace(masterURL), "/")
-	if strings.HasPrefix(u, "https://") {
-		u = "wss://" + strings.TrimPrefix(u, "https://")
-	} else if strings.HasPrefix(u, "http://") {
-		u = "ws://" + strings.TrimPrefix(u, "http://")
+	switch {
+	case strings.HasPrefix(strings.ToLower(u), "https://"):
+		u = "wss://" + u[len("https://"):]
+	case strings.HasPrefix(strings.ToLower(u), "http://"):
+		u = "ws://" + u[len("http://"):]
 	}
 	return u + "/_tunnel/ws"
 }

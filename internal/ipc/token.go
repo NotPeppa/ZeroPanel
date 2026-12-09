@@ -39,17 +39,57 @@ var (
 )
 
 type IdentityClaims struct {
-	RequestID  string `json:"jti"`
-	NodeID     string `json:"node"`
-	UserID     int64  `json:"uid"`
-	Username   string `json:"sub"`
-	SessionID  string `json:"sid"`
-	Reverified bool   `json:"rev,omitempty"`
-	Method     string `json:"mth"`
-	Path       string `json:"pth"`
-	ClientIP   string `json:"ip"`
-	IssuedAt   int64  `json:"iat"`
-	ExpiresAt  int64  `json:"exp"`
+	RequestID  string   `json:"jti"`
+	NodeID     string   `json:"node"`
+	UserID     int64    `json:"uid"`
+	Username   string   `json:"sub"`
+	SessionID  string   `json:"sid"`
+	Scopes     []string `json:"scp,omitempty"`
+	Reverified bool     `json:"rev,omitempty"`
+	Method     string   `json:"mth"`
+	Path       string   `json:"pth"`
+	ClientIP   string   `json:"ip"`
+	IssuedAt   int64    `json:"iat"`
+	ExpiresAt  int64    `json:"exp"`
+}
+
+// IsAPIKey reports whether the identity claims originated from an API Key.
+func (c *IdentityClaims) IsAPIKey() bool {
+	return c != nil && strings.HasPrefix(c.SessionID, "apikey:")
+}
+
+// HasScope reports whether the identity claims carry the given scope (or wildcard "*").
+func (c *IdentityClaims) HasScope(target string) bool {
+	if c == nil {
+		return false
+	}
+	for _, sc := range c.Scopes {
+		if sc == "*" || sc == target {
+			return true
+		}
+	}
+	return false
+}
+
+// IsRestrictedAPIKey reports whether the caller is an API key without full "*" admin privileges.
+func (c *IdentityClaims) IsRestrictedAPIKey() bool {
+	if !c.IsAPIKey() {
+		return false
+	}
+	for _, sc := range c.Scopes {
+		if sc == "*" {
+			return false
+		}
+	}
+	return true
+}
+
+// IsReadOnlyAPIKey reports whether the caller is a read-only API key (e.g. mcp:read without mcp:ops or "*").
+func (c *IdentityClaims) IsReadOnlyAPIKey() bool {
+	if !c.IsRestrictedAPIKey() {
+		return false
+	}
+	return !c.HasScope("mcp:ops")
 }
 
 type TokenIssuer struct {
@@ -62,6 +102,11 @@ func NewTokenIssuer(priv ed25519.PrivateKey) *TokenIssuer {
 
 func (ti *TokenIssuer) PublicKey() ed25519.PublicKey {
 	return ti.priv.Public().(ed25519.PublicKey)
+}
+
+// SignMessage signs an arbitrary domain-separated message with Master's Ed25519 identity key.
+func (ti *TokenIssuer) SignMessage(msg []byte) []byte {
+	return ed25519.Sign(ti.priv, msg)
 }
 
 func (ti *TokenIssuer) Issue(claims IdentityClaims, now time.Time) (string, error) {

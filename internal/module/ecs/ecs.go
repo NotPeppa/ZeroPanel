@@ -267,6 +267,7 @@ func (m *Module) handleInstall(w http.ResponseWriter, r *http.Request) {
 		var lastErr error
 
 		for i, base := range bases {
+			expectedSHA256 = ""
 			zipURL := base + "/" + assetName
 			sumURL := base + "/checksums.txt"
 			fmt.Fprintf(logOut, ">>> [源 %d/%d] 正在获取校验清单: %s\n", i+1, len(bases), sumURL)
@@ -275,6 +276,11 @@ func (m *Module) handleInstall(w http.ResponseWriter, r *http.Request) {
 				if expectedSHA256 != "" {
 					fmt.Fprintf(logOut, "    已匹配官方 SHA-256 指纹: %s...\n", expectedSHA256[:16])
 				}
+			}
+			if expectedSHA256 == "" {
+				lastErr = fmt.Errorf("无法获取 %s 的有效 SHA-256 校验值，出于安全策略拒绝无校验安装", assetName)
+				fmt.Fprintf(logOut, "    %v，尝试备用镜像...\n", lastErr)
+				continue
 			}
 
 			fmt.Fprintf(logOut, ">>> [源 %d/%d] 正在下载预编译包: %s\n", i+1, len(bases), zipURL)
@@ -286,16 +292,14 @@ func (m *Module) handleInstall(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 
-			if expectedSHA256 != "" {
-				sum := sha256.Sum256(data)
-				actual := hex.EncodeToString(sum[:])
-				if !strings.EqualFold(actual, expectedSHA256) {
-					lastErr = fmt.Errorf("SHA-256 校验不匹配: 期望 %s, 实际 %s", expectedSHA256, actual)
-					fmt.Fprintf(logOut, "    %v\n", lastErr)
-					continue
-				}
-				fmt.Fprintf(logOut, "    ✓ SHA-256 完整性校验通过\n")
+			sum := sha256.Sum256(data)
+			actual := hex.EncodeToString(sum[:])
+			if !strings.EqualFold(actual, expectedSHA256) {
+				lastErr = fmt.Errorf("SHA-256 校验不匹配: 期望 %s, 实际 %s", expectedSHA256, actual)
+				fmt.Fprintf(logOut, "    %v\n", lastErr)
+				continue
 			}
+			fmt.Fprintf(logOut, "    ✓ SHA-256 完整性校验通过\n")
 			zipBytes = data
 			break
 		}

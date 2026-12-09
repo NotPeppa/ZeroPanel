@@ -145,4 +145,24 @@ func TestBuildAppServiceSpecAndSystemdOpenRCRendering(t *testing.T) {
 			t.Fatalf("case #%d expected security validation error, got nil (%+v)", i, tc)
 		}
 	}
+
+	// 4. Reject command substitution in env and root/uid-0/missing-User raw service units
+	if _, err := FormatValidatedEnv("API_KEY=$(id)", nil); err == nil {
+		t.Fatal("expected FormatValidatedEnv to block $() command substitution")
+	}
+	if _, err := FormatValidatedEnv("API_KEY=`whoami`", nil); err == nil {
+		t.Fatal("expected FormatValidatedEnv to block backtick command substitution")
+	}
+	for _, badUnit := range []string{
+		"[Service]\nUser=0\nExecStart=/bin/true\n",
+		"[Service]\nExecStart=/bin/true\n",
+		"command_user=\"0:0\"\n",
+	} {
+		if err := ValidateRawServiceUnit(badUnit); err == nil {
+			t.Fatalf("expected ValidateRawServiceUnit to reject %q", badUnit)
+		}
+	}
+	if err := ValidateRawServiceUnit("[Service]\nUser=zp_app\nExecStart=/bin/true\n"); err != nil {
+		t.Fatalf("expected valid non-root unit accepted, got %v", err)
+	}
 }

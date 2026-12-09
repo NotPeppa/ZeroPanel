@@ -15,14 +15,17 @@ import (
 	"net/url"
 	"os"
 	osexec "os/exec"
+	osuser "os/user"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/NotPeppa/ZeroPanel/internal/store"
 	"github.com/NotPeppa/ZeroPanel/internal/system"
 	sysExec "github.com/NotPeppa/ZeroPanel/internal/system/exec"
+	"github.com/NotPeppa/ZeroPanel/internal/system/svc"
 	"github.com/NotPeppa/ZeroPanel/internal/webserver"
 )
 
@@ -35,6 +38,7 @@ type Engine struct {
 	runner     *sysExec.Runner
 	configFile string // /etc/caddy/zeropanel.json in production, or <data_dir>/webserver/caddy/zeropanel.json in dev
 	adminSock  string // /run/caddy/admin.sock
+	dataDir    string
 	runDir     string
 }
 
@@ -45,6 +49,9 @@ func New(plat system.Platform, runner *sysExec.Runner, dataDir, runDir string) *
 		cfgFile = filepath.Join(dataDir, "webserver", "caddy", "zeropanel.json")
 		adminSock = filepath.Join(runDir, "caddy-admin.sock")
 	}
+	if dataDir == "" {
+		dataDir = "/var/lib/zeropanel"
+	}
 	if runDir == "" {
 		runDir = "/run/zeropanel"
 	}
@@ -53,6 +60,7 @@ func New(plat system.Platform, runner *sysExec.Runner, dataDir, runDir string) *
 		runner:     runner,
 		configFile: cfgFile,
 		adminSock:  adminSock,
+		dataDir:    dataDir,
 		runDir:     runDir,
 	}
 }
@@ -222,46 +230,299 @@ func (e *Engine) InstallVersionWithClient(ctx context.Context, version string, h
 		if e.plat.MAC().Enforcing() {
 			_ = e.plat.MAC().SetBoolean("httpd_can_network_connect", true)
 		}
-		e.ensureManagedServiceOverride()
-		_ = e.plat.Service().Enable("caddy")
-		_ = e.plat.Service().Start("caddy")
+		changed, err := e.ensureManagedServiceOverride(ctx)
+		if err != nil {
+			return err
+		}
+		service := e.plat.Service()
+		_ = service.Enable("caddy")
+		if state, _ := service.Status("caddy"); state.Running && (changed || ver != "distro") {
+			return service.Restart("caddy")
+		}
+		_ = service.Start("caddy")
 	}
 	return nil
 }
 
-// ensureManagedServiceOverride ensures both distro-packaged and official-binary Caddy units
-// create /run/caddy across reboots and load ZeroPanel's /etc/caddy/zeropanel.json config.
-func (e *Engine) ensureManagedServiceOverride() {
+func (e *Engine) EnsureServiceAccount() error {
+	_, _, err := e.resolveCaddyUser()
+	return err
+}
+
+func (e *Engine) resolveCaddyUser() (uid, gid int, err error) {
 	if os.Geteuid() != 0 {
+		return -1, -1, nil
+	}
+	u, err := e.plat.Users().EnsureSystemUser("caddy")
+	if err != nil {
+		return -1, -1, fmt.Errorf("无法创建 Caddy 服务账户: %w", err)
+	}
+	group, err := osuser.LookupGroup("caddy")
+	if err != nil {
+		return -1, -1, fmt.Errorf("无法找到 Caddy 服务组: %w", err)
+	}
+	if u == nil || u.UID <= 0 || u.GID <= 0 || group.Gid != fmt.Sprint(u.GID) {
+		return -1, -1, fmt.Errorf("Caddy 服务必须使用专用的非 root caddy 账户和组")
+	}
+	return u.UID, u.GID, nil
+}
+
+// syncCaddyRuntimePermissions ensures non-root Caddy can read its config, existing TLS private keys,
+// ACME webroot, writable state dir (/var/lib/caddy), and traverse runDir for PHP-FPM sockets.
+func (e *Engine) syncCaddyRuntimePermissions(caddyUID, caddyGID int) {
+	if os.Geteuid() != 0 || caddyGID <= 0 {
 		return
 	}
-	_ = os.MkdirAll(filepath.Dir(e.configFile), 0o755)
-	_ = os.MkdirAll(filepath.Dir(e.adminSock), 0o755)
-	if _, err := os.Stat(e.configFile); os.IsNotExist(err) {
-		initJSON := fmt.Sprintf("{\"admin\":{\"listen\":\"unix/%s\"}}\n", e.adminSock)
-		_ = os.WriteFile(e.configFile, []byte(initJSON), 0o640)
+	_ = os.Chown(filepath.Dir(e.configFile), 0, caddyGID)
+	_ = os.Chmod(filepath.Dir(e.configFile), 0o750)
+	if _, err := os.Stat(e.configFile); err == nil {
+		_ = os.Chown(e.configFile, 0, caddyGID)
+		_ = os.Chmod(e.configFile, 0o640)
+	}
+	if caddyUID > 0 {
+		_ = os.Chown(filepath.Dir(e.adminSock), caddyUID, caddyGID)
+		_ = os.Chmod(filepath.Dir(e.adminSock), 0o750)
+		// Caddy creates its XDG subdirectories inside this writable state directory.
+		const stateDir = "/var/lib/caddy"
+		if os.MkdirAll(stateDir, 0o750) == nil {
+			_ = os.Chown(stateDir, caddyUID, caddyGID)
+			_ = os.Chmod(stateDir, 0o750)
+		}
+	}
+	// Migrate pre-existing site TLS cert private keys under <dataDir>/certs from root:root 0600 -> root:caddy 0640
+	if e.dataDir != "" {
+		certsDir := filepath.Join(e.dataDir, "certs")
+		if st, err := os.Stat(certsDir); err == nil && st.IsDir() {
+			_ = os.Chown(certsDir, 0, caddyGID)
+			_ = os.Chmod(certsDir, 0o750)
+			if entries, err := os.ReadDir(certsDir); err == nil {
+				for _, ent := range entries {
+					if !ent.IsDir() {
+						continue
+					}
+					sub := filepath.Join(certsDir, ent.Name())
+					_ = os.Chown(sub, 0, caddyGID)
+					_ = os.Chmod(sub, 0o750)
+					keyPath := filepath.Join(sub, "privkey.pem")
+					if kst, kErr := os.Lstat(keyPath); kErr == nil && kst.Mode().IsRegular() {
+						_ = os.Chown(keyPath, 0, caddyGID)
+						_ = os.Chmod(keyPath, 0o640)
+					}
+				}
+			}
+		}
+		acmeDir := filepath.Join(e.dataDir, "acme-webroot")
+		if st, err := os.Stat(acmeDir); err == nil && st.IsDir() {
+			_ = os.Chmod(acmeDir, 0o755)
+		}
+	}
+	// Allow caddy to traverse /run/zeropanel (0751, non-listable) to reach /run/zeropanel/php/site-*.sock
+	if e.runDir != "" {
+		if st, err := os.Stat(e.runDir); err == nil && st.IsDir() {
+			_ = os.Chmod(e.runDir, 0o751)
+		}
+	}
+}
+
+// MigrateService reconciles the unit of an already active Caddy installation.
+func (e *Engine) MigrateService(ctx context.Context) error {
+	changed, err := e.ensureManagedServiceOverride(ctx)
+	if err != nil || !changed {
+		return err
+	}
+	if status, _ := e.plat.Service().Status("caddy"); status.Running {
+		return e.plat.Service().Restart("caddy")
+	}
+	return nil
+}
+
+func (e *Engine) ensureManagedServiceOverride(ctx context.Context) (bool, error) {
+	if os.Geteuid() != 0 {
+		return false, nil
 	}
 	bin, ok := lookCaddyBin()
 	if !ok {
-		return
+		return false, fmt.Errorf("找不到 Caddy 可执行文件")
 	}
-	if st, err := os.Stat("/run/systemd/system"); err == nil && st.IsDir() {
+	caddyUID, caddyGID, err := e.resolveCaddyUser()
+	if err != nil {
+		return false, err
+	}
+	for _, dir := range []string{filepath.Dir(e.configFile), filepath.Dir(e.adminSock)} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return false, err
+		}
+	}
+	if _, err := os.Stat(e.configFile); os.IsNotExist(err) {
+		initJSON := fmt.Sprintf("{\"admin\":{\"listen\":\"unix/%s\"}}\n", e.adminSock)
+		if err := os.WriteFile(e.configFile, []byte(initJSON), 0o640); err != nil {
+			return false, err
+		}
+	} else if err != nil {
+		return false, err
+	}
+	e.syncCaddyRuntimePermissions(caddyUID, caddyGID)
+
+	groups := make([]string, 0, 2)
+	for _, name := range []string{"www-data", "nginx"} {
+		group, err := osuser.LookupGroup(name)
+		if err == nil && group.Gid != "0" && group.Gid != fmt.Sprint(caddyGID) {
+			groups = append(groups, name)
+		}
+	}
+
+	switch e.plat.Service().Name() {
+	case "openrc":
+		return e.ensureOpenRCService(ctx, bin, groups)
+	case "systemd":
 		dropDir := "/etc/systemd/system/caddy.service.d"
-		if os.MkdirAll(dropDir, 0o755) == nil {
-			dropContent := fmt.Sprintf(`[Service]
+		if err := os.MkdirAll(dropDir, 0o755); err != nil {
+			return false, err
+		}
+		extraGroups := ""
+		if len(groups) != 0 {
+			extraGroups = "SupplementaryGroups=" + strings.Join(groups, " ") + "\n"
+		}
+		dropContent := fmt.Sprintf(`[Service]
 RuntimeDirectory=caddy
-User=root
-Group=root
+RuntimeDirectoryMode=0750
+StateDirectory=caddy
+StateDirectoryMode=0750
+Environment=HOME=/var/lib/caddy
+Environment=XDG_DATA_HOME=/var/lib/caddy
+Environment=XDG_CONFIG_HOME=/var/lib/caddy/config
+User=caddy
+Group=caddy
+%sAmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
 ExecStart=
 ExecStart=%s run --environ --config %s
 ExecReload=
 ExecReload=%s reload --config %s --force
-`, bin, e.configFile, bin, e.configFile)
-			_ = os.WriteFile(filepath.Join(dropDir, "zeropanel.conf"), []byte(dropContent), 0o644)
-			if e.runner != nil {
-				_, _ = e.runner.Run(context.Background(), 10*time.Second, "systemctl", "daemon-reload")
-			}
+`, extraGroups, bin, e.configFile, bin, e.configFile)
+		path := filepath.Join(dropDir, "zeropanel.conf")
+		previous, existed := readFileOptional(path)
+		if bytes.Equal(previous, []byte(dropContent)) {
+			return false, nil
 		}
+		if err := writeServiceFile(path, []byte(dropContent)); err != nil {
+			return false, err
+		}
+		_, err := e.runner.Run(ctx, 10*time.Second, "systemctl", "daemon-reload")
+		if err != nil {
+			if existed {
+				_ = writeServiceFile(path, previous)
+			} else {
+				_ = os.Remove(path)
+			}
+			return false, err
+		}
+		return true, nil
+	default:
+		return false, fmt.Errorf("当前服务管理器不支持配置 Caddy 降权运行")
+	}
+}
+
+func writeServiceFile(path string, content []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".zp-caddy-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if _, err := file.Write(content); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Chmod(0o644); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func (e *Engine) ensureOpenRCService(ctx context.Context, bin string, groups []string) (bool, error) {
+	if _, err := osexec.LookPath("setcap"); err != nil {
+		if e.plat.Info().Family != "alpine" {
+			return false, fmt.Errorf("配置 OpenRC Caddy 服务需要 setcap: %w", err)
+		}
+		if err := e.plat.Pkg().Install(ctx, []string{"libcap-setcap"}, io.Discard); err != nil {
+			return false, fmt.Errorf("安装 Caddy 端口绑定所需的 libcap-setcap: %w", err)
+		}
+	}
+
+	account, err := osuser.Lookup("caddy")
+	if err != nil {
+		return false, err
+	}
+	groupIDs, err := account.GroupIds()
+	if err != nil {
+		return false, err
+	}
+	var missing []string
+	for _, name := range groups {
+		group, err := osuser.LookupGroup(name)
+		if err != nil {
+			return false, err
+		}
+		if !slices.Contains(groupIDs, group.Gid) {
+			missing = append(missing, name)
+		}
+	}
+
+	if len(missing) > 0 {
+		if _, err := osexec.LookPath("usermod"); err == nil {
+			_, err = e.runner.Run(ctx, 10*time.Second, "usermod", "-aG", strings.Join(missing, ","), "caddy")
+			if err != nil {
+				return false, err
+			}
+		} else if e.plat.Info().Family == "alpine" {
+			for _, name := range missing {
+				if _, err := e.runner.Run(ctx, 10*time.Second, "addgroup", "caddy", name); err != nil {
+					return false, err
+				}
+			}
+		} else {
+			return false, fmt.Errorf("找不到 usermod: %w", err)
+		}
+	}
+
+	spec := e.serviceSpec(bin)
+	spec.RuntimeDirectory = filepath.Dir(e.adminSock)
+	spec.LogPath = "/var/lib/caddy/zeropanel.log"
+	spec.EnvFile = filepath.Join(filepath.Dir(e.configFile), "zeropanel.env")
+	env := []byte("HOME=/var/lib/caddy\nXDG_DATA_HOME=/var/lib/caddy\nXDG_CONFIG_HOME=/var/lib/caddy/config\n")
+	if old, _ := readFileOptional(spec.EnvFile); !bytes.Equal(old, env) {
+		if err := writeServiceFile(spec.EnvFile, env); err != nil {
+			return false, err
+		}
+	}
+	script, _ := readFileOptional("/etc/init.d/caddy")
+	scriptChanged := string(script) != svc.RenderOpenRCScript(spec)
+	// The binary may have been replaced by an upgrade, which clears file capabilities.
+	if _, err := e.runner.Run(ctx, 10*time.Second, "setcap", "cap_net_bind_service=+ep", bin); err != nil {
+		return false, err
+	}
+	if scriptChanged {
+		if err := e.plat.Service().Install(spec); err != nil {
+			return false, err
+		}
+	}
+	return scriptChanged || len(missing) > 0, nil
+}
+
+func (e *Engine) serviceSpec(bin string) system.ServiceSpec {
+	return system.ServiceSpec{
+		Name:        "caddy",
+		Description: "Caddy Web Server (Managed by ZeroPanel)",
+		User:        "caddy",
+		Group:       "caddy",
+		WorkingDir:  "/var/lib/caddy",
+		Binary:      bin,
+		Args:        []string{"run", "--config", e.configFile},
 	}
 }
 
@@ -297,6 +558,9 @@ func (e *Engine) installOfficialReleaseBinary(ctx context.Context, ver string, c
 		return err
 	}
 
+	if _, _, err := e.resolveCaddyUser(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll("/usr/local/bin", 0o755); err != nil {
 		return err
 	}
@@ -313,20 +577,12 @@ func (e *Engine) installOfficialReleaseBinary(ctx context.Context, ver string, c
 		_ = os.Symlink(destBin, "/usr/bin/caddy")
 	}
 
-	_ = os.MkdirAll(filepath.Dir(e.configFile), 0o755)
-	_ = os.MkdirAll(filepath.Dir(e.adminSock), 0o755)
-	if _, err := os.Stat(e.configFile); os.IsNotExist(err) {
-		initJSON := fmt.Sprintf("{\"admin\":{\"listen\":\"unix/%s\"}}\n", e.adminSock)
-		_ = os.WriteFile(e.configFile, []byte(initJSON), 0o640)
+	if e.plat.Service().Name() == "openrc" {
+		// The OpenRC service is registered with the runtime directory and group setup.
+		return nil
 	}
-
 	fmt.Fprintln(out, "==> 正在注册 Caddy 系统守护服务...")
-	return e.plat.Service().Install(system.ServiceSpec{
-		Name:        "caddy",
-		Description: "Caddy Web Server (Managed by ZeroPanel)",
-		Binary:      destBin,
-		Args:        []string{"run", "--config", e.configFile},
-	})
+	return e.plat.Service().Install(e.serviceSpec(destBin))
 }
 
 // VerifyAndExtractCaddyTarball verifies tarBytes against checksums.txt (SHA-512) and returns the `caddy` binary bytes.
@@ -528,9 +784,9 @@ func (e *Engine) Render(sites []store.Site, certs map[int64]store.Certificate, a
 					"handler":   "reverse_proxy",
 					"upstreams": []map[string]any{{"dial": "unix/" + sockPath}},
 					"transport": map[string]any{
-						"protocol":    "fastcgi",
-						"split_path":  []string{".php"},
-						"root":        site.RootDir,
+						"protocol":   "fastcgi",
+						"split_path": []string{".php"},
+						"root":       site.RootDir,
 					},
 				},
 				map[string]any{
@@ -648,23 +904,36 @@ func (e *Engine) Validate(b *webserver.Bundle) error {
 
 // Apply writes persistent JSON config AND posts to Caddy Admin API over Unix socket with automatic rollback (§9.2).
 func (e *Engine) Apply(b *webserver.Bundle) error {
-	if err := os.MkdirAll(filepath.Dir(e.configFile), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(e.configFile), 0o750); err != nil {
 		return err
 	}
 	prevBytes, hadPrev := readFileOptional(e.configFile)
+	caddyUID, caddyGID, err := e.resolveCaddyUser()
+	if err != nil {
+		return err
+	}
 
 	tmp := e.configFile + ".tmp"
 	if err := os.WriteFile(tmp, b.RawJSON, 0o640); err != nil {
 		return err
 	}
+	if os.Geteuid() == 0 && caddyGID > 0 {
+		_ = os.Chown(tmp, 0, caddyGID)
+		_ = os.Chmod(tmp, 0o640)
+	}
 	if err := os.Rename(tmp, e.configFile); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
+	e.syncCaddyRuntimePermissions(caddyUID, caddyGID)
 
 	rollback := func() {
 		if hadPrev {
 			_ = os.WriteFile(e.configFile, prevBytes, 0o640)
+			if os.Geteuid() == 0 && caddyGID > 0 {
+				_ = os.Chown(e.configFile, 0, caddyGID)
+				_ = os.Chmod(e.configFile, 0o640)
+			}
 			_ = e.postAdminLoad(prevBytes)
 		} else {
 			_ = os.Remove(e.configFile)
@@ -678,12 +947,9 @@ func (e *Engine) Apply(b *webserver.Bundle) error {
 
 	if os.Geteuid() == 0 {
 		if st, _ := e.Detect(); st.Installed {
-			if err := e.postAdminLoad(b.RawJSON); err != nil {
-				// Fallback to service reload if admin socket isn't listening yet
-				if rErr := e.Reload(); rErr != nil {
-					rollback()
-					return fmt.Errorf("Caddy 热加载失败，已自动回滚: %w", err)
-				}
+			if err := e.Reload(); err != nil {
+				rollback()
+				return fmt.Errorf("Caddy 加载失败，已自动回滚: %w", err)
 			}
 		}
 	}
@@ -694,16 +960,28 @@ func (e *Engine) Reload() error {
 	if os.Geteuid() != 0 {
 		return nil
 	}
-	e.ensureManagedServiceOverride()
+	changed, err := e.ensureManagedServiceOverride(context.Background())
+	if err != nil {
+		return err
+	}
+	st, _ := e.plat.Service().Status("caddy")
+	if changed && st.Running {
+		return e.plat.Service().Restart("caddy")
+	}
 	raw, err := os.ReadFile(e.configFile)
 	if err == nil {
 		if e.postAdminLoad(raw) == nil {
 			return nil
 		}
 	}
-	st, _ := e.plat.Service().Status("caddy")
 	if !st.Running {
 		return e.plat.Service().Start("caddy")
+	}
+	if e.plat.Service().Name() == "openrc" {
+		bin, _ := lookCaddyBin()
+		_, err := e.runner.Run(context.Background(), 15*time.Second, bin,
+			"reload", "--address", "unix/"+e.adminSock, "--config", e.configFile, "--force")
+		return err
 	}
 	return e.plat.Service().Reload("caddy")
 }

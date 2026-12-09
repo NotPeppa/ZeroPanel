@@ -12,7 +12,9 @@ import (
 	"os"
 	osexec "os/exec"
 	"os/signal"
+	osuser "os/user"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -180,21 +182,21 @@ func RunCore(cfgPath string) error {
 	}()
 
 	coreSrv := server.NewCoreServer(server.Options{
-		ConfigPath:        cfgPath,
-		Config:            cfg,
-		Store:             st,
-		SealBox:           sealBox,
-		Notify:            notifyEngine,
-		Auth:              authSvc,
-		Issuer:            issuer,
-		Verifier:          verifier,
-		Platform:          plat,
-		Tasks:             taskMgr,
-		Modules:           mods,
-		Logger:            logger,
-		StartedAt:         startedAt,
-		GatewayUID:        gwUID,
-		GatewayPIDFunc:    gwCtrl.PID,
+		ConfigPath:     cfgPath,
+		Config:         cfg,
+		Store:          st,
+		SealBox:        sealBox,
+		Notify:         notifyEngine,
+		Auth:           authSvc,
+		Issuer:         issuer,
+		Verifier:       verifier,
+		Platform:       plat,
+		Tasks:          taskMgr,
+		Modules:        mods,
+		Logger:         logger,
+		StartedAt:      startedAt,
+		GatewayUID:     gwUID,
+		GatewayPIDFunc: gwCtrl.PID,
 		ReloadGatewayFunc: func(nextCfg *config.Config) error {
 			if isRoot {
 				syncGatewayFilePermissions(cfgPath, nextCfg, int(gwGID))
@@ -226,7 +228,9 @@ func RunCore(cfgPath string) error {
 	}()
 	if isRoot {
 		_ = os.Chown(cfg.Paths.RunDir, 0, int(gwGID))
-		_ = os.Chmod(cfg.Paths.RunDir, 0o750)
+		// 0751 (rwxr-x--x) lets non-root nginx/caddy traverse into /run/zeropanel/php/site-*.sock
+		// without listing RunDir, while core.sock stays strictly 0660 root:zeropanel + SO_PEERCRED.
+		_ = os.Chmod(cfg.Paths.RunDir, 0o751)
 		_ = os.Chown(sockPath, 0, int(gwGID))
 	}
 	_ = os.Chmod(sockPath, 0o660)
@@ -294,6 +298,8 @@ func syncGatewayFilePermissions(cfgPath string, cfg *config.Config, gwGID int) {
 	_ = os.Chown(cfg.AgentKeyPath(), 0, gwGID)
 	_ = os.Chmod(cfg.AgentKeyPath(), 0o640)
 	_ = os.Chown(cfg.MasterCACertPath(), 0, gwGID)
+	_ = os.Chown(cfg.MasterIdentityPubPath(), 0, gwGID)
+	_ = os.Chmod(cfg.MasterIdentityPubPath(), 0o640)
 }
 
 // gatewayController supervises `_gateway` and supports zero-core-downtime listener & config hot-reload.
@@ -525,6 +531,15 @@ func ensureDirectories(cfg *config.Config) error {
 		if err := os.MkdirAll(p, 0o700); err != nil {
 			return err
 		}
+		if sub == "certs" && os.Geteuid() == 0 {
+			if g, err := osuser.LookupGroup("caddy"); err == nil {
+				if gid, err := strconv.Atoi(g.Gid); err == nil && gid > 0 {
+					_ = os.Chown(p, 0, gid)
+					_ = os.Chmod(p, 0o750)
+					continue
+				}
+			}
+		}
 		_ = os.Chmod(p, 0o700)
 	}
 	if err := os.MkdirAll(cfg.TLSDir(), 0o750); err != nil {
@@ -533,7 +548,7 @@ func ensureDirectories(cfg *config.Config) error {
 	if err := os.MkdirAll(cfg.Paths.LogDir, 0o750); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(cfg.Paths.RunDir, 0o750); err != nil {
+	if err := os.MkdirAll(cfg.Paths.RunDir, 0o751); err != nil {
 		return err
 	}
 	return nil

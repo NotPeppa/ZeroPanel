@@ -59,6 +59,7 @@ const listen = ref('0.0.0.0')
 const port = ref(9800)
 const entry = ref('')
 const safeMode = ref(false)
+const trustLoopbackProxy = ref(false)
 const tlsMode = ref('self-signed')
 const domain = ref('')
 const customCertPEM = ref('')
@@ -88,6 +89,7 @@ async function loadPanelSettings() {
     port.value = res.port
     entry.value = res.entry
     safeMode.value = res.safe_mode
+    trustLoopbackProxy.value = res.trust_loopback_proxy ?? false
     tlsMode.value = res.tls_mode
     domain.value = res.domain
     ipWhitelist.value = res.ip_whitelist || ''
@@ -157,6 +159,7 @@ async function savePanelSettings() {
         port: port.value,
         entry: entry.value.trim(),
         safe_mode: safeMode.value,
+        trust_loopback_proxy: trustLoopbackProxy.value,
         tls_mode: tlsMode.value,
         domain: domain.value.trim(),
         custom_cert_pem: customCertPEM.value.trim(),
@@ -731,9 +734,22 @@ onMounted(() => {
             </n-space>
           </n-form-item>
 
+          <n-form-item label="信任本机反向代理">
+            <n-space align="center">
+              <n-switch v-model:value="trustLoopbackProxy" />
+              <span style="font-size: 12px; opacity: 0.7">
+                仅在本机反向代理会覆盖客户端转发头时开启。面板将使用转发的客户端 IP 执行白名单和访问控制。
+              </span>
+            </n-space>
+          </n-form-item>
+
           <n-form-item label="HTTPS / TLS 模式">
             <n-select v-model:value="tlsMode" :options="tlsOptions" />
           </n-form-item>
+
+          <n-alert v-if="tlsMode === 'off'" type="warning" style="margin-bottom: 16px">
+            关闭 TLS 后，使用 ws:// 的集群隧道会以明文传输。网络中的第三方可能读取或篡改节点管理流量。
+          </n-alert>
 
           <n-form-item label="面板绑定域名">
             <n-input v-model:value="domain" placeholder="选填，用于证书 SAN 与访问地址提示" />

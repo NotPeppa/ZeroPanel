@@ -748,13 +748,17 @@ func (a *Actions) CreateJoinTokenCLI(ctx context.Context, note string) (string, 
 		return "", err
 	}
 	mURL := cfg.OriginURL("")
-	insecureFlag := ""
+	tlsFlag := ""
 	if cfg.Server.TLSMode == "self-signed" {
-		insecureFlag = " --insecure"
+		if fp, fpErr := node.CertFileSHA256Fingerprint(cfg.TLSCertPath()); fpErr == nil && fp != "" {
+			tlsFlag = " --fingerprint " + fp
+		} else {
+			tlsFlag = " --insecure"
+		}
 	}
 	scriptURL := ResolveInstallScriptURL("")
-	installJoinCmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- join %s --token %s%s", scriptURL, mURL, plainToken, insecureFlag)
-	joinCmd := fmt.Sprintf("sudo zp node join %s --token %s%s", mURL, plainToken, insecureFlag)
+	installJoinCmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- join %s --token %s%s", scriptURL, mURL, plainToken, tlsFlag)
+	joinCmd := fmt.Sprintf("sudo zp node join %s --token %s%s", mURL, plainToken, tlsFlag)
 	return fmt.Sprintf(
 		"# 方式一：全新裸机一键下载安装并直接以 Agent 接入（推荐，无需预先安装面板）：\n%s\n\n# 方式二：已安装 ZeroPanel 的服务器直接接入：\n%s",
 		installJoinCmd,
@@ -764,14 +768,15 @@ func (a *Actions) CreateJoinTokenCLI(ctx context.Context, note string) (string, 
 
 // NodeJoinOptions configures bare-metal or existing-node enrollment into a Master cluster.
 type NodeJoinOptions struct {
-	MasterURL   string
-	Token       string
-	InsecureTLS bool
-	DataDir     string
-	LogDir      string
-	RunDir      string
-	DevMode     bool
-	HTTPClient  *http.Client
+	MasterURL             string
+	Token                 string
+	InsecureTLS           bool
+	MasterCertFingerprint string
+	DataDir               string
+	LogDir                string
+	RunDir                string
+	DevMode               bool
+	HTTPClient            *http.Client
 }
 
 // NodeJoin enrolls this server as an Agent of masterURL (§15.2), auto-bootstrapping bare-metal servers if needed.
@@ -792,7 +797,7 @@ func (a *Actions) NodeJoinWithOptions(ctx context.Context, opts NodeJoinOptions)
 	}
 
 	fmt.Fprintf(a.Out, "==> [2/3] 正在向主控节点 (%s) 提交 CSR 并签发集群 mTLS 证书...\n", opts.MasterURL)
-	res, err := node.JoinMaster(ctx, cfgPath, opts.MasterURL, opts.Token, opts.InsecureTLS, a.Platform, opts.HTTPClient)
+	res, err := node.JoinMasterWithFingerprint(ctx, cfgPath, opts.MasterURL, opts.Token, opts.InsecureTLS, opts.MasterCertFingerprint, a.Platform, opts.HTTPClient)
 	if err != nil {
 		return nil, err
 	}

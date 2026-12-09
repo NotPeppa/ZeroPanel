@@ -50,15 +50,16 @@ type Platform interface {
 }
 
 type ServiceSpec struct {
-	Name        string
-	Description string
-	Binary      string
-	Args        []string
-	User        string
-	Group       string
-	WorkingDir  string
-	EnvFile     string
-	LogPath     string
+	Name             string
+	Description      string
+	Binary           string
+	Args             []string
+	User             string
+	Group            string
+	WorkingDir       string
+	RuntimeDirectory string
+	EnvFile          string
+	LogPath          string
 }
 
 type ServiceStatus struct {

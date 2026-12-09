@@ -3,6 +3,7 @@ package website
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/ipc"
@@ -38,6 +41,7 @@ type Module struct {
 	ngEngine *nginx.Engine
 	cdEngine *caddy.Engine
 	engines  map[string]webserver.WebServer
+	engineMu sync.Mutex
 }
 
 func New(plat system.Platform, cfg *config.Config, st *store.Store, tasks *task.Manager, runner *sysExec.Runner) *Module {
@@ -58,12 +62,18 @@ func New(plat system.Platform, cfg *config.Config, st *store.Store, tasks *task.
 	}
 }
 
-func (m *Module) ID() string                                { return "website" }
-func (m *Module) Name() string                              { return "网站管理" }
+func (m *Module) ID() string                                 { return "website" }
+func (m *Module) Name() string                               { return "网站管理" }
 func (m *Module) Available(p system.Platform) (bool, string) { return true, "" }
 func (m *Module) Start(ctx context.Context) error {
 	_ = os.MkdirAll(m.acmeWebroot(), 0o755)
-	return SyncAllAppServices(ctx, m.plat, m.cfg, m.store)
+	active, err := m.store.GetActiveWebServer(ctx)
+	if err == nil && active == "caddy" && os.Geteuid() == 0 {
+		if state, _ := m.cdEngine.Detect(); state.Installed {
+			err = m.cdEngine.MigrateService(ctx)
+		}
+	}
+	return errors.Join(err, SyncAllAppServices(ctx, m.plat, m.cfg, m.store))
 }
 func (m *Module) Stop(ctx context.Context) error { return nil }
 
@@ -84,6 +94,9 @@ func (m *Module) ReloadActiveEngine() error {
 }
 
 func (m *Module) ReapplyActiveConfig(ctx context.Context) error {
+	m.engineMu.Lock()
+	defer m.engineMu.Unlock()
+
 	// Reconcile per-site PHP-FPM pools across PHP versions first (§9.3)
 	if err := phpMod.SyncAllFPMPools(ctx, m.plat, m.cfg, m.store); err != nil {
 		return err
@@ -225,6 +238,9 @@ func (e *engineNotInstalledError) Error() string {
 //  4. Stops & disables previous engine (releasing 80/443), applies new bundle, enables & starts target engine.
 //  5. Automatically rolls back and restarts previous engine if target apply/start fails.
 func (m *Module) SwitchEngine(ctx context.Context, target string) ([]string, error) {
+	m.engineMu.Lock()
+	defer m.engineMu.Unlock()
+
 	target = strings.ToLower(strings.TrimSpace(target))
 	targetEng, ok := m.engines[target]
 	if !ok {
@@ -235,14 +251,14 @@ func (m *Module) SwitchEngine(ctx context.Context, target string) ([]string, err
 		return nil, &engineNotInstalledError{engineName: targetEng.Name()}
 	}
 
-	prev, _ := m.store.GetActiveWebServer(ctx)
+	prev, err := m.store.GetActiveWebServer(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if prev == "" {
 		prev = "nginx"
 	}
 
-	if err := phpMod.SyncAllFPMPools(ctx, m.plat, m.cfg, m.store); err != nil {
-		return nil, err
-	}
 	if err := SyncAllAppServices(ctx, m.plat, m.cfg, m.store); err != nil {
 		return nil, err
 	}
@@ -278,37 +294,110 @@ func (m *Module) SwitchEngine(ctx context.Context, target string) ([]string, err
 		return nil, fmt.Errorf("%s 切换前配置预检未通过（当前运行引擎未受影响）: %w", targetEng.Name(), err)
 	}
 
-	prevOtherInstalled := prev != "" && prev != target && m.detectEngineStatus(ctx, prev).Installed
-	if os.Geteuid() == 0 && prevOtherInstalled {
-		_ = m.plat.Service().Stop(prev)
-		_ = m.plat.Service().Disable(prev)
-	}
-
-	applyErr := targetEng.Apply(bundle)
-	if applyErr == nil && os.Geteuid() == 0 {
-		_ = m.plat.Service().Enable(target)
-		if st, _ := m.plat.Service().Status(target); !st.Running {
-			applyErr = m.plat.Service().Start(target)
+	if target == "caddy" && os.Geteuid() == 0 {
+		if err := m.cdEngine.EnsureServiceAccount(); err != nil {
+			return nil, err
 		}
 	}
 
-	if applyErr != nil {
-		if os.Geteuid() == 0 {
-			_ = m.plat.Service().Stop(target)
-			_ = m.plat.Service().Disable(target)
-			if prevOtherInstalled {
-				_ = m.plat.Service().Enable(prev)
-				_ = m.plat.Service().Start(prev)
+	prevOtherInstalled := prev != "" && prev != target && m.detectEngineStatus(ctx, prev).Installed
+	var prevState, targetState system.ServiceStatus
+	if os.Geteuid() == 0 {
+		if prevOtherInstalled {
+			prevState, err = m.plat.Service().Status(prev)
+			if err != nil {
+				return nil, err
 			}
 		}
-		if prev != "" {
-			_ = m.store.SetActiveWebServer(ctx, prev)
+		targetState, err = m.plat.Service().Status(target)
+		if err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("切换至 %s 失败，已自动拉起原引擎 %s 恢复服务: %w", targetEng.Name(), strings.ToUpper(prev), applyErr)
 	}
+	var prevStopped, prevDisabled, targetApplied, targetEnabled bool
 
-	if err := m.store.SetActiveWebServer(ctx, target); err != nil {
-		return nil, err
+	repairPermissions := os.Geteuid() == 0 && (target == "caddy" || prev == "caddy")
+	original := make([]map[string]security.SafeStat, len(sites))
+	apply := func() error {
+		if prevState.Running {
+			prevStopped = true
+			if err := m.plat.Service().Stop(prev); err != nil {
+				return err
+			}
+		}
+		if prevState.Enabled {
+			prevDisabled = true
+			if err := m.plat.Service().Disable(prev); err != nil {
+				return err
+			}
+		}
+		if repairPermissions {
+			for i, site := range sites {
+				if !site.Enabled {
+					continue
+				}
+				original[i] = make(map[string]security.SafeStat)
+				if _, err := inspectOrFixSitePermissions(m.plat, site, target, true, original[i]); err != nil {
+					return fmt.Errorf("修复站点 %q 的访问权限: %w", site.Name, err)
+				}
+			}
+		}
+		return phpMod.WithFPMPoolsForEngine(ctx, m.plat, m.cfg, m.store, target, func() error {
+			targetApplied = true
+			if err := targetEng.Apply(bundle); err != nil {
+				return err
+			}
+			if os.Geteuid() == 0 {
+				st, err := m.plat.Service().Status(target)
+				if err != nil {
+					return err
+				}
+				if !st.Running {
+					if err := m.plat.Service().Start(target); err != nil {
+						return err
+					}
+				}
+				if !targetState.Enabled {
+					targetEnabled = true
+					if err := m.plat.Service().Enable(target); err != nil {
+						return err
+					}
+				}
+			}
+			return m.store.SetActiveWebServer(ctx, target)
+		})
+	}
+	if err := apply(); err != nil {
+		var recoverErr error
+		if os.Geteuid() == 0 && targetApplied && !targetState.Running {
+			recoverErr = errors.Join(recoverErr, m.plat.Service().Stop(target))
+		}
+		if targetEnabled {
+			recoverErr = errors.Join(recoverErr, m.plat.Service().Disable(target))
+		}
+		for i := len(sites) - 1; i >= 0; i-- {
+			if restoreErr := restoreSitePermissions(sites[i].RootDir, original[i]); restoreErr != nil {
+				recoverErr = errors.Join(recoverErr, fmt.Errorf("恢复站点 %q 的访问权限: %w", sites[i].Name, restoreErr))
+			}
+		}
+		if prevDisabled {
+			recoverErr = errors.Join(recoverErr, m.plat.Service().Enable(prev))
+		}
+		if prevStopped {
+			recoverErr = errors.Join(recoverErr, m.plat.Service().Start(prev))
+		}
+		if recoverErr != nil {
+			err = errors.Join(err, fmt.Errorf("恢复原引擎 %s 时发生错误: %w", strings.ToUpper(prev), recoverErr))
+		}
+		return nil, fmt.Errorf("切换至 %s 失败: %w", targetEng.Name(), err)
+	}
+	if repairPermissions {
+		for _, site := range sites {
+			if site.Enabled && site.RootDir != "" {
+				uid, gid := sitePermissionOwners(site, target)
+				labelSitePermissions(m.plat, site, uid, gid)
+			}
+		}
 	}
 	return warnings, nil
 }
@@ -726,8 +815,10 @@ type domainExistsError struct {
 	domain string
 }
 
-func errDomainExists(d string) error             { return &domainExistsError{domain: d} }
-func (e *domainExistsError) Error() string       { return fmt.Sprintf("域名 %s 已被其他网站使用", e.domain) }
+func errDomainExists(d string) error { return &domainExistsError{domain: d} }
+func (e *domainExistsError) Error() string {
+	return fmt.Sprintf("域名 %s 已被其他网站使用", e.domain)
+}
 
 func (m *Module) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 	var req sitePayload
@@ -767,16 +858,18 @@ func (m *Module) handleCreateSite(w http.ResponseWriter, r *http.Request) {
 		switch req.SiteType {
 		case "php":
 			indexPHP := filepath.Join(req.RootDir, "index.php")
-			if _, err := os.Stat(indexPHP); os.IsNotExist(err) {
-				phpWelcome := fmt.Sprintf("<?php\necho '<h1>%s (PHP ' . PHP_VERSION . ') 已就绪</h1>';\n", domains[0])
-				_ = os.WriteFile(indexPHP, []byte(phpWelcome), 0o640)
+			phpWelcome := fmt.Sprintf("<?php\necho '<h1>%s (PHP ' . PHP_VERSION . ') 已就绪</h1>';\n", domains[0])
+			if wf, err := os.OpenFile(indexPHP, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o640); err == nil {
+				_, _ = wf.WriteString(phpWelcome)
+				_ = wf.Close()
 			}
 		case "static":
 			indexFile := filepath.Join(req.RootDir, "index.html")
-			if _, err := os.Stat(indexFile); os.IsNotExist(err) {
-				welcome := fmt.Sprintf(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>%s</title></head><body style="font-family:sans-serif;padding:48px;text-align:center"><h1>%s 已就绪</h1><p>Powered by ZeroPanel</p></body></html>`,
-					domains[0], domains[0])
-				_ = os.WriteFile(indexFile, []byte(welcome), 0o644)
+			welcome := fmt.Sprintf(`<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>%s</title></head><body style="font-family:sans-serif;padding:48px;text-align:center"><h1>%s 已就绪</h1><p>Powered by ZeroPanel</p></body></html>`,
+				domains[0], domains[0])
+			if wf, err := os.OpenFile(indexFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o640); err == nil {
+				_, _ = wf.WriteString(welcome)
+				_ = wf.Close()
 			}
 		case "python":
 			writePythonStarterIfEmpty(req.RootDir, req.AppRuntime, req.AppEntry, domains[0])
@@ -1050,7 +1143,7 @@ func (m *Module) handleUpdateSiteConfig(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var req struct {
-		WebMode        string `json:"web_mode"`     // "template" | "override"
+		WebMode        string `json:"web_mode"` // "template" | "override"
 		CustomConfig   string `json:"custom_config"`
 		RawWebConfig   string `json:"raw_web_config"`
 		ServiceMode    string `json:"service_mode"` // "template" | "override"
@@ -1172,6 +1265,8 @@ func (m *Module) handlePermissionsPreview(w http.ResponseWriter, r *http.Request
 }
 
 func (m *Module) handlePermissionsFix(w http.ResponseWriter, r *http.Request) {
+	m.engineMu.Lock()
+	defer m.engineMu.Unlock()
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "INVALID_ID", "无效网站 ID")
@@ -1263,8 +1358,13 @@ func (m *Module) handleInstallRuntime(w http.ResponseWriter, r *http.Request) {
 
 	if mode == "tarball" {
 		uParsed, err := url.Parse(strings.TrimSpace(req.URL))
-		if err != nil || (uParsed.Scheme != "https" && uParsed.Scheme != "http") || uParsed.Host == "" {
-			writeErr(w, http.StatusBadRequest, "INVALID_URL", "请填写有效的 .tar.gz 下载 URL")
+		host := ""
+		if uParsed != nil {
+			host = strings.ToLower(uParsed.Hostname())
+		}
+		isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
+		if err != nil || uParsed.Host == "" || (uParsed.Scheme != "https" && !(uParsed.Scheme == "http" && isLoopback)) {
+			writeErr(w, http.StatusBadRequest, "INVALID_URL", "请填写有效的 HTTPS .tar.gz 下载 URL（仅本机回环地址允许 HTTP）")
 			return
 		}
 	} else if mode == "pkg" && len(req.Packages) == 0 {

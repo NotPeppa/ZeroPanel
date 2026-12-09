@@ -60,7 +60,7 @@ func (m *Module) Register(mux *http.ServeMux) {
 // handlePrepare verifies 10m step-up secondary verification before opening a WebSocket terminal (§5.2 Rule 5).
 func (m *Module) handlePrepare(w http.ResponseWriter, r *http.Request) {
 	claims, ok := ipc.ClaimsFromContext(r.Context())
-	if !ok || (!claims.Reverified && !m.auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, time.Now())) {
+	if !ok || claims.IsRestrictedAPIKey() || (!claims.Reverified && !m.auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, time.Now())) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.WriteHeader(http.StatusForbidden)
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -89,7 +89,7 @@ type clientMsg struct {
 
 func (m *Module) handleWSTerminal(w http.ResponseWriter, r *http.Request) {
 	claims, ok := ipc.ClaimsFromContext(r.Context())
-	if !ok || (!claims.Reverified && !m.auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, time.Now())) {
+	if !ok || claims.IsRestrictedAPIKey() || (!claims.Reverified && !m.auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, time.Now())) {
 		http.Error(w, "REVERIFY_REQUIRED", http.StatusForbidden)
 		return
 	}

@@ -421,7 +421,8 @@ func run(args []string) error {
 			}
 			fs := flag.NewFlagSet("node join", flag.ContinueOnError)
 			tok := fs.String("token", "", "15-minute single-use join token")
-			insec := fs.Bool("insecure", false, "Allow self-signed TLS on initial bootstrap")
+			insec := fs.Bool("insecure", false, "Allow self-signed TLS on initial bootstrap (pins cert via TOFU)")
+			fp := fs.String("fingerprint", "", "Pin Master TLS certificate SHA-256 hex fingerprint (recommended for self-signed TLS)")
 			dataDir := fs.String("data-dir", "", "Override data directory (/var/lib/zeropanel)")
 			logDir := fs.String("log-dir", "", "Override log directory (/var/log/zeropanel)")
 			runDir := fs.String("run-dir", "", "Override runtime socket directory (/run/zeropanel)")
@@ -433,19 +434,20 @@ func run(args []string) error {
 				masterURL = fs.Arg(0)
 			}
 			if masterURL == "" {
-				return fmt.Errorf("usage: zp node join <master-url> --token <token> [--insecure]")
+				return fmt.Errorf("usage: zp node join <master-url> --token <token> [--fingerprint <sha256> | --insecure]")
 			}
 			if *tok == "" {
 				return fmt.Errorf("missing required --token")
 			}
 			if _, err := actions.NodeJoinWithOptions(ctx, cli.NodeJoinOptions{
-				MasterURL:   masterURL,
-				Token:       *tok,
-				InsecureTLS: *insec,
-				DataDir:     *dataDir,
-				LogDir:      *logDir,
-				RunDir:      *runDir,
-				DevMode:     *dev,
+				MasterURL:             masterURL,
+				Token:                 *tok,
+				InsecureTLS:           *insec,
+				MasterCertFingerprint: *fp,
+				DataDir:               *dataDir,
+				LogDir:                *logDir,
+				RunDir:                *runDir,
+				DevMode:               *dev,
 			}); err != nil {
 				return err
 			}

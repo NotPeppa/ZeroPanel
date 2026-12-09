@@ -18,6 +18,7 @@ import (
 	"github.com/NotPeppa/ZeroPanel/internal/auth"
 	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/ipc"
+	"github.com/NotPeppa/ZeroPanel/internal/mcp"
 	"github.com/NotPeppa/ZeroPanel/internal/module"
 	"github.com/NotPeppa/ZeroPanel/internal/node"
 	"github.com/NotPeppa/ZeroPanel/internal/notify"
@@ -33,19 +34,19 @@ func ClaimsFromContext(ctx context.Context) (*ipc.IdentityClaims, bool) {
 }
 
 type Options struct {
-	ConfigPath        string
-	Config            *config.Config
-	Store             *store.Store
-	SealBox           *security.SealBox
-	Notify            *notify.Engine
-	Auth              *auth.Service
-	Issuer            *ipc.TokenIssuer
-	Verifier          *ipc.TokenVerifier
-	Platform          system.Platform
-	Tasks             *task.Manager
-	Modules           []module.Module
-	Logger            *slog.Logger
-	StartedAt         time.Time
+	ConfigPath         string
+	Config             *config.Config
+	Store              *store.Store
+	SealBox            *security.SealBox
+	Notify             *notify.Engine
+	Auth               *auth.Service
+	Issuer             *ipc.TokenIssuer
+	Verifier           *ipc.TokenVerifier
+	Platform           system.Platform
+	Tasks              *task.Manager
+	Modules            []module.Module
+	Logger             *slog.Logger
+	StartedAt          time.Time
 	GatewayUID         uint32
 	GatewayPIDFunc     func() int
 	ReloadGatewayFunc  func(newCfg *config.Config) error
@@ -208,6 +209,7 @@ func (s *CoreServer) registerRoutes() {
 	// Gateway auth subrequest & internal tunnel verification endpoints (§5.2 & §15.2)
 	s.mux.HandleFunc("POST /_auth/check", s.handleAuthCheck)
 	s.mux.HandleFunc("POST /_internal/nodes/authorize", s.handleInternalAuthorizeNode)
+	s.mux.HandleFunc("POST /_internal/nodes/challenge", s.handleInternalMasterChallenge)
 	s.mux.HandleFunc("POST /_internal/nodes/heartbeat", s.handleInternalHeartbeatNode)
 	s.mux.HandleFunc("GET /_internal/agent/telemetry", s.handleInternalAgentTelemetry)
 
@@ -258,6 +260,11 @@ func (s *CoreServer) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/tasks", s.requireIdentityToken(s.handleListTasks))
 	s.mux.HandleFunc("GET /api/v1/tasks/{id}", s.requireIdentityToken(s.handleGetTask))
 	s.mux.HandleFunc("GET /api/v1/audit", s.requireIdentityToken(s.handleAuditList))
+
+	// Web Terminal shared command snippets
+	s.mux.HandleFunc("GET /api/v1/terminal/snippets", s.requireIdentityToken(s.handleGetTerminalSnippets))
+	s.mux.HandleFunc("PUT /api/v1/terminal/snippets", s.requireIdentityToken(s.handleSaveTerminalSnippets))
+	s.mux.HandleFunc("POST /api/v1/terminal/snippets/reset", s.requireIdentityToken(s.handleResetTerminalSnippets))
 
 	// Notification Channels, Alert Policy & In-App Notification Inbox
 	s.mux.HandleFunc("GET /api/v1/notify/channels", s.requireIdentityToken(s.handleListNotifyChannels))
@@ -362,6 +369,7 @@ func (s *CoreServer) handleCLIPasswd(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
 		return
 	}
+	_, _ = s.opts.Store.DeleteOtherSessions(r.Context(), u.ID, "")
 	_ = s.opts.Store.WriteAudit(r.Context(), "root(cli)", "127.0.0.1", "user.reset_password", u.Username, "success", "")
 	WriteJSON(w, http.StatusOK, map[string]any{"username": u.Username, "updated": true})
 }
@@ -402,6 +410,7 @@ func (s *CoreServer) handleCLI2FAOff(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
 		return
 	}
+	_, _ = s.opts.Store.DeleteOtherSessions(r.Context(), u.ID, "")
 	_ = s.opts.Store.WriteAudit(r.Context(), "root(cli)", "127.0.0.1", "user.disable_2fa", u.Username, "success", "")
 	WriteJSON(w, http.StatusOK, map[string]any{"disabled": true})
 }
@@ -416,12 +425,14 @@ func (s *CoreServer) handleCLIWhitelistClear(w http.ResponseWriter, r *http.Requ
 }
 
 type AuthCheckRequest struct {
-	RequestID string `json:"request_id"`
-	NodeID    string `json:"node_id"`
-	Method    string `json:"method"`
-	Path      string `json:"path"`
-	ClientIP  string `json:"client_ip"`
-	CSRFToken string `json:"csrf_token"`
+	RequestID       string `json:"request_id"`
+	NodeID          string `json:"node_id"`
+	Method          string `json:"method"`
+	Path            string `json:"path"`
+	ClientIP        string `json:"client_ip"`
+	CSRFToken       string `json:"csrf_token"`
+	IsWebSocket     bool   `json:"is_ws,omitempty"`
+	HasProxyHeaders bool   `json:"has_proxy_hdrs,omitempty"`
 }
 
 type AuthCheckResponse struct {
@@ -429,14 +440,16 @@ type AuthCheckResponse struct {
 	Username string `json:"username"`
 }
 
-func (s *CoreServer) checkIPAllowed(ctx context.Context, clientIP string) bool {
+func (s *CoreServer) checkIPAllowed(ctx context.Context, clientIP string, hasProxyHeaders bool) bool {
 	raw, err := s.opts.Store.GetSetting(ctx, "ip_whitelist")
 	if err != nil || strings.TrimSpace(raw) == "" {
 		return true
 	}
 	ip := net.ParseIP(clientIP)
 	cfgSnap := s.settings.CurrentConfig()
-	if ip != nil && ip.IsLoopback() && cfgSnap.Node.SafeMode {
+	// SafeMode loopback bypass only applies to direct local/SSH-tunnel traffic,
+	// never to proxied requests arriving via loopback when trust_loopback_proxy is disabled.
+	if ip != nil && ip.IsLoopback() && cfgSnap.Node.SafeMode && !hasProxyHeaders {
 		return true
 	}
 	for _, token := range strings.FieldsFunc(raw, func(r rune) bool {
@@ -482,6 +495,8 @@ func (s *CoreServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 			WriteError(w, http.StatusUnauthorized, "INVALID_INTERNAL_MCP_TOKEN", "无效或已过期的内部 MCP 转发令牌", nil)
 			return
 		}
+		var relayScopes []string
+		relayReverified := claims.Reverified
 		if strings.HasPrefix(claims.SessionID, "apikey:") {
 			idStr := strings.TrimPrefix(claims.SessionID, "apikey:")
 			keyID, parseErr := strconv.ParseInt(idStr, 10, 64)
@@ -494,10 +509,12 @@ func (s *CoreServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 				WriteError(w, http.StatusUnauthorized, "INVALID_API_KEY", "无效或已过期的 API Key", nil)
 				return
 			}
-			if scopeErr := checkAPIKeyScopeForRequest(apiKey.Scopes, req.Method, req.Path); scopeErr != nil {
+			if scopeErr := checkAPIKeyScopeForRequestWithOpts(apiKey.Scopes, req.Method, req.Path, req.IsWebSocket, true); scopeErr != nil {
 				WriteError(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", scopeErr.Error(), nil)
 				return
 			}
+			relayScopes = mcp.ParseScopes(apiKey.Scopes)
+			relayReverified = mcp.ScopesAllowFullAdminTakeover(relayScopes)
 		}
 		tok, err := s.opts.Issuer.Issue(ipc.IdentityClaims{
 			RequestID:  req.RequestID,
@@ -505,7 +522,8 @@ func (s *CoreServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 			UserID:     claims.UserID,
 			Username:   claims.Username,
 			SessionID:  claims.SessionID,
-			Reverified: claims.Reverified,
+			Scopes:     relayScopes,
+			Reverified: relayReverified,
 			Method:     req.Method,
 			Path:       req.Path,
 			ClientIP:   claims.ClientIP,
@@ -518,7 +536,7 @@ func (s *CoreServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.checkIPAllowed(r.Context(), req.ClientIP) {
+	if !s.checkIPAllowed(r.Context(), req.ClientIP, req.HasProxyHeaders) {
 		WriteError(w, http.StatusForbidden, "IP_NOT_ALLOWED", "当前 IP 不在面板白名单内", nil)
 		return
 	}
@@ -531,17 +549,19 @@ func (s *CoreServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 			WriteError(w, http.StatusUnauthorized, "INVALID_API_KEY", "无效或已过期的 API Key", nil)
 			return
 		}
-		if scopeErr := checkAPIKeyScopeForRequest(apiKey.Scopes, req.Method, req.Path); scopeErr != nil {
+		if scopeErr := checkAPIKeyScopeForRequestWithOpts(apiKey.Scopes, req.Method, req.Path, req.IsWebSocket, false); scopeErr != nil {
 			WriteError(w, http.StatusForbidden, "INSUFFICIENT_SCOPE", scopeErr.Error(), nil)
 			return
 		}
+		keyScopes := mcp.ParseScopes(apiKey.Scopes)
 		tok, err := s.opts.Issuer.Issue(ipc.IdentityClaims{
 			RequestID:  req.RequestID,
 			NodeID:     req.NodeID,
 			UserID:     apiKey.UserID,
 			Username:   username,
 			SessionID:  fmt.Sprintf("apikey:%d", apiKey.ID),
-			Reverified: true,
+			Scopes:     keyScopes,
+			Reverified: mcp.ScopesAllowFullAdminTakeover(keyScopes),
 			Method:     req.Method,
 			Path:       req.Path,
 			ClientIP:   req.ClientIP,
@@ -593,7 +613,8 @@ func (s *CoreServer) handleAuthCheck(w http.ResponseWriter, r *http.Request) {
 
 func (s *CoreServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 	clientIP := clientIPFromHeader(r)
-	if !s.checkIPAllowed(r.Context(), clientIP) {
+	hasProxyHdrs := r.Header.Get("X-ZP-Has-Proxy-Headers") == "1"
+	if !s.checkIPAllowed(r.Context(), clientIP, hasProxyHdrs) {
 		WriteError(w, http.StatusForbidden, "IP_NOT_ALLOWED", "当前 IP 不在面板白名单内", nil)
 		return
 	}
@@ -717,13 +738,13 @@ func (s *CoreServer) handleMe(w http.ResponseWriter, r *http.Request) {
 			"username":     claims.Username,
 			"totp_enabled": totpEnabled,
 		},
-		"csrf_token":  csrf,
-		"reverified":  s.opts.Auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, now),
-		"node_role":   cfgSnap.Node.Role,
-		"version":     version.Short(),
-		"panel_name":  s.currentPanelName(r.Context()),
-		"panel_logo":  s.currentPanelLogo(r.Context()),
-		"pending":     s.settings.Status(now),
+		"csrf_token": csrf,
+		"reverified": s.opts.Auth.IsSessionRecentlyReverified(r.Context(), claims.SessionID, now),
+		"node_role":  cfgSnap.Node.Role,
+		"version":    version.Short(),
+		"panel_name": s.currentPanelName(r.Context()),
+		"panel_logo": s.currentPanelLogo(r.Context()),
+		"pending":    s.settings.Status(now),
 	})
 }
 
@@ -738,6 +759,14 @@ func (s *CoreServer) handleReverify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.opts.Auth.ReverifySession(r.Context(), claims.SessionID, req.Password, req.TOTPCode, claims.ClientIP, time.Now()); err != nil {
+		if errors.Is(err, auth.ErrRateLimited) {
+			WriteError(w, http.StatusTooManyRequests, "RATE_LIMITED", err.Error(), nil)
+			return
+		}
+		if errors.Is(err, auth.ErrUnauthorized) {
+			WriteError(w, http.StatusUnauthorized, "UNAUTHORIZED", "会话已失效，请重新登录", nil)
+			return
+		}
 		WriteError(w, http.StatusForbidden, "REVERIFY_FAILED", err.Error(), nil)
 		return
 	}
@@ -809,6 +838,7 @@ func (s *CoreServer) handleChangePassword(w http.ResponseWriter, r *http.Request
 		WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
 		return
 	}
+	_, _ = s.opts.Store.DeleteOtherSessions(r.Context(), u.ID, claims.SessionID)
 	_ = s.opts.Store.WriteAudit(r.Context(), claims.Username, claims.ClientIP, "user.change_password", u.Username, "success", "")
 	WriteJSON(w, http.StatusOK, map[string]any{"updated": true})
 }
@@ -875,6 +905,7 @@ func (s *CoreServer) handle2FADisable(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusInternalServerError, "DB_ERROR", err.Error(), nil)
 		return
 	}
+	_, _ = s.opts.Store.DeleteOtherSessions(r.Context(), claims.UserID, claims.SessionID)
 	WriteJSON(w, http.StatusOK, map[string]any{"enabled": false})
 }
 
@@ -1060,19 +1091,20 @@ func (s *CoreServer) handleGetPanelSettings(w http.ResponseWriter, r *http.Reque
 		repoPolicy = "all"
 	}
 	WriteJSON(w, http.StatusOK, map[string]any{
-		"panel_name":      s.currentPanelName(ctx),
-		"panel_logo":      s.currentPanelLogo(ctx),
-		"listen":          cfgSnap.Server.Listen,
-		"port":            cfgSnap.Server.Port,
-		"entry":           cfgSnap.Server.Entry,
-		"safe_mode":       cfgSnap.Node.SafeMode,
-		"tls_mode":        cfgSnap.Server.TLSMode,
-		"domain":          cfgSnap.Server.Domain,
-		"ip_whitelist":    wl,
-		"session_bind_ip": bindIPStr == "true",
-		"repo_policy":     repoPolicy,
-		"access_url":      cfgSnap.AccessURL(""),
-		"pending":         s.settings.Status(time.Now()),
+		"panel_name":           s.currentPanelName(ctx),
+		"panel_logo":           s.currentPanelLogo(ctx),
+		"listen":               cfgSnap.Server.Listen,
+		"port":                 cfgSnap.Server.Port,
+		"entry":                cfgSnap.Server.Entry,
+		"safe_mode":            cfgSnap.Node.SafeMode,
+		"tls_mode":             cfgSnap.Server.TLSMode,
+		"domain":               cfgSnap.Server.Domain,
+		"ip_whitelist":         wl,
+		"session_bind_ip":      bindIPStr == "true",
+		"trust_loopback_proxy": cfgSnap.Server.TrustLoopbackProxy,
+		"repo_policy":          repoPolicy,
+		"access_url":           cfgSnap.AccessURL(""),
+		"pending":              s.settings.Status(time.Now()),
 	})
 }
 

@@ -973,7 +973,7 @@ func extractIdentityFromClaims(claims map[string]any) OIDCVerifiedIdentity {
 	prefUser, _ := claims["preferred_username"].(string)
 	name, _ := claims["name"].(string)
 
-	emailVerified := true // Default true if provider omits email_verified; explicit false is honored
+	emailVerified := false // Fail-closed: require explicit email_verified=true from IdP before trusting email allowlists
 	if ev, exists := claims["email_verified"]; exists {
 		switch b := ev.(type) {
 		case bool:
@@ -998,6 +998,8 @@ func mergeUserInfo(id *OIDCVerifiedIdentity, ui map[string]any) {
 	if id.Email == "" && uiExt.Email != "" {
 		id.Email = uiExt.Email
 		id.EmailVerified = uiExt.EmailVerified
+	} else if id.Email != "" && !id.EmailVerified && uiExt.EmailVerified && strings.EqualFold(id.Email, uiExt.Email) {
+		id.EmailVerified = true
 	}
 	if id.PreferredUsername == "" && uiExt.PreferredUsername != "" {
 		id.PreferredUsername = uiExt.PreferredUsername

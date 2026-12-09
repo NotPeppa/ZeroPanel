@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -43,6 +45,23 @@ func ValidateHost(host string) error {
 
 func escapeSQLSingleQuote(s string) string {
 	return strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `'`, `''`)
+}
+
+// escapePostgresLiteral escapes a string for a standard_conforming_strings=on PostgreSQL single-quoted literal.
+// Backslashes are literal in standard PostgreSQL and must NOT be doubled.
+func escapePostgresLiteral(s string) (string, error) {
+	if strings.ContainsRune(s, 0) {
+		return "", fmt.Errorf("PostgreSQL 密码不能包含空字符 (NUL)")
+	}
+	return strings.ReplaceAll(s, `'`, `''`), nil
+}
+
+func randomDollarQuoteTag() (string, error) {
+	var buf [12]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return "$zp_" + hex.EncodeToString(buf[:]) + "$", nil
 }
 
 // execMySQLDDL runs DDL over local MySQL/MariaDB client via stdin and MYSQL_PWD env (zero CLI arg secret exposure, §11).
@@ -139,9 +158,17 @@ func provisionOSUserAndGrants(ctx context.Context, engine, username, host, plain
 		return execMySQLDDL(ctx, rootPass, b.String())
 
 	case "postgresql":
+		pgPass, err := escapePostgresLiteral(plainPass)
+		if err != nil {
+			return err
+		}
+		tag, err := randomDollarQuoteTag()
+		if err != nil {
+			return err
+		}
 		var b strings.Builder
-		fmt.Fprintf(&b, "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '%s') THEN CREATE ROLE \"%s\" LOGIN PASSWORD '%s'; ELSE ALTER ROLE \"%s\" WITH LOGIN PASSWORD '%s'; END IF; END $$;\n",
-			username, username, escPass, username, escPass)
+		fmt.Fprintf(&b, "DO %s BEGIN IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '%s') THEN CREATE ROLE \"%s\" LOGIN PASSWORD '%s'; ELSE ALTER ROLE \"%s\" WITH LOGIN PASSWORD '%s'; END IF; END %s;\n",
+			tag, username, username, pgPass, username, pgPass, tag)
 		for _, dbName := range databases {
 			if ValidateIdentifier(dbName) == nil {
 				if strings.EqualFold(privileges, "READONLY") {
@@ -159,13 +186,17 @@ func provisionOSUserAndGrants(ctx context.Context, engine, username, host, plain
 }
 
 func changeOSUserPassword(ctx context.Context, engine, username, host, newPass, rootPass string) error {
-	escPass := escapeSQLSingleQuote(newPass)
 	switch engine {
 	case "mariadb", "mysql":
+		escPass := escapeSQLSingleQuote(newPass)
 		stmt := fmt.Sprintf("ALTER USER '%s'@'%s' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;\n", username, host, escPass)
 		return execMySQLDDL(ctx, rootPass, stmt)
 	case "postgresql":
-		stmt := fmt.Sprintf("ALTER ROLE \"%s\" WITH PASSWORD '%s';\n", username, escPass)
+		pgPass, err := escapePostgresLiteral(newPass)
+		if err != nil {
+			return err
+		}
+		stmt := fmt.Sprintf("ALTER ROLE \"%s\" WITH PASSWORD '%s';\n", username, pgPass)
 		return execPostgresDDL(ctx, rootPass, stmt)
 	default:
 		return fmt.Errorf("不支持的数据库引擎 %q", engine)

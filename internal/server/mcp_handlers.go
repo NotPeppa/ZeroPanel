@@ -29,33 +29,130 @@ func isTakeoverProtectedPath(p string) bool {
 	protectedPrefixes := []string{
 		"/api/v1/lifecycle/uninstall",
 		"/api/v1/lifecycle/restore",
+		"/api/v1/lifecycle/backups",
+		"/api/v1/lifecycle/update/apply",
+		"/api/v1/lifecycle/rollback",
 		"/api/v1/auth/password",
 		"/api/v1/auth/username",
 		"/api/v1/security/2fa",
 		"/api/v1/security/oidc",
+		"/api/v1/sessions",
 		"/api/v1/api-keys",
 		"/api/v1/settings/panel",
+		"/api/v1/nodes/join-tokens",
+		"/api/v1/nodes/role",
+		"/api/v1/nodes/batch-upgrade",
+		"/api/v1/notify/channels",
 	}
 	for _, pref := range protectedPrefixes {
 		if p == pref || strings.HasPrefix(p, pref+"/") {
 			return true
 		}
 	}
+	// Block revoking cluster nodes (DELETE /api/v1/nodes/{id}) for non-"*" keys.
+	if strings.HasPrefix(p, "/api/v1/nodes/") {
+		rest := strings.TrimPrefix(p, "/api/v1/nodes/")
+		if rest != "" && !strings.Contains(rest, "/") {
+			return true
+		}
+	}
 	return false
+}
+
+func isInteractiveShellOrWSPath(p string) bool {
+	return strings.Contains(p, "/ws/") ||
+		strings.HasSuffix(p, "/terminal/prepare") ||
+		strings.Contains(p, "/terminal/") ||
+		strings.HasSuffix(p, "/exec/prepare")
 }
 
 func isSecretReadPath(p string) bool {
 	return strings.Contains(p, "/secrets") ||
 		strings.HasSuffix(p, "/reveal") ||
 		p == "/api/v1/api-keys" ||
-		strings.HasPrefix(p, "/api/v1/lifecycle/backups/")
+		strings.HasPrefix(p, "/api/v1/api-keys/") ||
+		strings.HasPrefix(p, "/api/v1/lifecycle/backups") ||
+		strings.HasPrefix(p, "/api/v1/security/oidc") ||
+		strings.HasPrefix(p, "/api/v1/notify/channels") ||
+		strings.HasPrefix(p, "/api/v1/sessions")
+}
+
+// isAllowedMCPReadPath enforces an explicit read-only allowlist for `mcp:read` REST GET requests.
+// Direct REST file reads (/files/*) are denied; only vetted MCP internal relays may reach /files/list and /files/content.
+func isAllowedMCPReadPath(p string, isInternalMCPRelay bool) bool {
+	switch p {
+	case "/api/v1/auth/me",
+		"/api/v1/nodes",
+		"/api/v1/modules",
+		"/api/v1/tasks",
+		"/api/v1/audit",
+		"/api/v1/lifecycle/update/status":
+		return true
+	}
+	if strings.HasPrefix(p, "/api/v1/tasks/") {
+		return true
+	}
+	if !strings.HasPrefix(p, "/api/v1/nodes/") {
+		return false
+	}
+	rest := strings.TrimPrefix(p, "/api/v1/nodes/")
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return false
+	}
+	sub := rest[slash:]
+	switch sub {
+	case "/overview",
+		"/monitor/history",
+		"/plugins/summary",
+		"/apps",
+		"/processes",
+		"/ports",
+		"/services",
+		"/webserver",
+		"/sites",
+		"/certs",
+		"/docker/status",
+		"/docker/containers",
+		"/docker/compose",
+		"/docker/images",
+		"/docker/networks",
+		"/docker/volumes",
+		"/firewall",
+		"/fail2ban/status",
+		"/databases/engines",
+		"/databases",
+		"/ftp/status",
+		"/cron/jobs",
+		"/tasks",
+		"/php",
+		"/netopt/status":
+		return true
+	}
+	if strings.HasPrefix(sub, "/tasks/") ||
+		(strings.HasPrefix(sub, "/services/") && strings.HasSuffix(sub, "/logs")) ||
+		(strings.HasPrefix(sub, "/docker/containers/") && strings.HasSuffix(sub, "/logs")) {
+		return true
+	}
+	if isInternalMCPRelay && (sub == "/files/list" || sub == "/files/content") {
+		return true
+	}
+	return false
 }
 
 // checkAPIKeyScopeForRequest enforces `mcp:read` vs `mcp:ops` vs `*` scope boundaries at the Gateway `/_auth/check` gate.
 func checkAPIKeyScopeForRequest(rawScopesJSON, method, reqPath string) error {
+	return checkAPIKeyScopeForRequestWithOpts(rawScopesJSON, method, reqPath, false, false)
+}
+
+func checkAPIKeyScopeForRequestWithOpts(rawScopesJSON, method, reqPath string, isWebSocket, isInternalMCPRelay bool) error {
 	scopes := mcp.ParseScopes(rawScopesJSON)
 	if mcp.ScopesAllowFullAdminTakeover(scopes) {
 		return nil
+	}
+	// Never allow restricted API keys (mcp:read / mcp:ops) to open interactive WebSocket terminals or container exec sessions.
+	if isWebSocket || isInteractiveShellOrWSPath(reqPath) {
+		return fmt.Errorf("当前 API Key 权限域禁止访问 WebSocket 或交互式终端接口")
 	}
 	// Non-"*" keys (mcp:read and mcp:ops) are never allowed to perform panel takeover/credential/uninstall REST mutations
 	if isTakeoverProtectedPath(reqPath) && method != http.MethodGet && method != http.MethodHead {
@@ -75,6 +172,9 @@ func checkAPIKeyScopeForRequest(rawScopesJSON, method, reqPath string) error {
 	}
 	if isSecretReadPath(reqPath) {
 		return fmt.Errorf("当前只读巡检 API Key (mcp:read) 禁止读取明文密钥或备份归档")
+	}
+	if !isAllowedMCPReadPath(reqPath, isInternalMCPRelay) {
+		return fmt.Errorf("当前只读巡检 API Key (mcp:read) 未授权访问接口 (%s %s)", method, reqPath)
 	}
 	return nil
 }
@@ -153,10 +253,14 @@ func (s *CoreServer) newMCPServer() *mcp.Server {
 		uname := "admin"
 		sessID := "cli:mcp"
 		clientIP := "127.0.0.1"
+		var scopes []string
+		reverified := true
 		if claims, ok := ClaimsFromContext(origReq.Context()); ok {
 			uid = claims.UserID
 			uname = claims.Username
 			sessID = claims.SessionID
+			scopes = claims.Scopes
+			reverified = claims.Reverified
 			if claims.ClientIP != "" {
 				clientIP = claims.ClientIP
 			}
@@ -175,7 +279,8 @@ func (s *CoreServer) newMCPServer() *mcp.Server {
 			UserID:     uid,
 			Username:   uname,
 			SessionID:  sessID,
-			Reverified: true,
+			Scopes:     scopes,
+			Reverified: reverified,
 			Method:     method,
 			Path:       apiPath,
 			ClientIP:   clientIP,
@@ -287,10 +392,14 @@ func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *
 	uname := "admin"
 	sessID := "cli:mcp"
 	clientIP := "127.0.0.1"
+	var scopes []string
+	reverified := true
 	if claims, ok := ClaimsFromContext(origReq.Context()); ok {
 		uid = claims.UserID
 		uname = claims.Username
 		sessID = claims.SessionID
+		scopes = claims.Scopes
+		reverified = claims.Reverified
 		if claims.ClientIP != "" {
 			clientIP = claims.ClientIP
 		}
@@ -308,7 +417,8 @@ func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *
 		UserID:     uid,
 		Username:   uname,
 		SessionID:  sessID,
-		Reverified: true,
+		Scopes:     scopes,
+		Reverified: reverified,
 		Method:     method,
 		Path:       apiPath,
 		ClientIP:   clientIP,
@@ -317,13 +427,6 @@ func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *
 		return 0, nil, err
 	}
 	req.Header.Set(ipc.HeaderInternalMCPToken, relayTok)
-
-	if authz := origReq.Header.Get("Authorization"); authz != "" {
-		req.Header.Set("Authorization", authz)
-	}
-	if cookie := origReq.Header.Get("Cookie"); cookie != "" {
-		req.Header.Set("Cookie", cookie)
-	}
 
 	transport := &http.Transport{}
 	if scheme == "https" {

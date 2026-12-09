@@ -32,17 +32,17 @@ import (
 const joinTokenTTL = 15 * time.Minute
 
 type NodeView struct {
-	ID              string     `json:"id"`
-	Name            string     `json:"name"`
-	Role            string     `json:"role"`
-	Online          bool       `json:"online"`
-	Hostname        string     `json:"hostname"`
-	OS              string     `json:"os"`
-	Arch            string     `json:"arch"`
-	Version         string     `json:"version"`
-	ProtocolVersion int        `json:"protocol_version"`
-	Address         string     `json:"address"`
-	LastSeenAt      *time.Time `json:"last_seen_at,omitempty"`
+	ID               string                       `json:"id"`
+	Name             string                       `json:"name"`
+	Role             string                       `json:"role"`
+	Online           bool                         `json:"online"`
+	Hostname         string                       `json:"hostname"`
+	OS               string                       `json:"os"`
+	Arch             string                       `json:"arch"`
+	Version          string                       `json:"version"`
+	ProtocolVersion  int                          `json:"protocol_version"`
+	Address          string                       `json:"address"`
+	LastSeenAt       *time.Time                   `json:"last_seen_at,omitempty"`
 	MetricsReady     bool                         `json:"metrics_ready"`
 	CPUCores         int                          `json:"cpu_cores,omitempty"`
 	CPUPercent       float64                      `json:"cpu_percent"`
@@ -463,18 +463,25 @@ func (s *CoreServer) handleCreateJoinToken(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	insecureFlag := ""
+	tlsFlag := ""
+	tlsFingerprint := ""
 	if cfgSnap.Server.TLSMode == "self-signed" {
-		insecureFlag = " --insecure"
+		if fp, fpErr := node.CertFileSHA256Fingerprint(cfgSnap.TLSCertPath()); fpErr == nil && fp != "" {
+			tlsFingerprint = fp
+			tlsFlag = " --fingerprint " + fp
+		} else {
+			tlsFlag = " --insecure"
+		}
 	}
-	installJoinCmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- join %s --token %s%s", scriptURL, mURL, plainToken, insecureFlag)
-	joinCmd := fmt.Sprintf("sudo zp node join %s --token %s%s", mURL, plainToken, insecureFlag)
+	installJoinCmd := fmt.Sprintf("curl -fsSL %s | sudo sh -s -- join %s --token %s%s", scriptURL, mURL, plainToken, tlsFlag)
+	joinCmd := fmt.Sprintf("sudo zp node join %s --token %s%s", mURL, plainToken, tlsFlag)
 
 	_ = s.opts.Store.WriteAudit(r.Context(), claims.Username, claims.ClientIP, "node.create_join_token", "cluster", "success", req.Note)
 	WriteJSON(w, http.StatusCreated, map[string]any{
 		"token":                plainToken,
 		"expires_at":           expiresAt,
 		"master_url":           mURL,
+		"tls_fingerprint":      tlsFingerprint,
 		"install_script_url":   scriptURL,
 		"install_join_command": installJoinCmd,
 		"join_command":         joinCmd,
@@ -588,6 +595,46 @@ func (s *CoreServer) handleEnrollNode(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *CoreServer) handleInternalMasterChallenge(w http.ResponseWriter, r *http.Request) {
+	cfg := s.settings.CurrentConfig()
+	if cfg.Node.Role != "master" || s.opts.Issuer == nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	var req node.AuthorizeTunnelRequest
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req) != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	fp, err := node.NormalizeCertFingerprint(req.ChallengeFingerprint)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	caPEM, err := os.ReadFile(cfg.ClusterCACertPath())
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	now := time.Now()
+	serial, err := node.VerifyMasterChallengeRequest(req.NodeID, req.CertB64, req.Proof, caPEM, now)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	rec, err := s.opts.Store.GetNode(r.Context(), req.NodeID)
+	if err != nil || rec.Revoked || (rec.CertSerial != "" && !strings.EqualFold(rec.CertSerial, serial)) ||
+		!s.consumeTunnelNonce("challenge:"+req.NodeID, req.Proof, now.Unix()) {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	sig := s.opts.Issuer.SignMessage(node.MasterChallengeMessage(req.NodeID, req.Proof, fp))
+	WriteJSON(w, http.StatusOK, node.MasterChallengeResponse{
+		Fingerprint: fp,
+		Signature:   base64.RawURLEncoding.EncodeToString(sig),
+	})
+}
+
 // handleInternalAuthorizeNode is called by Master Gateway over core.sock during Agent `/_tunnel/ws` handshake (§15.2).
 func (s *CoreServer) handleInternalAuthorizeNode(w http.ResponseWriter, r *http.Request) {
 	cfgSnap := s.settings.CurrentConfig()
@@ -634,7 +681,23 @@ func (s *CoreServer) handleInternalAuthorizeNode(w http.ResponseWriter, r *http.
 
 	s.setNodeOnline(req.NodeID, true)
 	_ = s.opts.Store.TouchNodeSeen(r.Context(), req.NodeID, req.RemoteAddr, req.AgentVersion)
-	WriteJSON(w, http.StatusOK, map[string]any{"authorized": true})
+
+	var masterProof, masterCertProof string
+	if s.opts.Issuer != nil {
+		sig := s.opts.Issuer.SignMessage(node.MasterTunnelProofMessage(req.NodeID, req.Proof, ""))
+		masterProof = base64.RawURLEncoding.EncodeToString(sig)
+		if cfgSnap.Server.TLSMode != "off" {
+			if certFP, fpErr := node.CertFileSHA256Fingerprint(cfgSnap.TLSCertPath()); fpErr == nil && certFP != "" {
+				csig := s.opts.Issuer.SignMessage(node.MasterTunnelProofMessage(req.NodeID, req.Proof, certFP))
+				masterCertProof = base64.RawURLEncoding.EncodeToString(csig)
+			}
+		}
+	}
+	WriteJSON(w, http.StatusOK, node.AuthorizeTunnelResponse{
+		Authorized:      true,
+		MasterProof:     masterProof,
+		MasterCertProof: masterCertProof,
+	})
 }
 
 func (s *CoreServer) consumeTunnelNonce(nodeID, proof string, nowUnix int64) bool {

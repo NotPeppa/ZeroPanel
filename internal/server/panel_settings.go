@@ -49,9 +49,10 @@ type PanelSettingsPayload struct {
 	Domain        string  `json:"domain"`
 	CustomCertPEM string  `json:"custom_cert_pem,omitempty"`
 	CustomKeyPEM  string  `json:"custom_key_pem,omitempty"`
-	IPWhitelist   string  `json:"ip_whitelist"`
-	SessionBindIP bool    `json:"session_bind_ip"`
-	RepoPolicy    string  `json:"repo_policy"`
+	IPWhitelist        string  `json:"ip_whitelist"`
+	SessionBindIP      bool    `json:"session_bind_ip"`
+	TrustLoopbackProxy *bool   `json:"trust_loopback_proxy,omitempty"`
+	RepoPolicy         string  `json:"repo_policy"`
 }
 
 type PanelSettingsCoordinator struct {
@@ -177,6 +178,9 @@ func (c *PanelSettingsCoordinator) ApplyFromWeb(
 		nextCfg.Server.TLSMode = strings.TrimSpace(req.TLSMode)
 	}
 	nextCfg.Server.Domain = strings.TrimSpace(req.Domain)
+	if req.TrustLoopbackProxy != nil {
+		nextCfg.Server.TrustLoopbackProxy = *req.TrustLoopbackProxy
+	}
 	nextCfg.Normalize()
 
 	if err := nextCfg.Validate(); err != nil {

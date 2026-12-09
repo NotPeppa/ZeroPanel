@@ -30,11 +30,12 @@ type Config struct {
 }
 
 type ServerConfig struct {
-	Listen  string `toml:"listen"`
-	Port    int    `toml:"port"`
-	Entry   string `toml:"entry"`
-	TLSMode string `toml:"tls_mode"` // self-signed | acme | custom | off
-	Domain  string `toml:"domain"`
+	Listen             string `toml:"listen"`
+	Port               int    `toml:"port"`
+	Entry              string `toml:"entry"`
+	TLSMode            string `toml:"tls_mode"` // self-signed | acme | custom | off
+	Domain             string `toml:"domain"`
+	TrustLoopbackProxy bool   `toml:"trust_loopback_proxy,omitempty"`
 }
 
 type PathsConfig struct {
@@ -50,11 +51,12 @@ type LogConfig struct {
 }
 
 type NodeConfig struct {
-	Role              string `toml:"role"` // standalone | master | agent
-	SafeMode          bool   `toml:"safe_mode"`
-	ID                string `toml:"id,omitempty"`
-	MasterURL         string `toml:"master_url,omitempty"`
-	MasterInsecureTLS bool   `toml:"master_insecure_tls,omitempty"`
+	Role                  string `toml:"role"` // standalone | master | agent
+	SafeMode              bool   `toml:"safe_mode"`
+	ID                    string `toml:"id,omitempty"`
+	MasterURL             string `toml:"master_url,omitempty"`
+	MasterInsecureTLS     bool   `toml:"master_insecure_tls,omitempty"`
+	MasterCertFingerprint string `toml:"master_cert_fingerprint,omitempty"`
 }
 
 func Default() (*Config, error) {

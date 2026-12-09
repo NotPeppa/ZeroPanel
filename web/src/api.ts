@@ -105,6 +105,20 @@ export interface AuditEntry {
   created_at: string
 }
 
+export interface TerminalSnippetItem {
+  id: string
+  title: string
+  category: string
+  command: string
+  description?: string
+  auto_enter: boolean
+}
+
+export interface TerminalSnippetsResponse {
+  items: TerminalSnippetItem[]
+  customized: boolean
+}
+
 export interface AuditListResponse {
   items: AuditEntry[]
   total: number
@@ -143,6 +157,7 @@ export interface PanelSettings {
   domain: string
   ip_whitelist: string
   session_bind_ip: boolean
+  trust_loopback_proxy: boolean
   repo_policy: string
   access_url: string
   pending: PendingStateView

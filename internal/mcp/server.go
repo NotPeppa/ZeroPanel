@@ -503,15 +503,38 @@ func argStringSlice(args map[string]any, key string) []string {
 	return nil
 }
 
-// IsSensitivePathBlockedForMCP prevents AI Agents from reading panel master keys, SQLite DB, shadow hashes, or SSH private keys.
+// IsSensitivePathBlockedForMCP prevents AI Agents from reading panel master keys, SQLite DB, shadow hashes, /proc|/sys|/dev, or SSH private keys.
 func IsSensitivePathBlockedForMCP(rawPath string) bool {
-	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
-	lower := strings.ToLower(cleaned)
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || !filepath.IsAbs(trimmed) {
+		return true
+	}
+	cleaned := filepath.Clean(trimmed)
+	if isBlockedMCPLexicalPath(cleaned) {
+		return true
+	}
+	// Resolve symlinks (including ancestor directories) to prevent bypass via /proc/self/root or user symlinks.
+	if resolved, ok := resolvePathBestEffort(cleaned); ok && resolved != cleaned {
+		if isBlockedMCPLexicalPath(resolved) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBlockedMCPLexicalPath(cleaned string) bool {
+	lower := strings.ToLower(filepath.ToSlash(cleaned))
 	blockedExactOrPrefix := []string{
+		"/proc",
+		"/sys",
+		"/dev",
 		"/etc/shadow",
 		"/etc/gshadow",
+		"/etc/sudoers",
+		"/etc/sudoers.d",
 		"/var/lib/zeropanel",
 		"/etc/zeropanel",
+		"/run/zeropanel",
 		"/root/.ssh",
 	}
 	for _, b := range blockedExactOrPrefix {
@@ -519,12 +542,39 @@ func IsSensitivePathBlockedForMCP(rawPath string) bool {
 			return true
 		}
 	}
+	if strings.Contains(lower, "/.ssh/") || strings.HasSuffix(lower, "/.ssh") {
+		return true
+	}
 	base := filepath.Base(lower)
 	if base == "secret.key" || base == "identity.key" || base == "panel.db" ||
-		base == "id_rsa" || base == "id_ed25519" || base == "id_ecdsa" || strings.HasSuffix(base, ".key") {
+		base == "panel.db-wal" || base == "panel.db-shm" ||
+		base == "id_rsa" || base == "id_ed25519" || base == "id_ecdsa" ||
+		base == ".env" || strings.HasPrefix(base, ".env.") ||
+		strings.HasSuffix(base, ".key") || strings.HasSuffix(base, ".pem") ||
+		strings.HasSuffix(base, ".p12") || strings.HasSuffix(base, ".pfx") {
 		return true
 	}
 	return false
+}
+
+func resolvePathBestEffort(cleaned string) (string, bool) {
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved), true
+	}
+	cur := cleaned
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, tail...)
+			return filepath.Clean(filepath.Join(parts...)), true
+		}
+	}
 }
 
 func prettyJSON(raw []byte) string {

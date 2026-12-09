@@ -37,31 +37,79 @@ func TestCheckAPIKeyScopeForRequest(t *testing.T) {
 	if err := checkAPIKeyScopeForRequest(readScopes, http.MethodGet, "/api/v1/api-keys"); err == nil {
 		t.Fatalf("mcp:read must block listing API keys")
 	}
+	// C1 regression: mcp:read MUST NOT access interactive WS terminal, docker exec, or direct REST file reads/downloads
+	for _, blockedRead := range []string{
+		"/api/v1/nodes/local/ws/terminal",
+		"/api/v1/nodes/node-1/ws/terminal",
+		"/api/v1/nodes/local/ws/docker/exec",
+		"/api/v1/nodes/local/files/content",
+		"/api/v1/nodes/local/files/download",
+		"/api/v1/nodes/local/files/list",
+		"/api/v1/security/oidc/config",
+		"/api/v1/notify/channels",
+	} {
+		if err := checkAPIKeyScopeForRequest(readScopes, http.MethodGet, blockedRead); err == nil {
+			t.Fatalf("mcp:read must block %s", blockedRead)
+		}
+	}
+	if err := checkAPIKeyScopeForRequestWithOpts(readScopes, http.MethodGet, "/api/v1/nodes/local/overview", true, false); err == nil {
+		t.Fatalf("mcp:read must block WebSocket upgrades regardless of path")
+	}
+	if err := checkAPIKeyScopeForRequestWithOpts(readScopes, http.MethodGet, "/api/v1/nodes/node-1/files/content", false, true); err != nil {
+		t.Fatalf("vetted internal MCP relay should allow /files/content for mcp:read, got: %v", err)
+	}
+	if err := checkAPIKeyScopeForRequestWithOpts(readScopes, http.MethodGet, "/api/v1/nodes/node-1/files/download", false, true); err == nil {
+		t.Fatalf("even internal MCP relay must block /files/download for mcp:read")
+	}
 
 	// 2. mcp:ops key
 	opsScopes := `["mcp:ops"]`
 	if err := checkAPIKeyScopeForRequest(opsScopes, http.MethodPost, "/api/v1/nodes/local/services/action"); err != nil {
 		t.Fatalf("mcp:ops should allow service action, got: %v", err)
 	}
+	for _, blockedWS := range []string{
+		"/api/v1/nodes/local/ws/terminal",
+		"/api/v1/nodes/local/terminal/prepare",
+		"/api/v1/nodes/local/ws/docker/exec",
+	} {
+		if err := checkAPIKeyScopeForRequest(opsScopes, http.MethodGet, blockedWS); err == nil {
+			t.Fatalf("mcp:ops must block interactive shell/WS route %s", blockedWS)
+		}
+	}
 	for _, takeoverPath := range []string{
 		"/api/v1/lifecycle/uninstall",
 		"/api/v1/lifecycle/restore",
+		"/api/v1/lifecycle/backups/restore",
+		"/api/v1/lifecycle/backups/upload",
+		"/api/v1/lifecycle/update/apply",
+		"/api/v1/lifecycle/rollback",
 		"/api/v1/auth/password",
 		"/api/v1/auth/username",
 		"/api/v1/security/2fa/disable",
 		"/api/v1/security/oidc/config",
+		"/api/v1/sessions/revoke-others",
 		"/api/v1/api-keys",
 		"/api/v1/settings/panel",
+		"/api/v1/nodes/join-tokens",
+		"/api/v1/nodes/role",
+		"/api/v1/nodes/batch-upgrade",
+		"/api/v1/notify/channels",
 	} {
 		if err := checkAPIKeyScopeForRequest(opsScopes, http.MethodPost, takeoverPath); err == nil {
 			t.Fatalf("mcp:ops must block panel takeover route %s", takeoverPath)
 		}
+	}
+	if err := checkAPIKeyScopeForRequest(opsScopes, http.MethodDelete, "/api/v1/nodes/node-abc"); err == nil {
+		t.Fatalf("mcp:ops must block revoking cluster nodes")
 	}
 
 	// 3. Full admin "*" key
 	fullScopes := `["*"]`
 	if err := checkAPIKeyScopeForRequest(fullScopes, http.MethodPost, "/api/v1/settings/panel"); err != nil {
 		t.Fatalf("* key should allow panel settings, got: %v", err)
+	}
+	if err := checkAPIKeyScopeForRequestWithOpts(fullScopes, http.MethodGet, "/api/v1/nodes/local/ws/terminal", true, false); err != nil {
+		t.Fatalf("* key should allow WS terminal, got: %v", err)
 	}
 }
 

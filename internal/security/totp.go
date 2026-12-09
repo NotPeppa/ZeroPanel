@@ -60,28 +60,35 @@ func GenerateTOTPCode(base32Secret string, t time.Time) (string, error) {
 
 // VerifyTOTPCode validates a 6-digit TOTP code allowing ±1 time step (±30s clock skew).
 func VerifyTOTPCode(base32Secret, code string, now time.Time) bool {
+	_, ok := VerifyTOTPCodeStep(base32Secret, code, now)
+	return ok
+}
+
+// VerifyTOTPCodeStep validates a 6-digit TOTP code allowing ±1 time step and returns the matched 30s time step counter for replay protection.
+func VerifyTOTPCodeStep(base32Secret, code string, now time.Time) (int64, bool) {
 	code = strings.TrimSpace(code)
 	if len(code) != totpDigits {
-		return false
+		return 0, false
 	}
 	cleaned := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(base32Secret), " ", ""))
 	cleaned = strings.TrimRight(cleaned, "=")
 	key, err := b32NoPad.DecodeString(cleaned)
 	if err != nil {
-		return false
+		return 0, false
 	}
 
 	baseCounter := int64(now.Unix() / totpPeriodSec)
 	for offset := int64(-1); offset <= 1; offset++ {
-		if baseCounter+offset < 0 {
+		step := baseCounter + offset
+		if step < 0 {
 			continue
 		}
-		candidate := hotp(key, uint64(baseCounter+offset))
+		candidate := hotp(key, uint64(step))
 		if subtle.ConstantTimeCompare([]byte(candidate), []byte(code)) == 1 {
-			return true
+			return step, true
 		}
 	}
-	return false
+	return 0, false
 }
 
 func hotp(key []byte, counter uint64) string {

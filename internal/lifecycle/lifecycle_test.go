@@ -195,6 +195,51 @@ func TestExecuteUpgradeSignatureAutoRollbackAndManualRollback(t *testing.T) {
 	if !errors.Is(err, ErrSignatureInvalid) {
 		t.Fatalf("expected ErrSignatureInvalid, got %v", err)
 	}
+	// 1b. Downgrade / version-mismatch attack: valid v0.2.0 signature replayed as v0.9.9 must be rejected
+	err = ExecuteUpgrade(ctx, plat, UpgradeSpec{
+		ConfigPath:     cfgPath,
+		TargetBinPath:  targetBin,
+		TargetVersion:  "0.9.9",
+		DownloadURL:    "https://mock.local/zp-0.9.9",
+		ExpectedSHA256: newBinSHA,
+		Minisig:        validSig,
+		PubKey:         pubKey,
+	}, UpgradeHooks{HTTPClient: mockHTTP})
+	if !errors.Is(err, ErrSignatureInvalid) {
+		t.Fatalf("expected ErrSignatureInvalid on version-mismatched trusted comment, got %v", err)
+	}
+	// 1c. Explicit PubKey with missing Minisign signature must be rejected
+	err = ExecuteUpgrade(ctx, plat, UpgradeSpec{
+		ConfigPath:     cfgPath,
+		TargetBinPath:  targetBin,
+		TargetVersion:  "0.2.0",
+		DownloadURL:    "https://mock.local/zp-0.2.0",
+		ExpectedSHA256: newBinSHA,
+		PubKey:         pubKey,
+	}, UpgradeHooks{HTTPClient: mockHTTP})
+	if !errors.Is(err, ErrSignatureInvalid) {
+		t.Fatalf("expected ErrSignatureInvalid when explicit PubKey has empty Minisig, got %v", err)
+	}
+	// 1d. Prefix/substring collision in trusted comment ("ZeroPanel v0.1.10" MUST NOT match target "0.1.1")
+	if trustedCommentMatchesVersion("ZeroPanel v0.1.10", "0.1.1") {
+		t.Fatal("trustedCommentMatchesVersion must not allow substring prefix match 0.1.1 inside v0.1.10")
+	}
+	if !trustedCommentMatchesVersion("ZeroPanel v0.1.10", "0.1.10") {
+		t.Fatal("trustedCommentMatchesVersion should match exact version token 0.1.10")
+	}
+	// 1e. Downgrade attack (target < current version) must be blocked by default
+	err = ExecuteUpgrade(ctx, plat, UpgradeSpec{
+		ConfigPath:     cfgPath,
+		TargetBinPath:  targetBin,
+		TargetVersion:  "0.0.1",
+		DownloadURL:    "https://mock.local/zp-0.0.1",
+		ExpectedSHA256: newBinSHA,
+		Minisig:        validSig,
+		PubKey:         pubKey,
+	}, UpgradeHooks{HTTPClient: mockHTTP})
+	if !errors.Is(err, ErrDowngradeBlocked) {
+		t.Fatalf("expected ErrDowngradeBlocked when downgrading below current version, got %v", err)
+	}
 	curBytes, _ := os.ReadFile(targetBin)
 	if string(curBytes) != "binary-v0.1.0" {
 		t.Fatalf("binary modified despite invalid signature: %q", string(curBytes))
@@ -593,5 +638,26 @@ func TestBuildUninstallCLIArgsAndSymlinkBinaryCleanup(t *testing.T) {
 		if _, err := os.Lstat(p); !os.IsNotExist(err) {
 			t.Fatalf("expected %s removed, got err=%v", p, err)
 		}
+	}
+}
+
+func TestCompareSemVerPrerelease(t *testing.T) {
+	for _, tc := range []struct {
+		a, b string
+		want int
+	}{
+		{"v0.2.0-beta.10", "0.2.0-beta.2", 1},
+		{"0.2.0-beta.2", "0.2.0-beta.10", -1},
+		{"0.2.0-beta.1", "0.2.0-beta.rc", -1},
+		{"0.2.0-beta", "0.2.0-beta.1", -1},
+		{"0.2.0-beta.10", "0.2.0", -1},
+		{"0.2.0+build.1", "V0.2.0+build.2", 0},
+	} {
+		if got, ok := CompareSemVer(tc.a, tc.b); !ok || got != tc.want {
+			t.Errorf("CompareSemVer(%q, %q) = %d, %t; want %d, true", tc.a, tc.b, got, ok, tc.want)
+		}
+	}
+	if trustedCommentMatchesVersion("ZeroPanel v0.2.0-Beta.10", "0.2.0-beta.10") {
+		t.Fatal("accepted a trusted version token with a different prerelease")
 	}
 }

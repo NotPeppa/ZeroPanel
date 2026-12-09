@@ -603,6 +603,9 @@ func (m *Module) handleListUsers(w http.ResponseWriter, r *http.Request) {
 }
 
 func validateFTPRootDir(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n\x00") {
+		return "", errors.New("FTP 根目录不能包含换行符或空字符")
+	}
 	cleaned := filepath.Clean(strings.TrimSpace(raw))
 	if !filepath.IsAbs(cleaned) {
 		return "", errors.New("FTP 根目录必须为绝对路径（如 /var/www/example.com）")
@@ -652,6 +655,9 @@ func (m *Module) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if len(plainPass) < 8 {
 		writeErr(w, http.StatusBadRequest, "WEAK_PASSWORD", "FTP 密码长度至少为 8 位")
+		return
+	} else if strings.ContainsAny(plainPass, "\r\n\x00") {
+		writeErr(w, http.StatusBadRequest, "INVALID_PASSWORD", "FTP 密码不能包含换行符或空字符")
 		return
 	}
 
@@ -750,6 +756,10 @@ func (m *Module) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	if newPlain != "" {
 		if len(newPlain) < 8 {
 			writeErr(w, http.StatusBadRequest, "WEAK_PASSWORD", "新密码长度至少为 8 位")
+			return
+		}
+		if strings.ContainsAny(newPlain, "\r\n\x00") {
+			writeErr(w, http.StatusBadRequest, "INVALID_PASSWORD", "FTP 密码不能包含换行符或空字符")
 			return
 		}
 		if m.sealBox != nil {
@@ -935,6 +945,9 @@ func (m *Module) ensureOSFTPAccount(ctx context.Context, username, plainPassword
 	}
 
 	if plainPassword != "" {
+		if strings.ContainsAny(username, ":\r\n\x00") || strings.ContainsAny(plainPassword, "\r\n\x00") {
+			return errors.New("FTP 用户名或密码包含非法控制字符")
+		}
 		cmd := osexec.CommandContext(ctx, "chpasswd")
 		cmd.Stdin = strings.NewReader(username + ":" + plainPassword + "\n")
 		var stderr bytes.Buffer
@@ -943,6 +956,10 @@ func (m *Module) ensureOSFTPAccount(ctx context.Context, username, plainPassword
 			return fmt.Errorf("设置 FTP 账号密码失败: %s (%w)", strings.TrimSpace(stderr.String()), err)
 		}
 	}
+
+	// Isolate FTP OS accounts into group `zp_ftp` and deny SSH TCP forwarding/TTY via sshd_config.d
+	// so nologin FTP accounts cannot be abused via `ssh -N -L` to tunnel into loopback services.
+	m.hardenFTPAccountSSH(ctx, username)
 
 	// Share directory access cleanly: if newly created dir, grant user ownership; if existingzp_* site dir, join group & set group rwx
 	if st, err := os.Stat(rootDir); err == nil {
@@ -967,6 +984,37 @@ func (m *Module) ensureOSFTPAccount(ctx context.Context, username, plainPassword
 		}
 	}
 	return nil
+}
+
+func (m *Module) hardenFTPAccountSSH(ctx context.Context, username string) {
+	if os.Geteuid() != 0 || m.runner == nil {
+		return
+	}
+	const ftpGroup = "zp_ftp"
+	if m.plat.Info().Family == "alpine" {
+		_, _ = m.runner.Run(ctx, 8*time.Second, "addgroup", "-S", ftpGroup)
+		_, _ = m.runner.Run(ctx, 8*time.Second, "addgroup", username, ftpGroup)
+	} else {
+		_, _ = m.runner.Run(ctx, 8*time.Second, "groupadd", "-f", "-r", ftpGroup)
+		_, _ = m.runner.Run(ctx, 8*time.Second, "usermod", "-aG", ftpGroup, username)
+	}
+	const sshdDropDir = "/etc/ssh/sshd_config.d"
+	if st, err := os.Stat(sshdDropDir); err == nil && st.IsDir() {
+		confPath := filepath.Join(sshdDropDir, "99-zeropanel-ftp.conf")
+		if _, err := os.Stat(confPath); os.IsNotExist(err) {
+			content := "# Managed by ZeroPanel — block SSH tunneling & TTY for FTP-only OS accounts\n" +
+				"Match Group zp_ftp\n" +
+				"    AllowTcpForwarding no\n" +
+				"    AllowAgentForwarding no\n" +
+				"    X11Forwarding no\n" +
+				"    PermitTTY no\n" +
+				"    ForceCommand /sbin/nologin\n"
+			if os.WriteFile(confPath, []byte(content), 0o644) == nil {
+				_ = m.plat.Service().Reload("sshd")
+				_ = m.plat.Service().Reload("ssh")
+			}
+		}
+	}
 }
 
 func (m *Module) actorIP(r *http.Request) (string, string) {

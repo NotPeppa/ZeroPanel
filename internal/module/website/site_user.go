@@ -4,6 +4,7 @@ package website
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	osuser "os/user"
@@ -11,12 +12,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
+	"github.com/NotPeppa/ZeroPanel/internal/security"
 	"github.com/NotPeppa/ZeroPanel/internal/store"
 	"github.com/NotPeppa/ZeroPanel/internal/system"
 	sysExec "github.com/NotPeppa/ZeroPanel/internal/system/exec"
+	"golang.org/x/sys/unix"
 )
 
 var nonIdentCharsRe = regexp.MustCompile(`[^a-z0-9]+`)
@@ -41,6 +43,37 @@ func EnsureSiteUser(ctx context.Context, plat system.Platform, st *store.Store, 
 	username := strings.TrimSpace(requestedUser)
 	if username == "" {
 		username = DeriveDefaultSiteUser(primaryDomain)
+		// Avoid silent UID sharing when two distinct domains normalize to the same zp_<slug> (e.g. a-b.com vs a.b.com).
+		if st != nil && strings.TrimSpace(primaryDomain) != "" {
+			if sites, err := st.ListSites(ctx); err == nil {
+				normTarget := strings.ToLower(strings.TrimSpace(primaryDomain))
+				collides := false
+				for _, s := range sites {
+					if s.SiteUser != username {
+						continue
+					}
+					sameDomain := false
+					for _, d := range s.Domains {
+						if strings.ToLower(strings.TrimSpace(d)) == normTarget {
+							sameDomain = true
+							break
+						}
+					}
+					if !sameDomain {
+						collides = true
+						break
+					}
+				}
+				if collides {
+					h := security.SHA256Hex(normTarget)[:4]
+					base := strings.TrimPrefix(username, "zp_")
+					if len(base) > 19 {
+						base = strings.TrimRight(base[:19], "_")
+					}
+					username = "zp_" + base + "_" + h
+				}
+			}
+		}
 	}
 
 	// Hard Core enforcement: never allow root, nginx, www-data, caddy, zeropanel, or uid < 1000 non-zp_*
@@ -116,6 +149,10 @@ type PermissionReport struct {
 
 // InspectOrFixSitePermissions scans site.RootDir (skipping symlinks) to preview or reset 0750/0640 & ownership (§9.3.1).
 func InspectOrFixSitePermissions(plat system.Platform, site store.Site, activeEngine string, applyFix bool) (*PermissionReport, error) {
+	return inspectOrFixSitePermissions(plat, site, activeEngine, applyFix, nil)
+}
+
+func inspectOrFixSitePermissions(plat system.Platform, site store.Site, activeEngine string, applyFix bool, original map[string]security.SafeStat) (*PermissionReport, error) {
 	rep := &PermissionReport{
 		RootDir:  site.RootDir,
 		SiteUser: site.SiteUser,
@@ -127,6 +164,90 @@ func InspectOrFixSitePermissions(plat system.Platform, site store.Site, activeEn
 		return rep, err
 	}
 
+	targetUID, webGID := sitePermissionOwners(site, activeEngine)
+
+	err := security.WalkNoFollow(site.RootDir, func(dirFD int, name, relPath string, st security.SafeStat) error {
+		if st.IsSymlink() {
+			return nil
+		}
+		if !st.IsRegular() && !st.IsDir() {
+			return nil
+		}
+		// Skip suspicious hardlinked files owned by another user (defense against fs.protected_hardlinks=0).
+		if st.IsRegular() && st.Nlink > 1 && os.Geteuid() == 0 && targetUID >= 0 && int(st.Uid) != targetUID {
+			return nil
+		}
+		rep.TotalScanned++
+
+		baseName := name
+		if name == "." {
+			baseName = filepath.Base(site.RootDir)
+		}
+		if st.IsDir() && relPath != "." {
+			if baseName == ".git" || baseName == "node_modules" {
+				return filepath.SkipDir
+			}
+		}
+
+		desiredPerm := os.FileMode(0o640)
+		slashRel := "/" + strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+		if st.IsDir() {
+			desiredPerm = 0o750
+		} else if strings.Contains(slashRel, "/.venv/bin/") || strings.Contains(slashRel, "/bin/") || baseName == "mvnw" || baseName == "gradlew" {
+			desiredPerm = 0o750
+		}
+		curPerm := st.Perm()
+		modeDiff := curPerm != desiredPerm
+
+		ownerDiff := false
+		if st.Uid == 0 && site.SiteUser != "" && os.Geteuid() == 0 {
+			rep.RootOwnedFiles++
+		}
+		if os.Geteuid() == 0 && targetUID >= 0 {
+			if int(st.Uid) != targetUID || (webGID >= 0 && int(st.Gid) != webGID) {
+				ownerDiff = true
+			}
+		}
+
+		if modeDiff {
+			rep.MismatchedMode++
+		}
+		if ownerDiff {
+			rep.MismatchedOwner++
+		}
+
+		if applyFix && (modeDiff || ownerDiff) {
+			file, err := security.OpenVerifiedEntry(dirFD, name, st)
+			if err != nil {
+				return err
+			}
+			defer file.Close()
+			if original != nil {
+				original[relPath] = st
+			}
+			if ownerDiff {
+				if err := file.Chown(targetUID, webGID); err != nil {
+					return err
+				}
+			}
+			if err := unix.Fchmod(int(file.Fd()), uint32(desiredPerm)); err != nil {
+				return err
+			}
+			rep.FixedCount++
+		}
+		return nil
+	})
+	if err != nil {
+		return rep, err
+	}
+
+	if applyFix && original == nil {
+		labelSitePermissions(plat, site, targetUID, webGID)
+	}
+	return rep, nil
+}
+
+func sitePermissionOwners(site store.Site, activeEngine string) (int, int) {
 	targetUID, targetGID := -1, -1
 	if site.SiteUser != "" {
 		if u, err := osuser.Lookup(site.SiteUser); err == nil {
@@ -145,94 +266,59 @@ func InspectOrFixSitePermissions(plat system.Platform, site store.Site, activeEn
 		}
 	}
 
-	err := filepath.Walk(site.RootDir, func(cur string, info os.FileInfo, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		// Never follow or chown symlinks inside website directories
-		linfo, err := os.Lstat(cur)
-		if err != nil || linfo.Mode()&os.ModeSymlink != 0 {
-			return nil
-		}
-		rep.TotalScanned++
+	return targetUID, webGID
+}
 
-		if linfo.IsDir() {
-			base := linfo.Name()
-			if base == ".git" || base == "node_modules" {
-				return filepath.SkipDir
-			}
-		}
-
-		desiredPerm := os.FileMode(0o640)
-		slashCur := filepath.ToSlash(cur)
-		baseName := linfo.Name()
-		if linfo.IsDir() {
-			desiredPerm = 0o750
-		} else if strings.Contains(slashCur, "/.venv/bin/") || strings.Contains(slashCur, "/bin/") || baseName == "mvnw" || baseName == "gradlew" {
-			desiredPerm = 0o750
-		}
-		curPerm := linfo.Mode().Perm()
-		modeDiff := curPerm != desiredPerm
-
-		ownerDiff := false
-		if st, ok := linfo.Sys().(*syscall.Stat_t); ok && st != nil {
-			if st.Uid == 0 && site.SiteUser != "" && os.Geteuid() == 0 {
-				rep.RootOwnedFiles++
-			}
-			if os.Geteuid() == 0 && targetUID >= 0 {
-				if int(st.Uid) != targetUID || (webGID >= 0 && int(st.Gid) != webGID) {
-					ownerDiff = true
-				}
-			}
-		}
-
-		if modeDiff {
-			rep.MismatchedMode++
-		}
-		if ownerDiff {
-			rep.MismatchedOwner++
-		}
-
-		if applyFix && (modeDiff || ownerDiff) {
-			fixed := false
-			if modeDiff {
-				if os.Chmod(cur, desiredPerm) == nil {
-					fixed = true
-				}
-			}
-			if ownerDiff && os.Geteuid() == 0 && targetUID >= 0 {
-				if os.Lchown(cur, targetUID, webGID) == nil {
-					fixed = true
-				}
-			}
-			if fixed {
-				rep.FixedCount++
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return rep, err
-	}
-
+func labelSitePermissions(plat system.Platform, site store.Site, targetUID, webGID int) {
 	// Apply SELinux labels on root_dir and declared writable_dirs (§9.3 & §9.3.1)
-	if applyFix && os.Geteuid() == 0 && plat != nil && plat.MAC().Enforcing() {
+	if os.Geteuid() == 0 && plat != nil && plat.MAC().Enforcing() {
 		_ = plat.MAC().SetFileContext(site.RootDir, "httpd_sys_content_t", true)
 		for _, rel := range site.WritableDirs {
 			rel = strings.TrimSpace(rel)
 			if rel == "" {
 				continue
 			}
-			wPath := filepath.Join(site.RootDir, filepath.Clean("/"+rel))
-			if strings.HasPrefix(wPath, site.RootDir+string(os.PathSeparator)) {
-				_ = os.MkdirAll(wPath, 0o750)
-				if targetUID >= 0 {
-					_ = os.Lchown(wPath, targetUID, webGID)
+			cleanRel := strings.TrimPrefix(filepath.Clean("/"+rel), "/")
+			wPath := filepath.Join(site.RootDir, cleanRel)
+			if cleanRel != "" && strings.HasPrefix(wPath, site.RootDir+string(os.PathSeparator)) {
+				if security.MkdirAllUnderNoFollow(site.RootDir, cleanRel, 0o750, targetUID, webGID) == nil {
+					_ = plat.MAC().SetFileContext(wPath, "httpd_sys_rw_content_t", true)
 				}
-				_ = plat.MAC().SetFileContext(wPath, "httpd_sys_rw_content_t", true)
 			}
 		}
 	}
 
-	return rep, nil
+}
+
+func restoreSitePermissions(root string, original map[string]security.SafeStat) error {
+	if len(original) == 0 {
+		return nil
+	}
+	var restoreErr error
+	walkErr := security.WalkNoFollow(root, func(dirFD int, name, relPath string, current security.SafeStat) error {
+		old, changed := original[relPath]
+		if !changed {
+			return nil
+		}
+		if current.Dev != old.Dev || current.Ino != old.Ino {
+			return nil
+		}
+		file, err := security.OpenVerifiedEntry(dirFD, name, old)
+		if err == nil {
+			if current.Uid != old.Uid || current.Gid != old.Gid {
+				err = file.Chown(int(old.Uid), int(old.Gid))
+			}
+			err = errors.Join(err, unix.Fchmod(int(file.Fd()), uint32(old.Perm())))
+			_ = file.Close()
+		}
+		delete(original, relPath)
+		if err != nil {
+			restoreErr = errors.Join(restoreErr, fmt.Errorf("%s: %w", relPath, err))
+		}
+		return nil
+	})
+	if len(original) > 0 {
+		restoreErr = errors.Join(restoreErr, fmt.Errorf("%d 个站点路径已移动或替换", len(original)))
+	}
+	return errors.Join(walkErr, restoreErr)
 }

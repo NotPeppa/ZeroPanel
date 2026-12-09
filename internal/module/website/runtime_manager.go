@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/NotPeppa/ZeroPanel/internal/config"
+	"github.com/NotPeppa/ZeroPanel/internal/security"
 	"github.com/NotPeppa/ZeroPanel/internal/store"
 	"github.com/NotPeppa/ZeroPanel/internal/system"
 	sysExec "github.com/NotPeppa/ZeroPanel/internal/system/exec"
@@ -823,6 +824,12 @@ func extractRuntimeTarGz(tarGzPath, destDir string) error {
 	}
 	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
 
+	type pendingSymlink struct {
+		rel      string
+		linkname string
+	}
+	var deferredSymlinks []pendingSymlink
+
 	tr := tar.NewReader(gz)
 	var stripPrefix string
 	first := true
@@ -863,18 +870,15 @@ func extractRuntimeTarGz(tarGzPath, destDir string) error {
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := security.MkdirAllUnderNoFollow(destDir, rel, 0o755, -1, -1); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-				return err
-			}
 			mode := os.FileMode(hdr.Mode) & 0o777
 			if mode == 0 {
 				mode = 0o644
 			}
-			outF, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			outF, err := security.CreateFileUnderNoFollow(destDir, rel, mode, -1, -1)
 			if err != nil {
 				return err
 			}
@@ -884,7 +888,8 @@ func extractRuntimeTarGz(tarGzPath, destDir string) error {
 			}
 			_ = outF.Close()
 		case tar.TypeSymlink:
-			// Allow relative symlinks that stay within cleanDest (common in JDK lib/ & Python bin/python3 -> python3.12)
+			// Defer symlink creation until all directories/regular files are extracted so
+			// chained symlinks inside an untrusted tarball can never redirect subsequent writes.
 			if filepath.IsAbs(hdr.Linkname) {
 				continue
 			}
@@ -892,9 +897,25 @@ func extractRuntimeTarGz(tarGzPath, destDir string) error {
 			if !strings.HasPrefix(resolvedLink, cleanDest) {
 				continue
 			}
-			_ = os.MkdirAll(filepath.Dir(target), 0o755)
-			_ = os.Remove(target)
-			_ = os.Symlink(hdr.Linkname, target)
+			deferredSymlinks = append(deferredSymlinks, pendingSymlink{rel: rel, linkname: hdr.Linkname})
+		}
+	}
+
+	// Materialize validated relative symlinks after extraction, verifying final resolved target stays within cleanDest.
+	realDest, err := filepath.EvalSymlinks(destDir)
+	if err != nil {
+		realDest = filepath.Clean(destDir)
+	}
+	realDestPrefix := realDest + string(os.PathSeparator)
+	for _, sym := range deferredSymlinks {
+		if err := security.CreateSymlinkUnderNoFollow(destDir, sym.rel, sym.linkname); err != nil {
+			continue
+		}
+		fullSym := filepath.Join(destDir, filepath.FromSlash(sym.rel))
+		if resolved, rErr := filepath.EvalSymlinks(fullSym); rErr == nil {
+			if resolved != realDest && !strings.HasPrefix(resolved, realDestPrefix) {
+				_ = os.Remove(fullSym)
+			}
 		}
 	}
 	return nil
