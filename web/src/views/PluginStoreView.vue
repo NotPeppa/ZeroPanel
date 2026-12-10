@@ -146,35 +146,44 @@ async function confirmRepoConsent() {
   }
 }
 
+type CardKind = StoreCardItem['kind']
+const status = ref<Partial<Record<CardKind, 'ready' | 'error'>>>({})
+const catalogVisible = ref(false)
+let catalogRequest = 0
+
 async function loadAllCatalog() {
+  const request = ++catalogRequest
   loading.value = true
-  try {
-    const [webRes, phpRes, rtRes, appRes, dkRes, f2bRes, ftpRes, ecsRes, netoptRes] = await Promise.all([
-      apiRequest<{ active_engine: string; engines: WebEngineStatus[] }>('/nodes/local/webserver').catch(() => null),
-      apiRequest<PHPVersionListResponse>('/nodes/local/php/versions').catch(() => null),
-      apiRequest<SiteRuntimesResponse>('/nodes/local/sites/runtimes').catch(() => null),
-      apiRequest<{ items: AppCatalogItem[] }>('/nodes/local/apps').catch(() => null),
-      apiRequest<DockerStatusResponse>('/nodes/local/docker/status').catch(() => null),
-      apiRequest<Fail2banStatusResponse>('/nodes/local/fail2ban/status').catch(() => null),
-      apiRequest<FTPStatusResponse>('/nodes/local/ftp/status').catch(() => null),
-      apiRequest<ECSStatusResponse>('/nodes/local/ecs/status').catch(() => null),
-      apiRequest<NetOptStatusResponse>('/nodes/local/netopt/status').catch(() => null)
-    ])
-    if (webRes) {
-      activeWebEngine.value = webRes.active_engine || 'nginx'
-      webEngines.value = webRes.engines || []
+  status.value = {}
+
+  async function load<T>(kind: CardKind, path: string, apply: (data: T) => void) {
+    try {
+      const data = await apiRequest<T>('/nodes/local/' + path)
+      if (request !== catalogRequest) return
+      apply(data)
+      status.value[kind] = 'ready'
+    } catch {
+      if (request !== catalogRequest) return
+      status.value[kind] = 'error'
     }
-    if (phpRes) phpData.value = phpRes
-    if (rtRes) runtimesData.value = rtRes
-    if (appRes) recipeApps.value = appRes.items || []
-    if (dkRes) dockerState.value = dkRes
-    if (f2bRes) fail2banState.value = f2bRes
-    if (ftpRes) ftpState.value = ftpRes
-    if (ecsRes) ecsState.value = ecsRes
-    if (netoptRes) netoptState.value = netoptRes
-  } finally {
-    loading.value = false
+    if (kind === 'recipe') catalogVisible.value = true
   }
+
+  await Promise.all([
+    load<{ items: AppCatalogItem[] }>('recipe', 'apps', data => { recipeApps.value = data.items || [] }),
+    load<{ active_engine: string; engines: WebEngineStatus[] }>('webserver', 'webserver', data => {
+      activeWebEngine.value = data.active_engine || 'nginx'
+      webEngines.value = data.engines || []
+    }),
+    load<PHPVersionListResponse>('php', 'php/versions', data => { phpData.value = data }),
+    load<SiteRuntimesResponse>('runtime', 'sites/runtimes', data => { runtimesData.value = data }),
+    load<DockerStatusResponse>('docker', 'docker/status', data => { dockerState.value = data }),
+    load<Fail2banStatusResponse>('fail2ban', 'fail2ban/status', data => { fail2banState.value = data }),
+    load<FTPStatusResponse>('ftp', 'ftp/status', data => { ftpState.value = data }),
+    load<ECSStatusResponse>('ecs', 'ecs/status', data => { ecsState.value = data }),
+    load<NetOptStatusResponse>('netopt', 'netopt/status', data => { netoptState.value = data })
+  ])
+  if (request === catalogRequest) loading.value = false
 }
 
 // --- Unified Card Model ---
@@ -962,7 +971,9 @@ onUnmounted(() => {
     </PageHeader>
 
     <n-card size="small">
-      <div class="store-filter-bar">
+      <div v-if="!catalogVisible" role="status">正在加载插件目录…</div>
+      <n-alert v-if="status.recipe === 'error'" type="warning">插件配方目录加载失败，列表可能不完整。请点击刷新重试。</n-alert>
+      <div v-if="catalogVisible" class="store-filter-bar">
         <div class="store-cat-pills" role="tablist" aria-label="插件分类">
           <button
             v-for="cat in categoryTabs"
@@ -988,11 +999,11 @@ onUnmounted(() => {
         />
       </div>
 
-      <div v-if="filteredCards.length === 0 && !loading" style="padding: 36px 0; text-align: center; color: var(--zp-text-muted)">
+      <div v-if="catalogVisible && filteredCards.length === 0 && !loading" style="padding: 36px 0; text-align: center; color: var(--zp-text-muted)">
         当前分类下暂无匹配的插件条目
       </div>
 
-      <n-grid v-else cols="1 m:2 l:3" responsive="screen" :x-gap="13" :y-gap="13" style="margin-top: 4px">
+      <n-grid v-else-if="catalogVisible" cols="1 m:2 l:3" responsive="screen" :x-gap="13" :y-gap="13" style="margin-top: 4px">
         <n-gi v-for="card in filteredCards" :key="card.key">
           <div class="plugin-card" :class="{ 'is-installed': card.installed, 'is-unsupported': !card.supported }">
             <div class="plugin-card-head">
@@ -1010,7 +1021,8 @@ onUnmounted(() => {
               </div>
 
               <div>
-                <n-tag v-if="!card.supported" size="small" type="error" :bordered="false">本系统不支持</n-tag>
+                <n-tag v-if="status[card.kind] !== 'ready'" size="small" :bordered="false">{{ status[card.kind] === 'error' ? '状态不可用' : '正在读取状态…' }}</n-tag>
+                <n-tag v-else-if="!card.supported" size="small" type="error" :bordered="false">本系统不支持</n-tag>
                 <n-tag v-else-if="card.installed && card.kind === 'ecs' && card.running" size="small" type="info" :bordered="false">
                   ● 测评中
                 </n-tag>
@@ -1029,7 +1041,7 @@ onUnmounted(() => {
               {{ !card.supported && card.unsupportedReason ? card.unsupportedReason : card.summary }}
             </p>
 
-            <div class="plugin-card-foot">
+            <div v-if="status[card.kind] === 'ready'" class="plugin-card-foot">
               <!-- 1. Web Server (Nginx / Caddy) -->
               <template v-if="card.kind === 'webserver' && card.engineId">
                 <template v-if="!card.installed">

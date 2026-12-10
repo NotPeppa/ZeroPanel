@@ -804,6 +804,21 @@ onUnmounted(() => {
   overflow-x: auto;
   padding-bottom: 2px;
   scrollbar-width: thin;
+  scrollbar-color: var(--zp-text-muted) transparent;
+}
+
+.snippets-cat-strip::-webkit-scrollbar {
+  height: 4px;
+  background: transparent;
+}
+
+.snippets-cat-strip::-webkit-scrollbar-thumb {
+  background: var(--zp-text-muted);
+  border-radius: 999px;
+}
+
+.snippets-cat-strip::-webkit-scrollbar-button {
+  display: none;
 }
 
 .snip-cat-pill {

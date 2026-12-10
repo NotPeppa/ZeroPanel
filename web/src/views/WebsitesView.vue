@@ -52,6 +52,12 @@ const message = useMessage()
 // --- WebServer Engine State ---
 const activeEngine = ref<'nginx' | 'caddy'>('nginx')
 const engines = ref<WebEngineStatus[]>([])
+const loadingEngines = ref(true)
+const engineCards = computed(() => (['nginx', 'caddy'] as const).map(id => ({
+  id,
+  name: id === 'nginx' ? 'Nginx' : 'Caddy',
+  ...engines.value.find(engine => engine.id === id)
+})))
 const switchingEngine = ref(false)
 
 // --- Async Task Watcher Modal ---
@@ -788,6 +794,7 @@ const currentOSPackages = computed(() =>
 
 // --- Data Loaders ---
 async function loadWebServer() {
+  loadingEngines.value = true
   try {
     const res = await apiRequest<{ active_engine: 'nginx' | 'caddy'; engines: WebEngineStatus[] }>(
       '/nodes/local/webserver'
@@ -795,7 +802,9 @@ async function loadWebServer() {
     activeEngine.value = res.active_engine || 'nginx'
     engines.value = res.engines || []
   } catch {
-    // ignore
+    engines.value = []
+  } finally {
+    loadingEngines.value = false
   }
 }
 
@@ -1845,7 +1854,7 @@ onUnmounted(() => {
           <n-button
             size="small"
             secondary
-            :loading="loadingSites || loadingCerts || loadingDNS || loadingExternalWeb"
+            :loading="loadingEngines || loadingSites || loadingCerts || loadingDNS || loadingExternalWeb"
             @click="refreshAllData"
           >
             <template #icon><ZpIcon name="refresh" :size="14" /></template>
@@ -1885,10 +1894,10 @@ onUnmounted(() => {
     <!-- Redesigned Dual-Engine Workbench & Health Overview -->
     <div class="web-workbench-grid">
       <div
-        v-for="eng in engines"
+        v-for="eng in engineCards"
         :key="eng.id"
         class="engine-card"
-        :class="{ 'is-active': activeEngine === eng.id }"
+        :class="{ 'is-active': eng.installed !== undefined && activeEngine === eng.id }"
       >
         <div class="engine-card-top">
           <div class="engine-brand-group">
@@ -1901,7 +1910,8 @@ onUnmounted(() => {
                 <span v-if="eng.version" class="engine-ver-chip zp-mono">v{{ eng.version.replace(/^v/i, '') }}</span>
               </div>
               <div class="engine-status-row">
-                <template v-if="eng.installed && activeEngine === eng.id">
+                <span v-if="eng.installed === undefined" role="status">{{ loadingEngines ? '正在读取引擎状态…' : '状态不可用，请刷新重试' }}</span>
+                <template v-else-if="eng.installed && activeEngine === eng.id">
                   <span class="live-dot" :class="eng.running ? 'is-up' : 'is-warn'"></span>
                   <span>{{ eng.running ? '主用网关运行中 · 接管 80/443' : '当前主用引擎 · 服务未启动' }}</span>
                 </template>
@@ -1917,12 +1927,12 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <span v-if="activeEngine === eng.id" class="engine-active-badge">
+          <span v-if="eng.installed !== undefined && activeEngine === eng.id" class="engine-active-badge">
             {{ eng.installed ? '当前主用' : '默认首选' }}
           </span>
         </div>
 
-        <div class="engine-card-foot">
+        <div v-if="eng.installed !== undefined" class="engine-card-foot">
           <div class="engine-foot-left">
             <n-button
               v-if="eng.installed || externalFilesMap[eng.id].length > 0"

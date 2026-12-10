@@ -63,6 +63,7 @@ type ServiceSpec struct {
 }
 
 type ServiceStatus struct {
+	Origin  string `json:"origin,omitempty"`
 	Name    string `json:"name"`
 	Running bool   `json:"running"`
 	Enabled bool   `json:"enabled"`

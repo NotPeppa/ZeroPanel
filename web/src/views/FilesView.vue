@@ -1037,7 +1037,7 @@ onMounted(() => {
         <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px">
           <div class="bc-bar">
             <template v-for="(bc, idx) in breadcrumbs" :key="bc.path">
-              <span class="bc-item" @click="navigateTo(bc.path)">{{ bc.name === '/' ? '根目录 /' : bc.name }}</span>
+              <span class="bc-item" @click="navigateTo(bc.path)">{{ bc.name === '/' ? '根目录' : bc.name }}</span>
               <span v-if="idx < breadcrumbs.length - 1" class="bc-sep">/</span>
             </template>
           </div>

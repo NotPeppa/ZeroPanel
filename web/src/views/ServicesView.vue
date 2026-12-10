@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { ref, onMounted, h } from 'vue'
+import { ref, computed, onMounted, h } from 'vue'
 import {
   NCard,
+  NRadioGroup,
+  NRadioButton,
   NSpace,
   NInput,
   NButton,
@@ -17,6 +19,9 @@ import PageHeader from '../components/PageHeader.vue'
 const message = useMessage()
 const initSystem = ref('-')
 const services = ref<ServiceStatusItem[]>([])
+const group = ref<'all' | 'user' | 'system'>('all')
+const groupNames = { all: '全部', user: '用户服务', system: '系统服务' } as const
+const visibleServices = computed(() => group.value === 'all' ? services.value : services.value.filter(s => s.origin === group.value))
 const searchQuery = ref('')
 const loading = ref(false)
 
@@ -38,6 +43,7 @@ const columns: DataTableColumns<ServiceStatusItem> = [
         { default: () => (row.running ? '运行中' : '未运行') }
       )
   },
+  { title: '来源', key: 'origin', width: 110, render: row => row.origin === 'user' || row.origin === 'system' ? groupNames[row.origin] : '来源未知' },
   { title: '详细状态', key: 'summary', width: 170 },
   {
     title: '服务控制',
@@ -155,6 +161,11 @@ onMounted(() => {
     </PageHeader>
 
     <n-card size="small">
+      <n-radio-group v-model:value="group" size="small" aria-label="按服务来源筛选" style="margin-bottom: 12px">
+        <n-radio-button v-for="(label, key) in groupNames" :key="key" :value="key">
+          {{ label }} ({{ key === 'all' ? services.length : services.filter(s => s.origin === key).length }})
+        </n-radio-button>
+      </n-radio-group>
       <div class="zp-toolbar" style="margin-bottom: 12px">
         <n-space>
           <n-input
@@ -174,7 +185,7 @@ onMounted(() => {
 
       <n-data-table
         :columns="columns"
-        :data="services"
+        :data="visibleServices"
         :loading="loading"
         :bordered="false"
         size="small"

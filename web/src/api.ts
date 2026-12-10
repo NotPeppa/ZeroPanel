@@ -213,6 +213,7 @@ export interface PortItem {
 }
 
 export interface ServiceStatusItem {
+  origin?: 'user' | 'system' | 'unknown'
   name: string
   running: boolean
   enabled: boolean

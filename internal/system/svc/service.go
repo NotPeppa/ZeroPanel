@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -213,24 +214,72 @@ func (m *systemdManager) Status(name string) (system.ServiceStatus, error) {
 
 func (m *systemdManager) List() ([]system.ServiceStatus, error) {
 	res, err := m.runner.Run(context.Background(), 15*time.Second,
-		"systemctl", "list-units", "--type=service", "--all", "--no-legend", "--no-pager")
+		"systemctl", "show", "--all", "--property=Id,ActiveState,SubState,FragmentPath,SourcePath", "*.service")
 	if err != nil {
 		return nil, err
 	}
 	var out []system.ServiceStatus
-	for _, line := range strings.Split(res.Stdout, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 4 {
+	for _, block := range strings.Split(res.Stdout, "\n\n") {
+		props := map[string]string{}
+		for _, line := range strings.Split(block, "\n") {
+			key, value, ok := strings.Cut(line, "=")
+			if ok {
+				props[key] = value
+			}
+		}
+		if !strings.HasSuffix(props["Id"], ".service") {
 			continue
 		}
-		unit := strings.TrimSuffix(fields[0], ".service")
+		path := props["FragmentPath"]
+		if props["SourcePath"] != "" {
+			path = props["SourcePath"]
+		}
 		out = append(out, system.ServiceStatus{
-			Name:    unit,
-			Running: fields[3] == "running",
-			Summary: fields[2] + "/" + fields[3],
+			Name:    strings.TrimSuffix(props["Id"], ".service"),
+			Running: props["SubState"] == "running",
+			Summary: props["ActiveState"] + "/" + props["SubState"],
+			Origin:  m.fileOrigin(path),
 		})
 	}
 	return out, nil
+}
+
+// Classify the effective definition, not the service account or an enablement symlink.
+func (m *systemdManager) fileOrigin(path string) string {
+	if path == "" {
+		return "unknown"
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolved
+	}
+	if strings.HasPrefix(path, "/usr/lib/systemd/") || strings.HasPrefix(path, "/lib/systemd/") || strings.HasPrefix(path, "/run/systemd/") {
+		return "system"
+	}
+	// Local units and legacy init scripts may still belong to a distro package.
+	if bin, err := exec.LookPath("dpkg-query"); err == nil {
+		res, err := m.runner.Run(context.Background(), 3*time.Second, bin, "-S", path)
+		if err == nil {
+			return "system"
+		}
+		if res != nil && strings.Contains(res.Stderr, "no path found matching pattern") {
+			return "user"
+		}
+		return "unknown"
+	}
+	if bin, err := exec.LookPath("rpm"); err == nil {
+		res, err := m.runner.Run(context.Background(), 3*time.Second, bin, "-qf", path)
+		if err == nil {
+			return "system"
+		}
+		if res != nil && strings.Contains(res.Stdout+res.Stderr, "not owned by any package") {
+			return "user"
+		}
+		return "unknown"
+	}
+	if strings.HasPrefix(path, "/usr/local/") || strings.HasPrefix(path, "/etc/systemd/system/") || strings.HasPrefix(path, "/opt/") {
+		return "user"
+	}
+	return "unknown"
 }
 
 func (m *systemdManager) Logs(name string, lines int) (string, error) {
@@ -331,11 +380,30 @@ func (m *openrcManager) Status(name string) (system.ServiceStatus, error) {
 	return st, nil
 }
 
+// Read apk ownership once: both packaged and locally written scripts live in /etc/init.d.
+func apkInitScripts(data string) map[string]bool {
+	files := map[string]bool{}
+	dir := ""
+	for _, line := range strings.Split(data, "\n") {
+		switch {
+		case line == "":
+			dir = ""
+		case strings.HasPrefix(line, "F:"):
+			dir = line[2:]
+		case dir == "etc/init.d" && strings.HasPrefix(line, "R:"):
+			files[line[2:]] = true
+		}
+	}
+	return files
+}
+
 func (m *openrcManager) List() ([]system.ServiceStatus, error) {
 	res, err := m.runner.Run(context.Background(), 15*time.Second, "rc-status", "-a")
 	if err != nil {
 		return nil, err
 	}
+	data, dbErr := os.ReadFile("/lib/apk/db/installed")
+	packaged := apkInitScripts(string(data))
 	var out []system.ServiceStatus
 	for _, line := range strings.Split(res.Stdout, "\n") {
 		line = strings.TrimSpace(line)
@@ -343,10 +411,19 @@ func (m *openrcManager) List() ([]system.ServiceStatus, error) {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) >= 2 {
+		if len(fields) >= 2 && strings.HasSuffix(line, "]") {
+			origin := "unknown"
+			if dbErr == nil && packaged[fields[0]] {
+				origin = "system"
+			} else if dbErr == nil {
+				if _, err := os.Stat(m.scriptPath(fields[0])); err == nil {
+					origin = "user"
+				}
+			}
 			state := strings.Trim(fields[len(fields)-1], "[]")
 			out = append(out, system.ServiceStatus{
 				Name:    fields[0],
+				Origin:  origin,
 				Running: state == "started",
 				Summary: state,
 			})

@@ -1,4 +1,4 @@
-VERSION ?= 0.1.8
+VERSION ?= 0.1.9
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILT   ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 LDFLAGS := -s -w \
