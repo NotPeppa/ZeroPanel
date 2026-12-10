@@ -901,6 +901,8 @@ export interface BackupArchiveItem {
 }
 
 export interface BackupListResponse {
+  rclone_installed?: boolean
+  remote_targets?: string[]
   items: BackupArchiveItem[]
   auto_enabled: boolean
   auto_schedule: string

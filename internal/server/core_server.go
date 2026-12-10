@@ -82,6 +82,7 @@ func NewCoreServer(opts Options) *CoreServer {
 			sb, _ = security.NewSealBox(mk)
 		}
 	}
+	opts.SealBox = sb
 	ntf := opts.Notify
 	if ntf == nil && opts.Store != nil {
 		ntf = notify.NewEngine(opts.Store, sb, notify.Hooks{})
@@ -287,6 +288,12 @@ func (s *CoreServer) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/lifecycle/backups/upload", s.requireReverified(s.handleUploadBackup))
 	s.mux.HandleFunc("DELETE /api/v1/lifecycle/backups/{name}", s.requireReverified(s.handleDeleteBackup))
 	s.mux.HandleFunc("PUT /api/v1/lifecycle/backups/schedule", s.requireReverified(s.handleUpdateBackupSchedule))
+	for _, method := range []string{"GET", "PUT", "DELETE"} {
+		s.mux.HandleFunc(method+" /api/v1/lifecycle/backups/remote/{target}/profile", s.requireReverified(s.handleBackupProfile))
+	}
+	s.mux.HandleFunc("POST /api/v1/lifecycle/backups/transport/install", s.requireReverified(s.handleInstallBackupTransport))
+	s.mux.HandleFunc("GET /api/v1/lifecycle/backups/remote/{target}/list", s.requireReverified(s.handleRemoteBackups))
+	s.mux.HandleFunc("POST /api/v1/lifecycle/backups/remote/{target}/{operation}", s.requireReverified(s.handleRemoteBackups))
 	s.mux.HandleFunc("POST /api/v1/lifecycle/backups/restore", s.requireReverified(s.handleRestoreBackup))
 
 	s.mux.HandleFunc("GET /api/v1/lifecycle/update/status", s.requireIdentityToken(s.handleUpdateStatus))

@@ -28,6 +28,7 @@ import {
   type TaskRecordItem
 } from '../api'
 import ZpIcon from './ZpIcon.vue'
+import BackupRemoteSettings from './BackupRemoteSettings.vue'
 
 const message = useMessage()
 
@@ -41,6 +42,31 @@ const keepCount = ref<number>(7)
 const savingSchedule = ref(false)
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const uploadingBackup = ref(false)
+const rcloneInstalled = ref(false)
+const remoteTargets = ref<string[]>([])
+const remote = ref('')
+const remoteKeys = ref<string[]>([])
+const browsingRemote = ref(false)
+const listingRemote = ref(false)
+async function browseRemote() {
+  const target = remote.value
+  browsingRemote.value = true
+  listingRemote.value = true
+  remoteKeys.value = []
+  try {
+    const res = await apiRequest<{items:string[]}>(`/lifecycle/backups/remote/${target}/list`)
+    if (target === remote.value) remoteKeys.value = res.items
+  } catch (err: any) { message.error(err?.message || '远端列表读取失败') }
+  finally { listingRemote.value = false }
+}
+async function transferRemote(operation: 'upload' | 'fetch', name: string) {
+  try {
+    const res = await apiRequest<{task_id?:string}>(`/lifecycle/backups/remote/${remote.value}/${operation}`, {method:'POST', body:JSON.stringify({name})})
+    browsingRemote.value = false
+    if (res.task_id) watchTask(res.task_id, loadBackups)
+    else { message.success('传输完成'); await loadBackups() }
+  } catch (err: any) { message.error(err?.message || '远端传输失败') }
+}
 
 // Restore modal
 const showRestoreModal = ref(false)
@@ -77,10 +103,11 @@ function watchTask(taskId: string, onDone?: () => void) {
         if (taskPollTimer) window.clearInterval(taskPollTimer)
         taskPollTimer = undefined
         if (res.task.status === 'success') {
-          message.success('面板完整备份已生成')
+          message.success('备份任务已完成')
           onDone?.()
         } else {
           message.error(res.task.error_msg || '备份任务失败')
+          void loadBackups()
         }
       }
     } catch {
@@ -166,6 +193,9 @@ async function loadBackups() {
   try {
     const res = await apiRequest<BackupListResponse>('/lifecycle/backups')
     backups.value = res.items || []
+    rcloneInstalled.value = !!res.rclone_installed
+    remoteTargets.value = res.remote_targets || []
+    if (!remoteTargets.value.includes(remote.value)) remote.value = ''
     autoEnabled.value = res.auto_enabled
     autoSchedule.value = res.auto_schedule || '30 2 * * *'
     keepCount.value = res.keep_count || 7
@@ -182,6 +212,7 @@ async function createBackupNow() {
       method: 'POST',
       body: JSON.stringify({
         password: backupPassword.value,
+        remote: remote.value,
         keep_count: keepCount.value || 0
       })
     })
@@ -492,6 +523,7 @@ const backupColumns: DataTableColumns<BackupArchiveItem> = [
         { size: 6 },
         {
           default: () => [
+            remote.value ? h(NButton, { size: 'tiny', secondary: true, onClick: () => transferRemote('upload', row.name) }, {default: () => '上传远端'}) : null,
             h(
               NButton,
               { size: 'tiny', secondary: true, onClick: () => downloadBackup(row) },
@@ -571,6 +603,24 @@ onUnmounted(() => {
         </n-space>
       </div>
 
+      <n-space align="center" wrap style="margin-bottom: 12px">
+        <BackupRemoteSettings :installed="rcloneInstalled" @changed="loadBackups" />
+        <span>手动备份目标</span>
+        <n-select v-model:value="remote" size="small" style="width: 190px" :options="[{label:'仅保存在本地',value:''}, ...remoteTargets.map(t => ({label:'本地 + ' + t.toUpperCase(),value:t}))]" />
+        <n-button size="small" :disabled="!remote || listingRemote" @click="browseRemote">浏览远端备份</n-button>
+        <small v-if="!remoteTargets.length">尚未配置异地存储；支持 S3、HTTPS WebDAV 和 FTPS。</small>
+      </n-space>
+      <n-modal v-model:show="browsingRemote" preset="card" :title="'远端归档 · ' + remote.toUpperCase()" style="max-width: 760px">
+        <p>下载会校验 SHA-256 并导入本地，不会覆盖同名文件。需要恢复时，再从本地列表选择。</p>
+        <div v-if="listingRemote">正在读取…</div>
+        <div v-else-if="!remoteKeys.length">未找到 ZeroPanel 上传的归档。</div>
+        <div v-else style="max-height: 55vh; overflow: auto">
+          <n-space v-for="key in remoteKeys" :key="key" align="center" justify="space-between">
+            <span :title="key">{{ key.slice(66) }}</span>
+            <n-button size="small" @click="transferRemote('fetch',key)">下载到本地</n-button>
+          </n-space>
+        </div>
+      </n-modal>
       <n-data-table :columns="backupColumns" :data="backups" :loading="loadingBackups" :bordered="false" size="small" />
     </n-card>
 

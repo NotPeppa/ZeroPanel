@@ -39,23 +39,43 @@ func (s *CoreServer) handleListBackups(w http.ResponseWriter, r *http.Request) {
 	}
 
 	WriteJSON(w, http.StatusOK, map[string]any{
-		"items":         items,
-		"auto_enabled":  autoEnabled == "true",
-		"auto_schedule": autoSched,
-		"keep_count":    keep,
+		"items":            items,
+		"remote_targets":   s.backupTargets(ctx),
+		"rclone_installed": lifecycle.RcloneInstalled(),
+		"auto_enabled":     autoEnabled == "true",
+		"auto_schedule":    autoSched,
+		"keep_count":       keep,
 	})
 }
 
 func (s *CoreServer) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	claims, _ := ClaimsFromContext(r.Context())
 	var req struct {
+		Remote    string `json:"remote"`
 		Password  string `json:"password"`
 		KeepCount int    `json:"keep_count"`
 	}
-	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		WriteError(w, 400, "INVALID_JSON", "请求格式无效", nil)
+		return
+	}
+	create := func(ctx context.Context) (*lifecycle.BackupArchiveInfo, error) {
+		info, err := lifecycle.CreateBackup(ctx, s.opts.ConfigPath, req.Password, req.KeepCount)
+		if err == nil && req.Remote != "" {
+			var profile *lifecycle.RemoteProfile
+			profile, err = s.backupProfile(ctx, req.Remote)
+			if err == nil {
+				err = lifecycle.UploadRemoteBackup(ctx, s.settings.CurrentConfig().Paths.DataDir, req.Remote, info.Name, profile)
+			}
+			if err != nil {
+				return info, fmt.Errorf("本地备份 %s 已生成；远端上传失败: %w", info.Name, err)
+			}
+		}
+		return info, err
+	}
 
 	if s.opts.Tasks == nil {
-		info, err := lifecycle.CreateBackup(r.Context(), s.opts.ConfigPath, req.Password, req.KeepCount)
+		info, err := create(r.Context())
 		if err != nil {
 			WriteError(w, http.StatusInternalServerError, "BACKUP_FAILED", err.Error(), nil)
 			return
@@ -68,7 +88,7 @@ func (s *CoreServer) handleCreateBackup(w http.ResponseWriter, r *http.Request) 
 	tRec, err := s.opts.Tasks.Submit(r.Context(), "panel.backup", "backup", claims.Username, func(bgCtx context.Context, logOut io.Writer, setProgress func(int)) error {
 		fmt.Fprintln(logOut, "Creating SQLite VACUUM INTO snapshot and bundling config.toml, secret.key, TLS & site certificates...")
 		setProgress(30)
-		info, err := lifecycle.CreateBackup(bgCtx, s.opts.ConfigPath, req.Password, req.KeepCount)
+		info, err := create(bgCtx)
 		if err != nil {
 			_ = s.opts.Store.WriteAudit(bgCtx, claims.Username, claims.ClientIP, "panel.backup", "panel", "failed", err.Error())
 			if s.notify != nil && s.notify.LoadPolicy(bgCtx).BackupFailEnabled {
@@ -101,6 +121,69 @@ func (s *CoreServer) handleCreateBackup(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	WriteJSON(w, http.StatusAccepted, map[string]any{"task_id": tRec.ID})
+}
+
+func (s *CoreServer) handleRemoteBackups(w http.ResponseWriter, r *http.Request) {
+	target := r.PathValue("target")
+	if r.Method == http.MethodGet {
+		profile, err := s.backupProfile(r.Context(), target)
+		if err != nil {
+			WriteError(w, 400, "PROFILE_FAILED", err.Error(), nil)
+			return
+		}
+		items, err := lifecycle.ListRemoteBackups(r.Context(), target, profile)
+		if err != nil {
+			WriteError(w, 502, "REMOTE_LIST_FAILED", err.Error(), nil)
+			return
+		}
+		WriteJSON(w, 200, map[string]any{"items": items})
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&req) != nil {
+		WriteError(w, 400, "INVALID_JSON", "无效归档请求", nil)
+		return
+	}
+	op := r.PathValue("operation")
+	if op != "upload" && op != "fetch" {
+		http.NotFound(w, r)
+		return
+	}
+	dir := s.settings.CurrentConfig().Paths.DataDir
+	claims, _ := ClaimsFromContext(r.Context())
+	run := func(ctx context.Context) error {
+		profile, err := s.backupProfile(ctx, target)
+		if err != nil {
+			return err
+		}
+		if op == "upload" {
+			err = lifecycle.UploadRemoteBackup(ctx, dir, target, req.Name, profile)
+		} else {
+			err = lifecycle.FetchRemoteBackup(ctx, dir, target, req.Name, profile)
+		}
+		status := "success"
+		if err != nil {
+			status = "failed"
+		}
+		_ = s.opts.Store.WriteAudit(ctx, claims.Username, claims.ClientIP, "panel.backup_remote_"+op, target, status, req.Name)
+		return err
+	}
+	if s.opts.Tasks != nil {
+		task, err := s.opts.Tasks.Submit(r.Context(), "panel.backup_remote_"+op, "backup", claims.Username, func(ctx context.Context, _ io.Writer, _ func(int)) error { return run(ctx) })
+		if err != nil {
+			WriteError(w, 500, "TASK_SUBMIT_FAILED", err.Error(), nil)
+			return
+		}
+		WriteJSON(w, 202, map[string]any{"task_id": task.ID})
+		return
+	}
+	if err := run(r.Context()); err != nil {
+		WriteError(w, 400, "TRANSFER_FAILED", err.Error(), nil)
+		return
+	}
+	WriteJSON(w, 200, map[string]bool{"ok": true})
 }
 
 func (s *CoreServer) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {

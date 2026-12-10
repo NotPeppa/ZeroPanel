@@ -22,6 +22,7 @@ import {
 } from 'naive-ui'
 import {
   apiRequest,
+  ApiError,
   getEntryBase,
   type PanelSettings,
   type PendingStateView,
@@ -52,6 +53,7 @@ const activeSubTab = ref(props.targetSubTab || 'panel')
 // --- Tab 1: Panel Settings ---
 const settingsLoading = ref(false)
 const savingSettings = ref(false)
+let savedEndpoint: Pick<PanelSettings, 'entry' | 'port' | 'tls_mode'> | undefined
 const panelName = ref('ZeroPanel')
 const panelLogo = ref('')
 const logoFileInputRef = ref<HTMLInputElement | null>(null)
@@ -83,6 +85,7 @@ async function loadPanelSettings() {
   settingsLoading.value = true
   try {
     const res = await apiRequest<PanelSettings>('/settings/panel')
+    savedEndpoint = { entry: res.entry, port: res.port, tls_mode: res.tls_mode }
     panelName.value = res.panel_name || 'ZeroPanel'
     panelLogo.value = res.panel_logo || ''
     listen.value = res.listen
@@ -137,8 +140,7 @@ function randomizeEntry() {
 
 async function savePanelSettings() {
   savingSettings.value = true
-  const prevEntry = getEntryBase()
-  const prevPort = Number(window.location.port || (window.location.protocol === 'https:' ? 443 : 80))
+  const previous = savedEndpoint
 
   try {
     const res = await apiRequest<{
@@ -170,13 +172,15 @@ async function savePanelSettings() {
       })
     })
 
+    if (!res.pending) throw new Error('未收到完整的保存响应')
+    emit('pending-updated', res.pending)
+    savedEndpoint = { entry: res.new_entry, port: res.new_port, tls_mode: res.new_tls_mode }
     const effectiveName = res.panel_name || (panelName.value || '').trim() || 'ZeroPanel'
     const effectiveLogo = res.panel_logo !== undefined ? res.panel_logo : (panelLogo.value || '').trim()
     panelName.value = effectiveName
     panelLogo.value = effectiveLogo
     emit('panel-name-changed', effectiveName)
     setCustomPanelLogo(effectiveLogo)
-    emit('pending-updated', res.pending)
     if (!res.pending.active) {
       message.success('面板偏好设置已保存生效')
       return
@@ -184,7 +188,7 @@ async function savePanelSettings() {
 
     // If entry, port, or scheme changed, navigate browser to new URL so admin confirms reachability within 60s!
     const nextProto = res.new_tls_mode === 'off' ? 'http:' : 'https:'
-    if (res.new_entry !== prevEntry || res.new_port !== prevPort || nextProto !== window.location.protocol) {
+    if (previous && (res.new_entry !== previous.entry || res.new_port !== previous.port || (previous.tls_mode === 'off') !== (res.new_tls_mode === 'off'))) {
       const targetURL = `${nextProto}//${window.location.hostname}:${res.new_port}${res.new_entry}/`
       message.warning('访问入口或端口已变更，正在跳转至新地址进行 60 秒确认...')
       window.setTimeout(() => {
@@ -195,6 +199,24 @@ async function savePanelSettings() {
 
     message.warning('新配置已临时生效，请在顶部横幅 60 秒倒计时内点击【确认保留修改】！')
   } catch (err: any) {
+    // Restarting the gateway can drop the POST response after Core applied the change.
+    // Reconcile with read-only requests; never replay the write or confirm on the user's behalf.
+    if (!(err instanceof ApiError) || err.status >= 500) {
+      for (const delay of [300, 800, 1600, 3000]) {
+        await new Promise(resolve => setTimeout(resolve, delay))
+        try {
+          const state = await apiRequest<PanelSettings>('/settings/panel')
+          if (state.pending?.active) {
+            savedEndpoint = { entry: state.entry, port: state.port, tls_mode: state.tls_mode }
+            emit('pending-updated', state.pending)
+            message.warning('检测到待确认配置，请在顶部横幅确认保留。')
+            return
+          }
+        } catch (readError) {
+          if (readError instanceof ApiError && readError.status < 500) break
+        }
+      }
+    }
     message.error(err?.message || '保存设置失败')
   } finally {
     savingSettings.value = false

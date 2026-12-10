@@ -1345,29 +1345,29 @@ onUnmounted(() => {
         </div>
       </n-layout-header>
 
+      <n-alert
+        v-if="pendingState.active"
+        type="warning"
+        title="面板访问配置待确认（60 秒防锁死自动回滚保护）"
+        style="flex: none"
+      >
+        <n-space align="center" justify="space-between" wrap>
+          <span>
+            新配置已热重载生效，请在 <strong class="zp-tabular">{{ countdownSec }} 秒</strong> 内确认保留修改；若超时未响应，系统将自动恢复旧配置。
+          </span>
+          <n-space>
+            <n-button size="small" type="warning" secondary :loading="confirmingPending" @click="rollbackPendingChange">
+              立即回滚
+            </n-button>
+            <n-button size="small" type="primary" :loading="confirmingPending" @click="confirmPendingChange">
+              确认保留修改
+            </n-button>
+          </n-space>
+        </n-space>
+      </n-alert>
+
       <n-layout-content class="shell-content" :native-scrollbar="true">
         <div class="content-container">
-          <n-alert
-            v-if="pendingState.active"
-            type="warning"
-            title="面板访问配置待确认（60 秒防锁死自动回滚保护）"
-            style="margin-bottom: 18px"
-          >
-            <n-space align="center" justify="space-between" wrap>
-              <span>
-                新配置已热重载生效，请在 <strong class="zp-tabular">{{ countdownSec }} 秒</strong> 内确认保留修改；若超时未响应，系统将自动恢复旧配置。
-              </span>
-              <n-space>
-                <n-button size="small" type="warning" secondary :loading="confirmingPending" @click="rollbackPendingChange">
-                  立即回滚
-                </n-button>
-                <n-button size="small" type="primary" :loading="confirmingPending" @click="confirmPendingChange">
-                  确认保留修改
-                </n-button>
-              </n-space>
-            </n-space>
-          </n-alert>
-
           <!-- OVERVIEW DASHBOARD -->
           <div v-if="activeTab === 'overview'" class="zp-page">
             <n-grid cols="1 s:2 m:4" responsive="screen" :x-gap="14" :y-gap="14">
