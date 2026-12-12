@@ -243,6 +243,17 @@ func RunCore(cfgPath string) error {
 		}
 	}()
 
+	monitorCtx, stopMonitor := context.WithCancel(ctx)
+	monitorDone := make(chan struct{})
+	go func() {
+		defer close(monitorDone)
+		coreSrv.RunWebsiteMonitorAlerts(monitorCtx)
+	}()
+	defer func() {
+		stopMonitor()
+		<-monitorDone
+	}()
+
 	logger.Info("zeropanel core ready",
 		"listen", cfg.ListenAddr(),
 		"role", cfg.Node.Role,
@@ -455,6 +466,11 @@ func (g *gatewayController) superviseLoop(ctx context.Context, listenerFile *os.
 			"PATH=/usr/local/sbin:/usr/local/bin:/sbin:/bin:/usr/sbin:/usr/bin",
 			"LANG=C",
 			"ZP_CONFIG=" + g.cfgPath,
+		}
+		for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+			if value, ok := os.LookupEnv(key); ok {
+				cmd.Env = append(cmd.Env, key+"="+value)
+			}
 		}
 		if g.dropPrivs {
 			cmd.SysProcAttr = &syscall.SysProcAttr{

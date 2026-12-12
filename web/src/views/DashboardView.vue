@@ -66,9 +66,11 @@ import DockerView from './DockerView.vue'
 import NodesView from './NodesView.vue'
 import NotificationsView from './NotificationsView.vue'
 import ProfileView from './ProfileView.vue'
+import WebsiteMonitorsView from './WebsiteMonitorsView.vue'
 
 type TabKey =
   | 'overview'
+  | 'website-monitors'
   | 'store'
   | 'websites'
   | 'php'
@@ -108,6 +110,7 @@ const emit = defineEmits<{
 const ACTIVE_TAB_STORAGE_KEY = 'zp.activeTab'
 const VALID_TABS: ReadonlySet<TabKey> = new Set<TabKey>([
   'overview',
+  'website-monitors',
   'store',
   'websites',
   'php',
@@ -713,6 +716,7 @@ const menuOptions = computed<MenuOption[]>(() => {
   if (ps.websites_ready) {
     webChildren.push({ label: '网站与证书', key: 'websites', icon: renderZpIcon('globe', 17) })
   }
+  webChildren.push({ label: '网站可用性监控', key: 'website-monitors', icon: renderZpIcon('activity', 17) })
   if (ps.php_installed) {
     webChildren.push({ label: 'PHP 运行时', key: 'php', icon: renderZpIcon('code', 17) })
   }
@@ -772,17 +776,13 @@ const menuOptions = computed<MenuOption[]>(() => {
         { label: '系统概览', key: 'overview', icon: renderZpIcon('dashboard', 17) },
         { label: '插件商店', key: 'store', icon: renderZpIcon('store', 17) }
       ]
-    }
-  ]
-  if (webChildren.length > 0) {
-    groups.push({
+    },
+    {
       type: 'group',
       label: '应用与建站',
       key: 'grp-web',
       children: webChildren
-    })
-  }
-  groups.push(
+    },
     {
       type: 'group',
       label: '主机运维',
@@ -795,7 +795,7 @@ const menuOptions = computed<MenuOption[]>(() => {
       key: 'grp-sec',
       children: secChildren
     }
-  )
+  ]
   return groups
 })
 
@@ -1959,6 +1959,10 @@ onUnmounted(() => {
               @open-module="openModuleFromStore"
               @plugins-changed="refreshPluginSummary"
             />
+          </template>
+
+          <template v-else-if="activeTab === 'website-monitors'">
+            <WebsiteMonitorsView />
           </template>
 
           <template v-else-if="activeTab === 'websites'">

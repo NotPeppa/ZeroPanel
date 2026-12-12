@@ -179,6 +179,7 @@ const CHANNEL_CATALOG: ChannelMeta[] = [
 ]
 
 const EVENT_CATEGORIES = [
+  { value: 'website', label: '网站可用性故障 / 恢复' },
   { value: 'resource', label: '主机资源阈值 (CPU / 内存 / 磁盘 / 网络速率)' },
   { value: 'cert', label: 'SSL 证书到期与续期异常' },
   { value: 'cron', label: '系统计划任务失败 / 超时' },
@@ -922,6 +923,7 @@ function severityTag(sev: string) {
 function categoryText(cat: string): string {
   const map: Record<string, string> = {
     resource: '资源监控',
+    website: '网站可用性',
     cert: 'SSL 证书',
     cron: '计划任务',
     backup: '面板备份',
@@ -1795,6 +1797,7 @@ onMounted(() => {
                 :options="[
                   { label: '全部分类', value: '' },
                   { label: '资源监控', value: 'resource' },
+                  { label: '网站可用性', value: 'website' },
                   { label: 'SSL 证书', value: 'cert' },
                   { label: '计划任务', value: 'cron' },
                   { label: '面板备份', value: 'backup' },

@@ -166,6 +166,7 @@ func RunChild(cfgPath string) error {
 	}
 
 	gw.tlsFingerprint = fingerprint
+	go gw.runWebsiteProbes(ctx)
 
 	httpSrv := &http.Server{
 		Handler:           gw,

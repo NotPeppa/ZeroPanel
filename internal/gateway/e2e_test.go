@@ -49,6 +49,7 @@ import (
 	sysExec "github.com/NotPeppa/ZeroPanel/internal/system/exec"
 	"github.com/NotPeppa/ZeroPanel/internal/system/platform"
 	"github.com/NotPeppa/ZeroPanel/internal/task"
+	"github.com/NotPeppa/ZeroPanel/internal/uptime"
 )
 
 type testHarness struct {
@@ -1839,6 +1840,22 @@ func TestM9MultiServerEnrollYamuxTunnelForwardingWSAndRevoke(t *testing.T) {
 	}
 	if !online {
 		t.Fatalf("agent %s did not establish online yamux tunnel within timeout", nodeID)
+	}
+
+	// Exercise the Agent's probe endpoint over the real yamux tunnel against a local site.
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer site.Close()
+	targets, err := json.Marshal([]uptime.Target{{ID: 1, URL: site.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeCtx, stopProbe := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopProbe()
+	results := master.gw.TunnelHub().ProbeWebsites(probeCtx, nodeID, targets)
+	if results[1].Status != "ok" || results[1].Code != http.StatusNoContent {
+		t.Fatalf("expected Agent website probe response, got %+v", results)
 	}
 
 	// 3b. Verify on-demand `/nodes?refresh=1` populates enriched child-node telemetry for System Overview

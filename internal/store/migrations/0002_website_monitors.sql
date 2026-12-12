@@ -1,0 +1,8 @@
+CREATE TABLE website_monitors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    url TEXT NOT NULL UNIQUE,
+    snapshot TEXT NOT NULL DEFAULT '{}',
+    round_at INTEGER NOT NULL DEFAULT 0,
+    alerting INTEGER NOT NULL DEFAULT 0
+);

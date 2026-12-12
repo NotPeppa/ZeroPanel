@@ -71,6 +71,8 @@ type CoreServer struct {
 	localAddrIP   string
 	localAddrExp  time.Time
 
+	websiteMonitorWake chan struct{}
+
 	tunnelNonceMu sync.Mutex
 	tunnelNonces  map[string]int64
 }
@@ -88,13 +90,14 @@ func NewCoreServer(opts Options) *CoreServer {
 		ntf = notify.NewEngine(opts.Store, sb, notify.Hooks{})
 	}
 	s := &CoreServer{
-		opts:          opts,
-		mux:           http.NewServeMux(),
-		notify:        ntf,
-		oidc:          auth.NewOIDCManager(opts.Store, sb),
-		onlineNodes:   make(map[string]time.Time),
-		nodeTelemetry: make(map[string]node.AgentTelemetrySnapshot),
-		tunnelNonces:  make(map[string]int64),
+		opts:               opts,
+		mux:                http.NewServeMux(),
+		notify:             ntf,
+		oidc:               auth.NewOIDCManager(opts.Store, sb),
+		onlineNodes:        make(map[string]time.Time),
+		nodeTelemetry:      make(map[string]node.AgentTelemetrySnapshot),
+		tunnelNonces:       make(map[string]int64),
+		websiteMonitorWake: make(chan struct{}, 1),
 	}
 	s.settings = NewPanelSettingsCoordinator(
 		opts.ConfigPath,
@@ -198,6 +201,8 @@ func (s *CoreServer) requireReverified(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *CoreServer) registerRoutes() {
+	s.registerWebsiteMonitorRoutes()
+
 	// Internal health & local root CLI endpoints
 	s.mux.HandleFunc("GET /_health", s.handleHealth)
 	s.mux.HandleFunc("GET /_cli/status", s.handleCLIStatus)

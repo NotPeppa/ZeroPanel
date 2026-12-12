@@ -553,6 +553,7 @@ func RunAgentTunnelLoop(ctx context.Context, cfg *config.Config, logger *slog.Lo
 		Transport: coreTrans,
 	}
 
+	agentHandler := withWebsiteProbes(coreProxy)
 	var clockOffsetSec atomic.Int64
 	backoff := 500 * time.Millisecond
 	for {
@@ -560,7 +561,7 @@ func RunAgentTunnelLoop(ctx context.Context, cfg *config.Config, logger *slog.Lo
 			return nil
 		}
 		started := time.Now()
-		err := connectAndServeAgentOnce(ctx, cfg, coreProxy, logger, &clockOffsetSec, time.Now)
+		err := connectAndServeAgentOnce(ctx, cfg, agentHandler, logger, &clockOffsetSec, time.Now)
 		if ctx.Err() != nil {
 			return nil
 		}
