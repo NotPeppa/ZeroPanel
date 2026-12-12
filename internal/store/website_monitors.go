@@ -113,7 +113,34 @@ func (s *Store) DeleteWebsiteMonitor(ctx context.Context, id int64) error {
 	return err
 }
 
+func (s *Store) GetWebsiteMonitorRound(ctx context.Context, id int64, checkedAt time.Time) (uptime.Snapshot, error) {
+	var nodes sql.NullString
+	err := s.db.QueryRowContext(ctx, `
+		SELECT detail.nodes
+		FROM website_monitors AS monitor
+		JOIN json_each(monitor.history) AS round
+		LEFT JOIN website_monitor_round_nodes AS detail
+		    ON detail.monitor_id = monitor.id AND detail.checked_at = :checked_at
+		WHERE monitor.id = :id AND json_extract(round.value, '$.checked_at') = :checked_at`,
+		sql.Named("id", id), sql.Named("checked_at", checkedAt.UTC().Format(time.RFC3339Nano))).Scan(&nodes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return uptime.Snapshot{}, ErrNotFound
+	}
+	if err != nil {
+		return uptime.Snapshot{}, err
+	}
+	snapshot := uptime.Snapshot{CheckedAt: checkedAt.UTC()}
+	if nodes.Valid {
+		if err := json.Unmarshal([]byte(nodes.String), &snapshot.Nodes); err != nil {
+			return uptime.Snapshot{}, err
+		}
+		snapshot.Normalize()
+	}
+	return snapshot, nil
+}
+
 func (s *Store) SaveWebsiteMonitorSnapshot(ctx context.Context, id int64, round time.Time, snapshot uptime.Snapshot) error {
+	snapshot.CheckedAt = snapshot.CheckedAt.UTC()
 	data, err := json.Marshal(snapshot)
 	if err != nil {
 		return err
@@ -127,7 +154,12 @@ func (s *Store) SaveWebsiteMonitorSnapshot(ctx context.Context, id int64, round 
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 		UPDATE website_monitors
 		SET snapshot = :snapshot, round_at = :round_at,
 		    history = json_insert(
@@ -137,7 +169,20 @@ func (s *Store) SaveWebsiteMonitorSnapshot(ctx context.Context, id int64, round 
 		WHERE id = :id AND round_at < :round_at`,
 		sql.Named("snapshot", string(data)), sql.Named("round_at", round.UnixMilli()),
 		sql.Named("history_size", WebsiteMonitorHistorySize), sql.Named("sample", string(history)), sql.Named("id", id))
-	return err
+	if err != nil {
+		return err
+	}
+	count, err := res.RowsAffected()
+	if err != nil || count == 0 {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO website_monitor_round_nodes (monitor_id, checked_at, nodes)
+		VALUES (?, json_extract(?, '$.checked_at'), COALESCE(json_extract(?, '$.nodes'), '[]'))`, id, string(data), string(data))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) SetWebsiteMonitorAlerting(ctx context.Context, target uptime.Target, alerting bool) error {

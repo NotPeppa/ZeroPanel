@@ -19,11 +19,34 @@ import (
 
 func (s *CoreServer) registerWebsiteMonitorRoutes() {
 	s.mux.HandleFunc("GET /api/v1/website-monitors", s.requireIdentityToken(s.handleListWebsiteMonitors))
+	s.mux.HandleFunc("GET /api/v1/website-monitors/{id}/round", s.requireIdentityToken(s.handleGetWebsiteMonitorRound))
 	s.mux.HandleFunc("POST /api/v1/website-monitors", s.requireReverified(s.handleSaveWebsiteMonitor))
 	s.mux.HandleFunc("PUT /api/v1/website-monitors/{id}", s.requireReverified(s.handleSaveWebsiteMonitor))
 	s.mux.HandleFunc("DELETE /api/v1/website-monitors/{id}", s.requireReverified(s.handleDeleteWebsiteMonitor))
 	s.mux.HandleFunc("GET "+uptime.PlanPath, s.handleWebsiteMonitorPlan)
 	s.mux.HandleFunc("POST "+uptime.ReportPath, s.handleWebsiteMonitorReport)
+}
+
+func (s *CoreServer) handleGetWebsiteMonitorRound(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		WriteError(w, http.StatusBadRequest, "INVALID_ID", "无效的监控 ID", nil)
+		return
+	}
+	checkedAt, err := time.Parse(time.RFC3339Nano, r.URL.Query().Get("checked_at"))
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_ROUND", "无效的探测时间", nil)
+		return
+	}
+	snapshot, err := s.opts.Store.GetWebsiteMonitorRound(r.Context(), id, checkedAt)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		WriteError(w, http.StatusNotFound, "ROUND_NOT_FOUND", "这一轮探测已不在历史记录中", nil)
+	case err != nil:
+		WriteError(w, http.StatusInternalServerError, "DB_ERROR", "读取节点详情失败", nil)
+	default:
+		WriteJSON(w, http.StatusOK, snapshot)
+	}
 }
 
 func (s *CoreServer) handleListWebsiteMonitors(w http.ResponseWriter, r *http.Request) {

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -138,6 +139,33 @@ func TestWebsiteMonitorMajorityAndRecovery(t *testing.T) {
 	if before.Name != "renamed" || before.Snapshot.Failed != 3 || !before.Alerting || len(before.History) != step {
 		t.Fatalf("rename should preserve monitoring state: %+v", before)
 	}
+	readRound := func(checkedAt time.Time, wantStatus int) uptime.Snapshot {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/website-monitors/1/round?checked_at="+url.QueryEscape(checkedAt.Format(time.RFC3339Nano)), nil)
+		req.SetPathValue("id", "1")
+		res := httptest.NewRecorder()
+		server.handleGetWebsiteMonitorRound(res, req)
+		if res.Code != wantStatus {
+			t.Fatalf("read round returned %d, want %d: %s", res.Code, wantStatus, res.Body)
+		}
+		var snapshot uptime.Snapshot
+		if wantStatus == http.StatusOK && json.Unmarshal(res.Body.Bytes(), &snapshot) != nil {
+			t.Fatalf("invalid round response: %s", res.Body)
+		}
+		return snapshot
+	}
+	firstRound := before.History[0].CheckedAt
+	historical := readRound(firstRound, http.StatusOK)
+	if !historical.CheckedAt.Equal(firstRound) || historical.Failed != 2 || historical.Unknown != 1 || len(historical.Nodes) != 4 {
+		t.Fatalf("expected the selected round, got %+v", historical)
+	}
+	if _, err := db.DB().ExecContext(ctx, "DELETE FROM website_monitor_round_nodes WHERE monitor_id = ? AND checked_at = ?",
+		id, firstRound.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if historical := readRound(firstRound, http.StatusOK); historical.Nodes != nil {
+		t.Fatalf("summary-only round unexpectedly had node results: %+v", historical)
+	}
 
 	oldRound := time.Now().Add(-time.Millisecond)
 	update(`{"name":"renamed","url":"http://intranet/health"}`, http.StatusOK)
@@ -155,6 +183,7 @@ func TestWebsiteMonitorMajorityAndRecovery(t *testing.T) {
 		item.Snapshot.Verdict() != "pending" || item.Alerting || len(item.History) != 0 {
 		t.Fatalf("changed URL should wait for its own probe results: %+v", item)
 	}
+	readRound(firstRound, http.StatusNotFound)
 
 	newStart := time.Now().Add(time.Second).Truncate(time.Millisecond)
 	snapshot := before.Snapshot
@@ -177,4 +206,12 @@ func TestWebsiteMonitorMajorityAndRecovery(t *testing.T) {
 		!history[len(history)-1].CheckedAt.Equal(snapshot.CheckedAt) {
 		t.Fatalf("history should retain the newest unique rounds: %+v", history)
 	}
+	var nodeRounds int
+	if err := db.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM website_monitor_round_nodes WHERE monitor_id = ?", id).Scan(&nodeRounds); err != nil {
+		t.Fatal(err)
+	}
+	if nodeRounds != len(history) {
+		t.Fatalf("expected %d retained round details, got %d", len(history), nodeRounds)
+	}
+	readRound(newStart, http.StatusNotFound)
 }

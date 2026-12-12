@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed } from 'vue'
 
 export interface WebsiteProbeRound {
   checked_at: string
@@ -13,8 +13,7 @@ const props = defineProps<{
   limit: number
 }>()
 
-const selectedTime = ref<string>()
-const selectedRound = computed(() => props.rounds.find((round) => round.checked_at === selectedTime.value))
+const emit = defineEmits<{ (event: 'view-round', round: WebsiteProbeRound): void }>()
 const totals = computed(() => props.rounds.reduce((sum, round) => ({
   succeeded: sum.succeeded + round.succeeded,
   failed: sum.failed + round.failed,
@@ -31,23 +30,20 @@ function roundTone(round: WebsiteProbeRound) {
 
 function describeRound(round: WebsiteProbeRound) {
   const date = new Date(round.checked_at).toLocaleString()
-  return `${date} · 成功 ${round.succeeded} · 失败 ${round.failed} · 未知 ${round.unknown}`
-}
-
-function selectRound(round: WebsiteProbeRound) {
-  selectedTime.value = selectedTime.value === round.checked_at ? undefined : round.checked_at
+  return `${date} · 成功 ${round.succeeded} · 失败 ${round.failed} · 未知 ${round.unknown} · 查看本轮节点`
 }
 </script>
 
 <template>
   <section class="request-history" aria-label="请求记录">
     <div class="history-heading">
-      <span>请求记录 <span class="history-window">最近 {{ limit }} 轮</span></span>
-      <div class="history-counts">
+      <span class="history-title">请求记录 <span class="history-window">最近 {{ limit }} 轮</span></span>
+      <div v-if="rounds.length" class="history-counts">
         <span class="count-success">成功 {{ totals.succeeded }}</span>
         <span class="count-failure">失败 {{ totals.failed }}</span>
         <span v-if="totals.unknown">未知 {{ totals.unknown }}</span>
       </div>
+      <span v-else class="history-window">暂无记录</span>
     </div>
     <div class="history-strip" :style="{ gridTemplateColumns: `repeat(${limit}, minmax(0, 1fr))` }">
       <span
@@ -64,22 +60,20 @@ function selectRound(round: WebsiteProbeRound) {
         :class="`is-${roundTone(round)}`"
         :title="describeRound(round)"
         :aria-label="describeRound(round)"
-        :aria-pressed="selectedTime === round.checked_at"
-        @click="selectRound(round)"
+        aria-haspopup="dialog"
+        @click="emit('view-round', round)"
       />
-    </div>
-    <div class="history-detail" :title="selectedRound && describeRound(selectedRound)" aria-live="polite">
-      <span v-if="selectedRound">{{ describeRound(selectedRound) }}</span>
-      <span v-else-if="!rounds.length">暂无请求记录</span>
     </div>
   </section>
 </template>
 
 <style scoped>
 .request-history {
-  flex-shrink: 0;
-  max-width: 560px;
   margin-top: 14px;
+  padding: 9px 10px 6px;
+  border: 1px solid var(--zp-border);
+  border-radius: 8px;
+  background: var(--zp-bg-elevated);
   color: var(--zp-text-secondary);
   font-size: 12px;
 }
@@ -92,12 +86,12 @@ function selectRound(round: WebsiteProbeRound) {
 }
 .history-heading {
   justify-content: space-between;
-  margin-bottom: 6px;
 }
+.history-title { font-weight: 600; }
 .history-window {
-  margin-inline-start: 4px;
-  color: var(--zp-text-muted);
+  font-weight: 400;
 }
+.history-title .history-window { margin-inline-start: 4px; }
 .history-counts {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -109,31 +103,30 @@ function selectRound(round: WebsiteProbeRound) {
   gap: clamp(2px, 0.35vw, 4px);
 }
 .history-cell {
-  display: block;
-  height: 16px;
+  display: grid;
+  align-items: center;
+  height: 27px;
   min-width: 0;
   padding: 0;
   border: 0;
+  background: transparent;
+}
+.history-cell::before {
+  content: '';
+  height: 11px;
   border-radius: 3px;
+  background: var(--cell-color);
 }
 button.history-cell { cursor: pointer; }
-button.history-cell:hover,
-button.history-cell:focus-visible,
-button.history-cell[aria-pressed='true'] {
-  outline: 1px solid var(--zp-text-secondary);
+button.history-cell:focus-visible { outline: none; }
+button.history-cell:hover::before,
+button.history-cell:focus-visible::before {
+  outline: 1px solid var(--zp-text-primary);
   outline-offset: 1px;
 }
-.is-empty { background: var(--zp-code-bg); }
-.is-up { background: var(--zp-emerald); }
-.is-partial { background: var(--zp-amber); }
-.is-down { background: var(--zp-rose); }
-.is-unknown { background: var(--zp-text-muted); }
-.history-detail {
-  min-height: 18px;
-  margin-top: 6px;
-  overflow: hidden;
-  line-height: 18px;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
+.is-empty { --cell-color: var(--zp-code-bg); }
+.is-up { --cell-color: var(--zp-emerald); }
+.is-partial { --cell-color: var(--zp-amber); }
+.is-down { --cell-color: var(--zp-rose); }
+.is-unknown { --cell-color: var(--zp-text-muted); }
 </style>
