@@ -38,8 +38,20 @@ type Certificate struct {
 	AutoRenew       bool      `json:"auto_renew"`
 	LastRenewStatus string    `json:"last_renew_status"`
 	LastRenewError  string    `json:"last_renew_error"`
+	SyncSourceKey   string    `json:"sync_source_key,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+type CertSyncTarget struct {
+	CertID       int64  `json:"cert_id"`
+	NodeID       string `json:"node_id"`
+	AutoSync     bool   `json:"auto_sync"`
+	RemoteCertID int64  `json:"remote_cert_id"`
+	LastStatus   string `json:"last_status"`
+	LastError    string `json:"last_error"`
+	LastSyncedAt string `json:"last_synced_at"`
+	UpdatedAt    string `json:"updated_at"`
 }
 
 type Site struct {
@@ -260,11 +272,11 @@ func (s *Store) CreateCertificate(ctx context.Context, c *Certificate) (*Certifi
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO certificates (
 			name, domains, source, challenge_type, dns_account_id, acme_email, acme_directory, acct_key_enc,
-			cert_path, key_path, issuer, not_before, not_after, auto_renew, last_renew_status, last_renew_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			cert_path, key_path, issuer, not_before, not_after, auto_renew, last_renew_status, last_renew_error, sync_source_key, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.Name, string(domBytes), c.Source, c.ChallengeType, c.DNSAccountID, c.ACMEEmail, c.ACMEDirectory, c.AcctKeyEnc,
 		c.CertPath, c.KeyPath, c.Issuer, c.NotBefore.UTC().Format(time.RFC3339), c.NotAfter.UTC().Format(time.RFC3339),
-		autoInt, c.LastRenewStatus, c.LastRenewError, nowStr, nowStr)
+		autoInt, c.LastRenewStatus, c.LastRenewError, c.SyncSourceKey, nowStr, nowStr)
 	if err != nil {
 		return nil, err
 	}
@@ -295,11 +307,41 @@ func (s *Store) UpdateCertificateFilesAndValidity(ctx context.Context, c *Certif
 	return err
 }
 
+func (s *Store) UpdateCertificateContent(ctx context.Context, c *Certificate) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	domBytes, _ := json.Marshal(c.Domains)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE certificates SET
+			name = ?, domains = ?, cert_path = ?, key_path = ?, issuer = ?,
+			not_before = ?, not_after = ?, updated_at = ?
+		 WHERE id = ?`,
+		c.Name, string(domBytes), c.CertPath, c.KeyPath, c.Issuer,
+		c.NotBefore.UTC().Format(time.RFC3339), c.NotAfter.UTC().Format(time.RFC3339), nowStr, c.ID)
+	return err
+}
+
 func (s *Store) GetCertificate(ctx context.Context, id int64) (*Certificate, error) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, name, domains, source, challenge_type, dns_account_id, acme_email, acme_directory, acct_key_enc,
-		        cert_path, key_path, issuer, not_before, not_after, auto_renew, last_renew_status, last_renew_error, created_at, updated_at
+		        cert_path, key_path, issuer, not_before, not_after, auto_renew, last_renew_status, last_renew_error, sync_source_key, created_at, updated_at
 		 FROM certificates WHERE id = ?`, id)
+	c, err := scanCert(row)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = s.SyncCertificateFromDisk(ctx, c)
+	return c, nil
+}
+
+func (s *Store) GetCertificateBySyncSourceKey(ctx context.Context, syncSourceKey string) (*Certificate, error) {
+	syncSourceKey = strings.TrimSpace(syncSourceKey)
+	if syncSourceKey == "" {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRowContext(ctx,
+		`SELECT id, name, domains, source, challenge_type, dns_account_id, acme_email, acme_directory, acct_key_enc,
+		        cert_path, key_path, issuer, not_before, not_after, auto_renew, last_renew_status, last_renew_error, sync_source_key, created_at, updated_at
+		 FROM certificates WHERE sync_source_key = ? LIMIT 1`, syncSourceKey)
 	c, err := scanCert(row)
 	if err != nil {
 		return nil, err
@@ -311,7 +353,7 @@ func (s *Store) GetCertificate(ctx context.Context, id int64) (*Certificate, err
 func (s *Store) ListCertificates(ctx context.Context) ([]Certificate, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, name, domains, source, challenge_type, dns_account_id, acme_email, acme_directory, acct_key_enc,
-		        cert_path, key_path, issuer, not_before, not_after, auto_renew, last_renew_status, last_renew_error, created_at, updated_at
+		        cert_path, key_path, issuer, not_before, not_after, auto_renew, last_renew_status, last_renew_error, sync_source_key, created_at, updated_at
 		 FROM certificates ORDER BY id DESC`)
 	if err != nil {
 		return nil, err
@@ -499,7 +541,7 @@ func scanCert(row *sql.Row) (*Certificate, error) {
 	var autoInt int
 	err := row.Scan(
 		&c.ID, &c.Name, &domJSON, &c.Source, &c.ChallengeType, &c.DNSAccountID, &c.ACMEEmail, &c.ACMEDirectory, &c.AcctKeyEnc,
-		&c.CertPath, &c.KeyPath, &c.Issuer, &nbStr, &naStr, &autoInt, &c.LastRenewStatus, &c.LastRenewError, &createdStr, &updatedStr,
+		&c.CertPath, &c.KeyPath, &c.Issuer, &nbStr, &naStr, &autoInt, &c.LastRenewStatus, &c.LastRenewError, &c.SyncSourceKey, &createdStr, &updatedStr,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -522,7 +564,7 @@ func scanCertRows(rows *sql.Rows) (*Certificate, error) {
 	var autoInt int
 	if err := rows.Scan(
 		&c.ID, &c.Name, &domJSON, &c.Source, &c.ChallengeType, &c.DNSAccountID, &c.ACMEEmail, &c.ACMEDirectory, &c.AcctKeyEnc,
-		&c.CertPath, &c.KeyPath, &c.Issuer, &nbStr, &naStr, &autoInt, &c.LastRenewStatus, &c.LastRenewError, &createdStr, &updatedStr,
+		&c.CertPath, &c.KeyPath, &c.Issuer, &nbStr, &naStr, &autoInt, &c.LastRenewStatus, &c.LastRenewError, &c.SyncSourceKey, &createdStr, &updatedStr,
 	); err != nil {
 		return nil, err
 	}
@@ -533,6 +575,153 @@ func scanCertRows(rows *sql.Rows) (*Certificate, error) {
 	c.CreatedAt, _ = time.Parse(time.RFC3339, createdStr)
 	c.UpdatedAt, _ = time.Parse(time.RFC3339, updatedStr)
 	return &c, nil
+}
+
+// --- Certificate Sync Targets (Master -> Agent distribution) ---
+
+func (s *Store) ListCertSyncTargets(ctx context.Context, certID int64) ([]CertSyncTarget, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT cert_id, node_id, auto_sync, remote_cert_id, last_status, last_error, last_synced_at, updated_at
+		 FROM cert_sync_targets WHERE cert_id = ? ORDER BY node_id ASC`, certID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []CertSyncTarget
+	for rows.Next() {
+		var t CertSyncTarget
+		var autoInt int
+		if err := rows.Scan(&t.CertID, &t.NodeID, &autoInt, &t.RemoteCertID, &t.LastStatus, &t.LastError, &t.LastSyncedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		t.AutoSync = autoInt != 0
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAllCertSyncTargets(ctx context.Context) (map[int64][]CertSyncTarget, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT cert_id, node_id, auto_sync, remote_cert_id, last_status, last_error, last_synced_at, updated_at
+		 FROM cert_sync_targets ORDER BY cert_id ASC, node_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[int64][]CertSyncTarget)
+	for rows.Next() {
+		var t CertSyncTarget
+		var autoInt int
+		if err := rows.Scan(&t.CertID, &t.NodeID, &autoInt, &t.RemoteCertID, &t.LastStatus, &t.LastError, &t.LastSyncedAt, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		t.AutoSync = autoInt != 0
+		out[t.CertID] = append(out[t.CertID], t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SetCertSyncTargets(ctx context.Context, certID int64, nodeIDs []string, autoSync bool) error {
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	autoInt := boolInt(autoSync)
+
+	seen := make(map[string]bool)
+	cleaned := make([]string, 0, len(nodeIDs))
+	for _, id := range nodeIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || id == "local" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		cleaned = append(cleaned, id)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(cleaned) == 0 {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM cert_sync_targets WHERE cert_id = ?`, certID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	// Remove targets no longer selected
+	placeholders := make([]string, len(cleaned))
+	delArgs := make([]any, 0, len(cleaned)+1)
+	delArgs = append(delArgs, certID)
+	for i, id := range cleaned {
+		placeholders[i] = "?"
+		delArgs = append(delArgs, id)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM cert_sync_targets WHERE cert_id = ? AND node_id NOT IN (`+strings.Join(placeholders, ",")+`)`,
+		delArgs...); err != nil {
+		return err
+	}
+
+	// Upsert selected targets while preserving previous sync history
+	for _, nid := range cleaned {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO cert_sync_targets (cert_id, node_id, auto_sync, remote_cert_id, last_status, last_error, last_synced_at, updated_at)
+			 VALUES (?, ?, ?, 0, '', '', '', ?)
+			 ON CONFLICT(cert_id, node_id) DO UPDATE SET auto_sync = excluded.auto_sync, updated_at = excluded.updated_at`,
+			certID, nid, autoInt, nowStr); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) UpsertCertSyncTargetResult(ctx context.Context, certID int64, nodeID string, autoSync *bool, remoteCertID int64, status, errMsg string) error {
+	nodeID = strings.TrimSpace(nodeID)
+	if nodeID == "" || nodeID == "local" {
+		return nil
+	}
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	syncedAt := ""
+	if status == "success" {
+		syncedAt = nowStr
+	}
+
+	autoInt := 1
+	updateAuto := false
+	if autoSync != nil {
+		autoInt = boolInt(*autoSync)
+		updateAuto = true
+	}
+
+	if updateAuto {
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO cert_sync_targets (cert_id, node_id, auto_sync, remote_cert_id, last_status, last_error, last_synced_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(cert_id, node_id) DO UPDATE SET
+			   auto_sync = excluded.auto_sync,
+			   remote_cert_id = CASE WHEN excluded.remote_cert_id > 0 THEN excluded.remote_cert_id ELSE cert_sync_targets.remote_cert_id END,
+			   last_status = excluded.last_status,
+			   last_error = excluded.last_error,
+			   last_synced_at = CASE WHEN excluded.last_synced_at != '' THEN excluded.last_synced_at ELSE cert_sync_targets.last_synced_at END,
+			   updated_at = excluded.updated_at`,
+			certID, nodeID, autoInt, remoteCertID, status, errMsg, syncedAt, nowStr)
+		return err
+	}
+
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO cert_sync_targets (cert_id, node_id, auto_sync, remote_cert_id, last_status, last_error, last_synced_at, updated_at)
+		 VALUES (?, ?, 0, ?, ?, ?, ?, ?)
+		 ON CONFLICT(cert_id, node_id) DO UPDATE SET
+		   remote_cert_id = CASE WHEN excluded.remote_cert_id > 0 THEN excluded.remote_cert_id ELSE cert_sync_targets.remote_cert_id END,
+		   last_status = excluded.last_status,
+		   last_error = excluded.last_error,
+		   last_synced_at = CASE WHEN excluded.last_synced_at != '' THEN excluded.last_synced_at ELSE cert_sync_targets.last_synced_at END,
+		   updated_at = excluded.updated_at`,
+		certID, nodeID, remoteCertID, status, errMsg, syncedAt, nowStr)
+	return err
 }
 
 // --- Websites ---

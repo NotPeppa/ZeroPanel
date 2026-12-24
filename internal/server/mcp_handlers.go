@@ -355,6 +355,12 @@ func buildLocalGatewayTLSConfig(cfg config.Config) *tls.Config {
 	return tlsCfg
 }
 
+// DispatchRemoteNode forwards an authenticated HTTP JSON request from Master Core through its local Gateway
+// tunnel to a target Agent node. origReq may be nil for background or CLI-initiated sync operations.
+func (s *CoreServer) DispatchRemoteNode(ctx context.Context, origReq *http.Request, nodeID, method, apiPath string, body any) (int, []byte, error) {
+	return s.dispatchRemoteNodeViaGateway(ctx, origReq, nodeID, method, apiPath, nil, body)
+}
+
 func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *http.Request, nodeID, method, apiPath string, query url.Values, body any) (int, []byte, error) {
 	cfgSnap := s.settings.CurrentConfig()
 	if cfgSnap.Node.Role != "master" {
@@ -394,14 +400,19 @@ func (s *CoreServer) dispatchRemoteNodeViaGateway(ctx context.Context, origReq *
 	clientIP := "127.0.0.1"
 	var scopes []string
 	reverified := true
-	if claims, ok := ClaimsFromContext(origReq.Context()); ok {
-		uid = claims.UserID
-		uname = claims.Username
-		sessID = claims.SessionID
-		scopes = claims.Scopes
-		reverified = claims.Reverified
-		if claims.ClientIP != "" {
-			clientIP = claims.ClientIP
+	if origReq != nil {
+		if claims, ok := ClaimsFromContext(origReq.Context()); ok {
+			uid = claims.UserID
+			uname = claims.Username
+			sessID = claims.SessionID
+			scopes = claims.Scopes
+			reverified = claims.Reverified
+			if claims.ClientIP != "" {
+				clientIP = claims.ClientIP
+			}
+		} else if u, err := s.opts.Store.GetPrimaryAdmin(ctx); err == nil {
+			uid = u.ID
+			uname = u.Username
 		}
 	} else if u, err := s.opts.Store.GetPrimaryAdmin(ctx); err == nil {
 		uid = u.ID

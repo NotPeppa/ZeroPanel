@@ -205,6 +205,7 @@ func RunCore(cfgPath string) error {
 		},
 		AllowSameUIDAdmin: !isRoot,
 	})
+	certMod.SetRemoteDispatch(coreSrv.DispatchRemoteNode)
 	ovMod.SetSampleObserver(func(sampleCtx context.Context, snap overview.OverviewResponse) {
 		disp := snap.DisplayName
 		if disp == "" {

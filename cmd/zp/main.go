@@ -16,6 +16,7 @@ import (
 	"github.com/NotPeppa/ZeroPanel/internal/cli"
 	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/gateway"
+	"github.com/NotPeppa/ZeroPanel/internal/ipc"
 	"github.com/NotPeppa/ZeroPanel/internal/lifecycle"
 	"github.com/NotPeppa/ZeroPanel/internal/mcp"
 	"github.com/NotPeppa/ZeroPanel/internal/module/cert"
@@ -139,11 +140,30 @@ func run(args []string) error {
 		}
 		defer st.Close()
 		webMod := website.New(actions.Platform, cfg, st, nil, sysExec.NewRunner(nil))
-		renewed, err := cert.RenewExpiringCertificates(ctx, cfg, st, sealBox, webMod.ReloadActiveEngine)
+		renewedIDs, err := cert.RenewExpiringCertificatesWithIDs(ctx, cfg, st, sealBox, webMod.ReloadActiveEngine)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Certificate renewal check finished: renewed=%d\n", renewed)
+		if len(renewedIDs) > 0 && cfg.Node.Role == "master" {
+			ipcCli := ipc.NewClient(cfg.CoreSocketPath())
+			for _, certID := range renewedIDs {
+				var syncResp struct {
+					Results []cert.CertSyncResult `json:"results"`
+				}
+				if sErr := ipcCli.PostJSON(ctx, fmt.Sprintf("/_cli/certs/%d/auto-sync", certID), nil, &syncResp); sErr != nil {
+					fmt.Printf("Certificate #%d auto-sync skipped (core unreachable or error): %v\n", certID, sErr)
+					continue
+				}
+				for _, res := range syncResp.Results {
+					if res.Status == "success" {
+						fmt.Printf("Certificate #%d auto-synced to node %s (remote_id=%d, reloaded=%v)\n", certID, res.NodeID, res.RemoteCertID, res.Reloaded)
+					} else {
+						fmt.Printf("Certificate #%d auto-sync to node %s failed: %s\n", certID, res.NodeID, res.Error)
+					}
+				}
+			}
+		}
+		fmt.Printf("Certificate renewal check finished: renewed=%d\n", len(renewedIDs))
 		return nil
 
 	case "setup":

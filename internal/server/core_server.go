@@ -211,6 +211,7 @@ func (s *CoreServer) registerRoutes() {
 	s.mux.HandleFunc("POST /_cli/2fa-off", s.handleCLI2FAOff)
 	s.mux.HandleFunc("POST /_cli/oidc-off", s.handleCLIOIDCOff)
 	s.mux.HandleFunc("POST /_cli/whitelist-clear", s.handleCLIWhitelistClear)
+	s.mux.HandleFunc("POST /_cli/certs/{id}/auto-sync", s.handleCLICertAutoSync)
 
 	// Gateway auth subrequest & internal tunnel verification endpoints (§5.2 & §15.2)
 	s.mux.HandleFunc("POST /_auth/check", s.handleAuthCheck)
@@ -325,6 +326,29 @@ func (s *CoreServer) registerRoutes() {
 		mod.Register(modMux)
 	}
 	s.mux.Handle("/api/v1/nodes/", s.requireIdentityToken(modMux.ServeHTTP))
+}
+
+func (s *CoreServer) handleCLICertAutoSync(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, "INVALID_ID", "无效证书 ID", nil)
+		return
+	}
+	type certAutoSyncer interface {
+		AutoSyncCertAny(ctx context.Context, certID int64) (any, error)
+	}
+	for _, mod := range s.opts.Modules {
+		if syncer, ok := mod.(certAutoSyncer); ok {
+			results, sErr := syncer.AutoSyncCertAny(r.Context(), id)
+			if sErr != nil {
+				WriteError(w, http.StatusInternalServerError, "AUTO_SYNC_FAILED", sErr.Error(), nil)
+				return
+			}
+			WriteJSON(w, http.StatusOK, map[string]any{"results": results})
+			return
+		}
+	}
+	WriteJSON(w, http.StatusOK, map[string]any{"results": []any{}})
 }
 
 func (s *CoreServer) buildCoreStatus(ctx context.Context) ipc.CoreStatus {

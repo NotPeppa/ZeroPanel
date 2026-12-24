@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted, onUnmounted, h } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted, h, type VNode } from 'vue'
 import {
   NCard,
   NTabs,
@@ -1053,6 +1053,14 @@ async function pruneVolumes() {
 }
 
 // --- Table Column Definitions ---
+function renderInlineFlex(gap: number, children: Array<VNode | null>) {
+  return h(
+    'div',
+    { style: `display: flex; align-items: center; flex-wrap: wrap; gap: ${gap}px` },
+    children.filter((child): child is VNode => child !== null)
+  )
+}
+
 const containerColumns: DataTableColumns<DockerContainerItem> = [
   {
     title: '容器名称 / ID',
@@ -1111,13 +1119,9 @@ const containerColumns: DataTableColumns<DockerContainerItem> = [
     key: 'ports',
     render: (row) => {
       if (!row.ports?.length) return h('span', { style: 'opacity: 0.5' }, '-')
-      return h(
-        NSpace,
-        { size: 4 },
-        {
-          default: () =>
-            row.ports.map((p) => h(NTag, { size: 'tiny', bordered: false }, { default: () => p }))
-        }
+      return renderInlineFlex(
+        4,
+        row.ports.map((p) => h(NTag, { key: p, size: 'tiny', bordered: false }, { default: () => p }))
       )
     }
   },
@@ -1126,54 +1130,48 @@ const containerColumns: DataTableColumns<DockerContainerItem> = [
     key: 'actions',
     width: 315,
     render: (row) =>
-      h(
-        NSpace,
-        { size: 5 },
-        {
-          default: () => [
-            row.state === 'running'
-              ? h(
-                  NButton,
-                  { size: 'tiny', type: 'primary', secondary: true, onClick: () => openExecTerminal(row) },
-                  { default: () => '终端' }
-                )
-              : null,
-            h(
+      renderInlineFlex(5, [
+        row.state === 'running'
+          ? h(
               NButton,
-              { size: 'tiny', secondary: true, onClick: () => openContainerLogs(row) },
-              { default: () => '日志' }
-            ),
-            row.state === 'running'
-              ? h(
-                  NButton,
-                  { size: 'tiny', tertiary: true, onClick: () => openContainerStats(row) },
-                  { default: () => '资源' }
-                )
-              : null,
-            row.state === 'running'
-              ? h(
-                  NButton,
-                  { size: 'tiny', type: 'warning', secondary: true, onClick: () => actContainer(row, 'stop') },
-                  { default: () => '停止' }
-                )
-              : h(
-                  NButton,
-                  { size: 'tiny', type: 'success', secondary: true, onClick: () => actContainer(row, 'start') },
-                  { default: () => '启动' }
-                ),
-            h(
-              NButton,
-              { size: 'tiny', tertiary: true, onClick: () => actContainer(row, 'restart') },
-              { default: () => '重启' }
-            ),
-            h(
-              NButton,
-              { size: 'tiny', type: 'error', quaternary: true, onClick: () => openRemoveContainer(row) },
-              { default: () => '删除' }
+              { key: 'exec', size: 'tiny', type: 'primary', secondary: true, onClick: () => openExecTerminal(row) },
+              { default: () => '终端' }
             )
-          ]
-        }
-      )
+          : null,
+        h(
+          NButton,
+          { key: 'logs', size: 'tiny', secondary: true, onClick: () => openContainerLogs(row) },
+          { default: () => '日志' }
+        ),
+        row.state === 'running'
+          ? h(
+              NButton,
+              { key: 'stats', size: 'tiny', tertiary: true, onClick: () => openContainerStats(row) },
+              { default: () => '资源' }
+            )
+          : null,
+        row.state === 'running'
+          ? h(
+              NButton,
+              { key: 'stop', size: 'tiny', type: 'warning', secondary: true, onClick: () => actContainer(row, 'stop') },
+              { default: () => '停止' }
+            )
+          : h(
+              NButton,
+              { key: 'start', size: 'tiny', type: 'success', secondary: true, onClick: () => actContainer(row, 'start') },
+              { default: () => '启动' }
+            ),
+        h(
+          NButton,
+          { key: 'restart', size: 'tiny', tertiary: true, onClick: () => actContainer(row, 'restart') },
+          { default: () => '重启' }
+        ),
+        h(
+          NButton,
+          { key: 'remove', size: 'tiny', type: 'error', quaternary: true, onClick: () => openRemoveContainer(row) },
+          { default: () => '删除' }
+        )
+      ])
   }
 ]
 
@@ -1206,13 +1204,9 @@ const composeColumns: DataTableColumns<DockerComposeProjectItem> = [
     title: '包含服务 (services)',
     key: 'services',
     render: (row) =>
-      h(
-        NSpace,
-        { size: 4 },
-        {
-          default: () =>
-            (row.services || []).map((s) => h(NTag, { size: 'tiny', type: 'info', bordered: false }, { default: () => s }))
-        }
+      renderInlineFlex(
+        4,
+        (row.services || []).map((s) => h(NTag, { key: s, size: 'tiny', type: 'info', bordered: false }, { default: () => s }))
       )
   },
   {
@@ -1237,50 +1231,44 @@ const composeColumns: DataTableColumns<DockerComposeProjectItem> = [
     key: 'actions',
     width: 315,
     render: (row) =>
-      h(
-        NSpace,
-        { size: 5 },
-        {
-          default: () => [
-            h(
-              NButton,
-              { size: 'tiny', type: 'primary', secondary: true, onClick: () => actCompose(row, 'up') },
-              { default: () => '启动 Up' }
-            ),
-            h(
-              NButton,
-              { size: 'tiny', secondary: true, onClick: () => openEditCompose(row) },
-              { default: () => '编辑编排' }
-            ),
-            h(
-              NButton,
-              { size: 'tiny', tertiary: true, onClick: () => actCompose(row, 'pull') },
-              { default: () => '拉取更新' }
-            ),
-            h(
-              NButton,
-              { size: 'tiny', type: 'warning', quaternary: true, onClick: () => actCompose(row, 'down') },
-              { default: () => '停止 Down' }
-            ),
-            h(
-              NPopconfirm,
-              { onPositiveClick: () => deleteCompose(row) },
-              {
-                trigger: () =>
-                  h(
-                    NButton,
-                    { size: 'tiny', type: 'error', quaternary: true },
-                    { default: () => (row.is_external ? '取消纳管' : '删除') }
-                  ),
-                default: () =>
-                  row.is_external
-                    ? `仅从面板移除「${row.name}」的纳管记录，不停止运行中的容器，也不删除原目录文件，确认继续？`
-                    : `确认执行 down 并删除编排项目 ${row.name}？`
-              }
-            )
-          ]
-        }
-      )
+      renderInlineFlex(5, [
+        h(
+          NButton,
+          { key: 'up', size: 'tiny', type: 'primary', secondary: true, onClick: () => actCompose(row, 'up') },
+          { default: () => '启动 Up' }
+        ),
+        h(
+          NButton,
+          { key: 'edit', size: 'tiny', secondary: true, onClick: () => openEditCompose(row) },
+          { default: () => '编辑编排' }
+        ),
+        h(
+          NButton,
+          { key: 'pull', size: 'tiny', tertiary: true, onClick: () => actCompose(row, 'pull') },
+          { default: () => '拉取更新' }
+        ),
+        h(
+          NButton,
+          { key: 'down', size: 'tiny', type: 'warning', quaternary: true, onClick: () => actCompose(row, 'down') },
+          { default: () => '停止 Down' }
+        ),
+        h(
+          NPopconfirm,
+          { key: 'delete', onPositiveClick: () => deleteCompose(row) },
+          {
+            trigger: () =>
+              h(
+                NButton,
+                { size: 'tiny', type: 'error', quaternary: true },
+                { default: () => (row.is_external ? '取消纳管' : '删除') }
+              ),
+            default: () =>
+              row.is_external
+                ? `仅从面板移除「${row.name}」的纳管记录，不停止运行中的容器，也不删除原目录文件，确认继续？`
+                : `确认执行 down 并删除编排项目 ${row.name}？`
+          }
+        )
+      ])
   }
 ]
 
@@ -1288,14 +1276,7 @@ const imageColumns: DataTableColumns<DockerImageItem> = [
   {
     title: '镜像标签 (RepoTags)',
     key: 'tags',
-    render: (row) =>
-      h(
-        NSpace,
-        { size: 4 },
-        {
-          default: () => row.tags.map((t) => h('code', t))
-        }
-      )
+    render: (row) => renderInlineFlex(4, row.tags.map((t) => h('code', { key: t }, t)))
   },
   { title: '镜像 ID', key: 'short_id', width: 135, render: (row) => h('code', row.short_id) },
   {
@@ -1552,6 +1533,7 @@ onUnmounted(() => {
           <n-data-table
             :columns="containerColumns"
             :data="filteredContainers"
+            :row-key="(row: DockerContainerItem) => row.id"
             :row-class-name="containerRowClassName"
             :loading="loadingContainers"
             :bordered="false"
@@ -1632,6 +1614,7 @@ onUnmounted(() => {
           <n-data-table
             :columns="composeColumns"
             :data="composeProjects"
+            :row-key="(row: DockerComposeProjectItem) => row.id"
             :loading="loadingCompose"
             :bordered="false"
             size="small"
@@ -1663,7 +1646,14 @@ onUnmounted(() => {
               刷新
             </n-button>
           </div>
-          <n-data-table :columns="imageColumns" :data="images" :loading="loadingImages" :bordered="false" size="small" />
+          <n-data-table
+            :columns="imageColumns"
+            :data="images"
+            :row-key="(row: DockerImageItem) => row.id"
+            :loading="loadingImages"
+            :bordered="false"
+            size="small"
+          />
         </n-tab-pane>
 
         <!-- Tab 4: Networks -->
@@ -1684,6 +1674,7 @@ onUnmounted(() => {
           <n-data-table
             :columns="networkColumns"
             :data="networks"
+            :row-key="(row: DockerNetworkItem) => row.id"
             :loading="loadingNetworks"
             :bordered="false"
             size="small"
@@ -1716,6 +1707,7 @@ onUnmounted(() => {
           <n-data-table
             :columns="volumeColumns"
             :data="volumes"
+            :row-key="(row: DockerVolumeItem) => row.name"
             :loading="loadingVolumes"
             :bordered="false"
             size="small"

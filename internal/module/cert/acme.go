@@ -295,9 +295,21 @@ func RenewExpiringCertificates(
 	sealBox *security.SealBox,
 	reloadWebServer func() error,
 ) (renewedCount int, err error) {
+	ids, err := RenewExpiringCertificatesWithIDs(ctx, cfg, st, sealBox, reloadWebServer)
+	return len(ids), err
+}
+
+// RenewExpiringCertificatesWithIDs renews ACME certs < 30 days from expiry and returns the IDs of renewed certificates.
+func RenewExpiringCertificatesWithIDs(
+	ctx context.Context,
+	cfg *config.Config,
+	st *store.Store,
+	sealBox *security.SealBox,
+	reloadWebServer func() error,
+) (renewedIDs []int64, err error) {
 	list, err := st.ListCertificates(ctx)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	acmeWebroot := filepath.Join(cfg.Paths.DataDir, "acme-webroot")
 	certsBaseDir := filepath.Join(cfg.Paths.DataDir, "certs")
@@ -325,12 +337,12 @@ func RenewExpiringCertificates(
 			}
 			continue
 		}
-		renewedCount++
+		renewedIDs = append(renewedIDs, c.ID)
 	}
-	if renewedCount > 0 && reloadWebServer != nil {
+	if len(renewedIDs) > 0 && reloadWebServer != nil {
 		_ = reloadWebServer()
 	}
-	return renewedCount, nil
+	return renewedIDs, nil
 }
 
 func RenewSingleCertificate(

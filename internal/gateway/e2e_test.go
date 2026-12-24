@@ -199,6 +199,7 @@ func setupTestHarness(t *testing.T, rollbackTimeout time.Duration) *testHarness 
 		RollbackTimeout:    rollbackTimeout,
 		AllowSameUIDAdmin:  true,
 	})
+	certMod.SetRemoteDispatch(coreSrv.DispatchRemoteNode)
 
 	unixLn, err := net.Listen("unix", cfg.CoreSocketPath())
 	if err != nil {

@@ -815,11 +815,30 @@ export interface AdoptiumReleaseCatalog {
   error_message?: string
 }
 
+export interface CertSyncTargetItem {
+  cert_id: number
+  node_id: string
+  auto_sync: boolean
+  remote_cert_id: number
+  last_status: '' | 'success' | 'failed'
+  last_error: string
+  last_synced_at: string
+  updated_at: string
+}
+
+export interface CertSyncResultItem {
+  node_id: string
+  status: 'success' | 'failed'
+  remote_cert_id?: number
+  reloaded: boolean
+  error?: string
+}
+
 export interface CertItem {
   id: number
   name: string
   domains: string[]
-  source: 'acme' | 'custom' | 'self-signed'
+  source: 'acme' | 'custom' | 'self-signed' | 'synced'
   challenge_type: string
   dns_account_id: number
   acme_email: string
@@ -830,6 +849,8 @@ export interface CertItem {
   auto_renew: boolean
   last_renew_status: string
   last_renew_error: string
+  sync_source_key?: string
+  sync_targets?: CertSyncTargetItem[]
 }
 
 export interface DNSAccountItem {

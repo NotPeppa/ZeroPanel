@@ -26,6 +26,7 @@ type Module struct {
 	sealBox         *security.SealBox
 	tasks           *task.Manager
 	reloadWebServer func() error
+	remoteDispatch  RemoteDispatchFunc
 }
 
 func New(cfg *config.Config, st *store.Store, sealBox *security.SealBox, tasks *task.Manager, reloadWebServer func() error) *Module {
@@ -60,7 +61,11 @@ func (m *Module) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/nodes/{node}/certs/import", m.handleImportCert)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/certs/self-signed", m.handleCreateSelfSigned)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/certs/acme", m.handleApplyACME)
+	mux.HandleFunc("PUT /api/v1/nodes/{node}/certs/{id}/content", m.handleUpdateCertContent)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/certs/{id}/renew", m.handleRenewCert)
+	mux.HandleFunc("PUT /api/v1/nodes/{node}/certs/{id}/sync-targets", m.handleSetSyncTargets)
+	mux.HandleFunc("POST /api/v1/nodes/{node}/certs/{id}/sync", m.handleSyncCertToNodes)
+	mux.HandleFunc("POST /api/v1/nodes/{node}/certs/sync-receive", m.handleReceiveSyncedCert)
 	mux.HandleFunc("DELETE /api/v1/nodes/{node}/certs/{id}", m.handleDeleteCert)
 
 	// DNS API Credentials (encrypted via SealBox)
@@ -75,9 +80,11 @@ func (m *Module) handleListCerts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "DB_ERROR", err.Error())
 		return
 	}
+	syncMap, _ := m.store.ListAllCertSyncTargets(r.Context())
 	type certView struct {
 		store.Certificate
-		DaysLeft int `json:"days_left"`
+		DaysLeft    int                    `json:"days_left"`
+		SyncTargets []store.CertSyncTarget `json:"sync_targets,omitempty"`
 	}
 	out := make([]certView, 0, len(list))
 	for _, c := range list {
@@ -85,6 +92,7 @@ func (m *Module) handleListCerts(w http.ResponseWriter, r *http.Request) {
 		out = append(out, certView{
 			Certificate: c,
 			DaysLeft:    days,
+			SyncTargets: syncMap[c.ID],
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
@@ -339,6 +347,7 @@ func (m *Module) handleRenewCert(w http.ResponseWriter, r *http.Request) {
 		if m.reloadWebServer != nil {
 			_ = m.reloadWebServer()
 		}
+		_, _ = m.SyncCertificateToAutoTargets(ctx, nil, c.ID, logOut)
 		_ = m.store.WriteAudit(ctx, actor, ip, "cert.renew", c.Name, "success", "")
 		return nil
 	})

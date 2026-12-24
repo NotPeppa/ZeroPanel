@@ -26,11 +26,15 @@ import {
 } from 'naive-ui'
 import {
   apiRequest,
+  getActiveNodeId,
   type WebEngineStatus,
   type ExternalNginxFileItem,
   type ExternalNginxListResponse,
   type SiteItem,
   type CertItem,
+  type CertSyncTargetItem,
+  type CertSyncResultItem,
+  type ClusterNodeItem,
   type DNSAccountItem,
   type TaskRecordItem,
   type PHPVersionItem,
@@ -335,6 +339,28 @@ const importKeyPEM = ref('')
 const showSelfSignedModal = ref(false)
 const selfSignedDomains = ref('')
 
+// --- Certificate Content Update (Custom / Self-Signed) & Master -> Agent Distribution ---
+const clusterRole = ref<'standalone' | 'master' | 'agent'>('standalone')
+const agentNodes = ref<ClusterNodeItem[]>([])
+const loadingAgentNodes = ref(false)
+const canDispatchCerts = computed(() => clusterRole.value === 'master' && getActiveNodeId() === 'local')
+
+const showUpdateCertModal = ref(false)
+const updatingCert = ref(false)
+const updateCertTarget = ref<CertItem | null>(null)
+const updateCertName = ref('')
+const updateCertPEM = ref('')
+const updateKeyPEM = ref('')
+const updateCertAutoSync = ref(true)
+
+const showSyncCertModal = ref(false)
+const syncingCert = ref(false)
+const savingSyncTargets = ref(false)
+const syncCertTarget = ref<CertItem | null>(null)
+const syncSelectedNodeIDs = ref<string[]>([])
+const syncCertAuto = ref(true)
+const lastSyncResults = ref<CertSyncResultItem[]>([])
+
 // --- DNS Accounts State ---
 const dnsAccounts = ref<DNSAccountItem[]>([])
 const loadingDNS = ref(false)
@@ -587,11 +613,28 @@ const certColumns = computed<DataTableColumns<CertItem>>(() => [
     minWidth: 250,
     render: (row) => {
       const doms = row.domains || []
+      const targets = row.sync_targets || []
+      const autoCount = targets.filter((t) => t.auto_sync).length
+      const failCount = targets.filter((t) => t.last_status === 'failed').length
       return h('div', { class: 'site-cell-main' }, [
         h('div', { class: 'site-cell-domain-row' }, [
           h('strong', { class: 'cert-title-text' }, row.name || doms[0] || `#${row.id}`),
           row.auto_renew && row.source === 'acme'
             ? h(NTag, { size: 'tiny', type: 'success', bordered: false }, { default: () => '自动续期' })
+            : null,
+          canDispatchCerts.value && targets.length > 0
+            ? h(
+                NTag,
+                { size: 'tiny', type: failCount > 0 ? 'warning' : 'info', bordered: false },
+                {
+                  default: () =>
+                    failCount > 0
+                      ? `已关联 ${targets.length} 节点 (${failCount} 异常)`
+                      : autoCount > 0
+                        ? `自动分发 ${targets.length} 节点`
+                        : `已分发 ${targets.length} 节点`
+                }
+              )
             : null
         ]),
         h(
@@ -607,10 +650,11 @@ const certColumns = computed<DataTableColumns<CertItem>>(() => [
     key: 'source',
     width: 195,
     render: (row) => {
-      const sourceMap: Record<string, { text: string; type: 'success' | 'info' | 'default' }> = {
+      const sourceMap: Record<string, { text: string; type: 'success' | 'info' | 'warning' | 'default' }> = {
         acme: { text: 'ACME 自动签发', type: 'success' },
         custom: { text: 'PEM 导入', type: 'info' },
-        'self-signed': { text: '自签测试证书', type: 'default' }
+        'self-signed': { text: '自签测试证书', type: 'default' },
+        synced: { text: '主节点同步', type: 'warning' }
       }
       const meta = sourceMap[row.source] || { text: row.source, type: 'default' }
       return h('div', { class: 'site-cell-stack' }, [
@@ -658,7 +702,7 @@ const certColumns = computed<DataTableColumns<CertItem>>(() => [
   {
     title: '操作',
     key: 'actions',
-    width: 135,
+    width: 245,
     render: (row) =>
       h('div', { class: 'row-actions' }, [
         row.source === 'acme'
@@ -666,6 +710,19 @@ const certColumns = computed<DataTableColumns<CertItem>>(() => [
               NButton,
               { size: 'tiny', type: 'primary', secondary: true, onClick: () => renewCert(row.id) },
               { default: () => '立即续期' }
+            )
+          : row.source !== 'synced'
+            ? h(
+                NButton,
+                { size: 'tiny', type: 'info', secondary: true, onClick: () => openUpdateCertModal(row) },
+                { default: () => '更新证书' }
+              )
+            : null,
+        canDispatchCerts.value && row.source !== 'synced'
+          ? h(
+              NButton,
+              { size: 'tiny', type: 'primary', quaternary: true, onClick: () => openSyncCertModal(row) },
+              { default: () => '分发节点' }
             )
           : null,
         h(
@@ -1604,6 +1661,161 @@ async function deleteCert(id: number) {
   }
 }
 
+async function loadClusterNodesForCertSync() {
+  loadingAgentNodes.value = true
+  try {
+    const res = await apiRequest<{ role: 'standalone' | 'master' | 'agent'; items: ClusterNodeItem[] }>('/nodes')
+    clusterRole.value = res.role || 'standalone'
+    agentNodes.value = (res.items || []).filter((n) => n.id !== 'local')
+  } catch {
+    clusterRole.value = 'standalone'
+    agentNodes.value = []
+  } finally {
+    loadingAgentNodes.value = false
+  }
+}
+
+function openUpdateCertModal(row: CertItem) {
+  updateCertTarget.value = row
+  updateCertName.value = row.name || ''
+  updateCertPEM.value = ''
+  updateKeyPEM.value = ''
+  updateCertAutoSync.value = true
+  showUpdateCertModal.value = true
+}
+
+async function submitUpdateCertContent() {
+  if (!updateCertTarget.value) return
+  if (!updateCertPEM.value.trim() || !updateKeyPEM.value.trim()) {
+    message.warning('请填写新的证书 PEM 与私钥 PEM')
+    return
+  }
+  updatingCert.value = true
+  try {
+    const res = await apiRequest<{
+      reloaded: boolean
+      reload_error?: string
+      sync_results?: CertSyncResultItem[]
+    }>(`/nodes/local/certs/${updateCertTarget.value.id}/content`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: updateCertName.value.trim(),
+        cert_pem: updateCertPEM.value.trim(),
+        key_pem: updateKeyPEM.value.trim(),
+        auto_sync: updateCertAutoSync.value
+      })
+    })
+    showUpdateCertModal.value = false
+    const syncs = res.sync_results || []
+    if (syncs.length > 0) {
+      const okCnt = syncs.filter((s) => s.status === 'success').length
+      const failCnt = syncs.length - okCnt
+      if (failCnt > 0) {
+        message.warning(`主节点证书已更新；自动下发子节点成功 ${okCnt} 台、失败 ${failCnt} 台`)
+      } else {
+        message.success(`主节点证书已更新，并已自动下发至 ${okCnt} 台子节点`)
+      }
+    } else {
+      message.success(res.reload_error ? `证书已更新（本机重载提示：${res.reload_error}）` : '证书已更新并重新加载')
+    }
+    loadCerts()
+  } catch (err: any) {
+    message.error(err?.message || '更新证书失败')
+  } finally {
+    updatingCert.value = false
+  }
+}
+
+function getSyncTargetRecord(nodeId: string): CertSyncTargetItem | undefined {
+  return (syncCertTarget.value?.sync_targets || []).find((t) => t.node_id === nodeId)
+}
+
+async function openSyncCertModal(row: CertItem) {
+  syncCertTarget.value = row
+  const targets = row.sync_targets || []
+  syncSelectedNodeIDs.value = targets.map((t) => t.node_id)
+  syncCertAuto.value = targets.length === 0 ? true : targets.some((t) => t.auto_sync)
+  lastSyncResults.value = []
+  showSyncCertModal.value = true
+  await loadClusterNodesForCertSync()
+}
+
+function toggleSyncNode(nodeId: string, checked: boolean) {
+  const set = new Set(syncSelectedNodeIDs.value)
+  if (checked) set.add(nodeId)
+  else set.delete(nodeId)
+  syncSelectedNodeIDs.value = Array.from(set)
+}
+
+function toggleSelectAllSyncNodes(selectAll: boolean) {
+  syncSelectedNodeIDs.value = selectAll ? agentNodes.value.map((n) => n.id) : []
+}
+
+async function saveSyncTargetsOnly() {
+  if (!syncCertTarget.value) return
+  savingSyncTargets.value = true
+  try {
+    const res = await apiRequest<{ sync_targets: CertSyncTargetItem[] }>(
+      `/nodes/local/certs/${syncCertTarget.value.id}/sync-targets`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({
+          node_ids: syncSelectedNodeIDs.value,
+          auto_sync: syncCertAuto.value
+        })
+      }
+    )
+    if (syncCertTarget.value) {
+      syncCertTarget.value = { ...syncCertTarget.value, sync_targets: res.sync_targets || [] }
+    }
+    message.success('自动下发目标配置已保存')
+    loadCerts()
+  } catch (err: any) {
+    message.error(err?.message || '保存配置失败')
+  } finally {
+    savingSyncTargets.value = false
+  }
+}
+
+async function executeManualSyncCert() {
+  if (!syncCertTarget.value) return
+  if (syncSelectedNodeIDs.value.length === 0) {
+    message.warning('请至少选择一个目标子节点')
+    return
+  }
+  syncingCert.value = true
+  lastSyncResults.value = []
+  try {
+    const res = await apiRequest<{
+      results: CertSyncResultItem[]
+      succeeded: number
+      failed: number
+      sync_targets: CertSyncTargetItem[]
+    }>(`/nodes/local/certs/${syncCertTarget.value.id}/sync`, {
+      method: 'POST',
+      body: JSON.stringify({
+        node_ids: syncSelectedNodeIDs.value,
+        save_targets: true,
+        auto_sync: syncCertAuto.value
+      })
+    })
+    lastSyncResults.value = res.results || []
+    if (syncCertTarget.value) {
+      syncCertTarget.value = { ...syncCertTarget.value, sync_targets: res.sync_targets || [] }
+    }
+    if (res.failed > 0) {
+      message.warning(`下发完成：成功 ${res.succeeded} 台，失败 ${res.failed} 台`)
+    } else {
+      message.success(`已成功下发至 ${res.succeeded} 台子节点并重载生效`)
+    }
+    loadCerts()
+  } catch (err: any) {
+    message.error(err?.message || '下发证书失败')
+  } finally {
+    syncingCert.value = false
+  }
+}
+
 async function createDNSAccount() {
   if (!dnsName.value.trim()) {
     message.warning('请填写凭据备注名称')
@@ -1835,6 +2047,7 @@ async function adoptExternalFiles(paths: string[]) {
 onMounted(() => {
   refreshAllData()
   loadSiteUsers()
+  loadClusterNodesForCertSync()
 })
 
 onUnmounted(() => {
@@ -3138,6 +3351,164 @@ onUnmounted(() => {
           <n-button type="primary" attr-type="submit">立即生成</n-button>
         </n-space>
       </n-form>
+    </n-modal>
+
+    <!-- Update Custom Cert PEM Modal -->
+    <n-modal
+      v-model:show="showUpdateCertModal"
+      preset="card"
+      :title="`更新证书内容：${updateCertTarget?.name || ''}`"
+      style="max-width: 580px"
+    >
+      <n-form label-placement="left" label-width="105" @submit.prevent="submitUpdateCertContent">
+        <n-alert type="info" style="margin-bottom: 12px">
+          原地替换当前证书文件并重载 Web 服务，已绑定的站点无需重新配置即可无缝生效。
+        </n-alert>
+        <n-form-item label="备注名称">
+          <n-input v-model:value="updateCertName" placeholder="保持原名称或输入新名称" />
+        </n-form-item>
+        <n-form-item label="新证书 PEM">
+          <n-input v-model:value="updateCertPEM" type="textarea" :rows="5" placeholder="-----BEGIN CERTIFICATE-----" />
+        </n-form-item>
+        <n-form-item label="新私钥 PEM">
+          <n-input v-model:value="updateKeyPEM" type="textarea" :rows="5" placeholder="-----BEGIN PRIVATE KEY-----" />
+        </n-form-item>
+        <n-form-item
+          v-if="canDispatchCerts && (updateCertTarget?.sync_targets?.filter((t) => t.auto_sync).length || 0) > 0"
+          label="自动下发子节点"
+        >
+          <n-space align="center">
+            <n-switch v-model:value="updateCertAutoSync" />
+            <span style="font-size: 12.5px; color: var(--zp-text-secondary)">
+              保存后立即自动推送至 {{ updateCertTarget?.sync_targets?.filter((t) => t.auto_sync).length }} 台关联子节点并重载
+            </span>
+          </n-space>
+        </n-form-item>
+        <n-space justify="end">
+          <n-button @click="showUpdateCertModal = false">取消</n-button>
+          <n-button type="primary" :loading="updatingCert" attr-type="submit">校验并更新</n-button>
+        </n-space>
+      </n-form>
+    </n-modal>
+
+    <!-- Master -> Agent Certificate Distribution Modal -->
+    <n-modal
+      v-model:show="showSyncCertModal"
+      preset="card"
+      :title="`分发 SSL 证书到子节点：${syncCertTarget?.name || ''}`"
+      style="max-width: 640px"
+    >
+      <n-space vertical size="medium">
+        <n-alert type="info">
+          支持将任意证书（ACME / PEM 导入 / 自签）下发到子节点共用。子节点收到后会幂等原地更新证书并自动重载 Web 服务，已绑定该证书的站点无需重新配置。
+        </n-alert>
+
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap">
+          <n-space align="center" :size="8">
+            <n-switch v-model:value="syncCertAuto" />
+            <span style="font-size: 13px">
+              ACME 自动续期或更新证书内容时，自动同步到已选子节点
+            </span>
+          </n-space>
+          <n-space v-if="agentNodes.length > 0" :size="6">
+            <n-button size="tiny" quaternary @click="toggleSelectAllSyncNodes(true)">全选</n-button>
+            <n-button size="tiny" quaternary @click="toggleSelectAllSyncNodes(false)">清空</n-button>
+          </n-space>
+        </div>
+
+        <div v-if="loadingAgentNodes" style="padding: 16px 0; text-align: center; color: var(--zp-text-secondary)">
+          正在加载集群子节点...
+        </div>
+        <div
+          v-else-if="agentNodes.length === 0"
+          style="padding: 18px 12px; text-align: center; border: 1px dashed var(--zp-border); border-radius: 10px; color: var(--zp-text-secondary)"
+        >
+          当前集群尚未接入子节点，请先前往「集群节点」添加子节点后再进行分发。
+        </div>
+        <div v-else style="display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto">
+          <div
+            v-for="node in agentNodes"
+            :key="node.id"
+            style="display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--zp-border); border-radius: 10px"
+          >
+            <n-space align="center" :size="10">
+              <n-checkbox
+                :checked="syncSelectedNodeIDs.includes(node.id)"
+                @update:checked="(v: boolean) => toggleSyncNode(node.id, v)"
+              />
+              <div>
+                <div style="display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 13px">
+                  <span>{{ node.name || node.hostname || node.id }}</span>
+                  <n-tag size="tiny" :type="node.online ? 'success' : 'default'" :bordered="false">
+                    {{ node.online ? '在线' : '离线' }}
+                  </n-tag>
+                </div>
+                <div style="font-size: 12px; color: var(--zp-text-secondary)">
+                  <code>{{ node.id }}</code>
+                  <template v-if="getSyncTargetRecord(node.id)?.last_synced_at">
+                    · 上次成功：{{ new Date(getSyncTargetRecord(node.id)!.last_synced_at).toLocaleString() }}
+                  </template>
+                </div>
+                <div
+                  v-if="getSyncTargetRecord(node.id)?.last_error"
+                  style="font-size: 12px; color: var(--zp-rose); margin-top: 2px"
+                >
+                  {{ getSyncTargetRecord(node.id)?.last_error }}
+                </div>
+              </div>
+            </n-space>
+            <div>
+              <n-tag
+                v-if="getSyncTargetRecord(node.id)?.last_status === 'success'"
+                size="small"
+                type="success"
+                :bordered="false"
+              >
+                已同步
+              </n-tag>
+              <n-tag
+                v-else-if="getSyncTargetRecord(node.id)?.last_status === 'failed'"
+                size="small"
+                type="error"
+                :bordered="false"
+              >
+                上次失败
+              </n-tag>
+              <n-tag v-else size="small" :bordered="false">未同步</n-tag>
+            </div>
+          </div>
+        </div>
+
+        <n-alert
+          v-if="lastSyncResults.length > 0"
+          :type="lastSyncResults.some((r) => r.status === 'failed') ? 'warning' : 'success'"
+          title="本次下发结果"
+        >
+          <div v-for="r in lastSyncResults" :key="r.node_id" style="font-size: 12.5px; margin-top: 2px">
+            <code>{{ r.node_id }}</code>：
+            <span v-if="r.status === 'success'">
+              同步成功（子节点证书 #{{ r.remote_cert_id }}，{{ r.reloaded ? 'Web 服务已重载' : '已落盘' }}）
+              <span v-if="r.error"> — {{ r.error }}</span>
+            </span>
+            <span v-else style="color: var(--zp-rose)">失败：{{ r.error }}</span>
+          </div>
+        </n-alert>
+
+        <n-space justify="end">
+          <n-button @click="showSyncCertModal = false">关闭</n-button>
+          <n-button secondary :loading="savingSyncTargets" @click="saveSyncTargetsOnly">
+            仅保存自动同步配置
+          </n-button>
+          <n-button
+            type="primary"
+            :loading="syncingCert"
+            :disabled="syncSelectedNodeIDs.length === 0"
+            @click="executeManualSyncCert"
+          >
+            立即下发到所选节点 ({{ syncSelectedNodeIDs.length }})
+          </n-button>
+        </n-space>
+      </n-space>
     </n-modal>
 
     <!-- External Pre-existing Web Configs Modal (Nginx + Caddy: Mode A In-Place Edit & Mode B One-Click Adopt) -->
