@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, watch, onMounted, onUnmounted } from 'vue'
 import { NModal, NForm, NFormItem, NInput, NButton, NSpace, NAlert } from 'naive-ui'
-import { apiRequest, getEntryBase, type PublicAuthProviders } from '../api'
+import { apiRequest, getEntryBase, type MeResponse, type PublicAuthProviders } from '../api'
 import ZpIcon from './ZpIcon.vue'
 
 const props = defineProps<{
@@ -20,21 +20,83 @@ const errMsg = ref('')
 const oidcEnabled = ref(false)
 const passwordEnabled = ref(true)
 const oidcProviderName = ref('SSO 单点登录')
+const waitingOIDC = ref(false)
+
+let oidcPopup: Window | null = null
+let oidcChannel: BroadcastChannel | null = null
+let oidcPollTimer: number | undefined
+
+function stopOIDCWait() {
+  waitingOIDC.value = false
+  if (oidcPollTimer !== undefined) {
+    window.clearInterval(oidcPollTimer)
+    oidcPollTimer = undefined
+  }
+  if (oidcPopup && !oidcPopup.closed) {
+    try {
+      oidcPopup.close()
+    } catch {
+      // ignore cross-origin close restrictions
+    }
+  }
+  oidcPopup = null
+}
+
+function handleOIDCReverified() {
+  if (!props.show) return
+  stopOIDCWait()
+  emit('resolved', true)
+}
 
 function onPopupMessage(ev: MessageEvent) {
   if (ev.origin !== window.location.origin) return
   if (ev.data && ev.data.type === 'zp:oidc-reverified') {
-    emit('resolved', true)
+    handleOIDCReverified()
+  }
+}
+
+function onStorageEvent(ev: StorageEvent) {
+  if (ev.key === 'zp_oidc_reverified_ts' && ev.newValue) {
+    handleOIDCReverified()
   }
 }
 
 function startOIDCReverify() {
+  stopOIDCWait()
+  errMsg.value = ''
   const url = `${getEntryBase()}/api/v1/auth/oidc/start?purpose=reverify`
   const w = 520
   const h = 640
   const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - w) / 2))
   const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - h) / 2))
-  window.open(url, 'zp_oidc_reverify', `width=${w},height=${h},left=${left},top=${top}`)
+  oidcPopup = window.open(url, 'zp_oidc_reverify', `width=${w},height=${h},left=${left},top=${top}`)
+  waitingOIDC.value = true
+
+  // Fallback poll: even if IdP COOP severs window.opener or blocks storage/BC,
+  // detect server-side reverified=true and auto-resume without refreshing the page.
+  oidcPollTimer = window.setInterval(async () => {
+    if (!props.show) {
+      stopOIDCWait()
+      return
+    }
+    try {
+      const me = await apiRequest<MeResponse>('/auth/me', undefined, false)
+      if (me?.reverified) {
+        handleOIDCReverified()
+        return
+      }
+    } catch {
+      // ignore transient error
+    }
+    if (oidcPopup && oidcPopup.closed) {
+      waitingOIDC.value = false
+      if (oidcPollTimer !== undefined) {
+        window.clearInterval(oidcPollTimer)
+        oidcPollTimer = undefined
+      }
+      oidcPopup = null
+    }
+  }, 1500)
 }
 
 watch(
@@ -44,6 +106,7 @@ watch(
       password.value = ''
       totpCode.value = ''
       errMsg.value = ''
+      stopOIDCWait()
       try {
         const prov = await apiRequest<PublicAuthProviders>('/auth/providers', undefined, false)
         oidcEnabled.value = Boolean(prov.oidc_enabled)
@@ -52,16 +115,41 @@ watch(
       } catch {
         // ignore
       }
+    } else {
+      stopOIDCWait()
     }
   }
 )
 
 onMounted(() => {
   window.addEventListener('message', onPopupMessage)
+  window.addEventListener('storage', onStorageEvent)
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      oidcChannel = new BroadcastChannel('zp-oidc-reverify')
+      oidcChannel.onmessage = (ev) => {
+        if (ev.data && ev.data.type === 'zp:oidc-reverified') {
+          handleOIDCReverified()
+        }
+      }
+    } catch {
+      oidcChannel = null
+    }
+  }
 })
 
 onUnmounted(() => {
+  stopOIDCWait()
   window.removeEventListener('message', onPopupMessage)
+  window.removeEventListener('storage', onStorageEvent)
+  if (oidcChannel) {
+    try {
+      oidcChannel.close()
+    } catch {
+      // ignore
+    }
+    oidcChannel = null
+  }
 })
 
 async function submit() {
@@ -122,8 +210,8 @@ function cancel() {
     </n-alert>
 
     <div v-if="oidcEnabled" style="margin-bottom: 14px">
-      <n-button secondary type="primary" block @click="startOIDCReverify">
-        通过 {{ oidcProviderName }} 重新验证身份
+      <n-button secondary type="primary" block :loading="waitingOIDC" @click="startOIDCReverify">
+        {{ waitingOIDC ? `正在等待 ${oidcProviderName} 完成验证...` : `通过 ${oidcProviderName} 重新验证身份` }}
       </n-button>
     </div>
 

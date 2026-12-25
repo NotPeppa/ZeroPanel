@@ -19,7 +19,10 @@ import {
 import { apiRequest, type CronJobItem, type CronRunItem } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 
+import { useConfirm } from '../confirm'
+
 const message = useMessage()
+const confirmDialog = useConfirm()
 const jobs = ref<CronJobItem[]>([])
 const loading = ref(false)
 
@@ -219,7 +222,13 @@ async function openRuns(row: CronJobItem) {
 }
 
 async function deleteJob(row: CronJobItem) {
-  if (!window.confirm(`确认删除计划任务「${row.name}」吗？`)) return
+  const ok = await confirmDialog({
+    title: '删除计划任务',
+    content: `确认删除计划任务「${row.name}」吗？`,
+    positiveText: '确认删除',
+    type: 'error'
+  })
+  if (!ok) return
   try {
     await apiRequest(`/nodes/local/cron/${row.id}`, { method: 'DELETE' })
     message.success('已删除并从系统 Cron 移除')

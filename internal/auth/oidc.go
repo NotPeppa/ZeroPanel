@@ -121,6 +121,7 @@ type OIDCVerifiedIdentity struct {
 	Name              string   `json:"name"`
 	Groups            []string `json:"groups"`
 	Purpose           string   `json:"purpose"` // "login" | "reverify"
+	SessionID         string   `json:"-"`       // Bound panel session ID for purpose="reverify"
 }
 
 func (id OIDCVerifiedIdentity) DisplayLabel() string {
@@ -138,6 +139,7 @@ type pendingOIDCFlow struct {
 	CodeVerifier string
 	RedirectURI  string
 	Purpose      string
+	SessionID    string
 	CreatedAt    time.Time
 }
 
@@ -453,12 +455,17 @@ func (m *OIDCManager) TestDiscovery(ctx context.Context, issuerURL string, insec
 
 // BeginFlow creates a PKCE S256 + state + nonce authorization redirect URL.
 func (m *OIDCManager) BeginFlow(ctx context.Context, defaultRedirectURI, purpose string, now time.Time) (authURL, state string, err error) {
+	return m.BeginFlowForSession(ctx, defaultRedirectURI, purpose, "", now)
+}
+
+func (m *OIDCManager) BeginFlowForSession(ctx context.Context, defaultRedirectURI, purpose, sessionID string, now time.Time) (authURL, state string, err error) {
 	cfg := m.LoadConfig(ctx)
 	if !cfg.Enabled || strings.TrimSpace(cfg.IssuerURL) == "" || strings.TrimSpace(cfg.ClientID) == "" {
 		return "", "", errors.New("OIDC 单点登录尚未启用或配置不完整")
 	}
 	if purpose != "reverify" {
 		purpose = "login"
+		sessionID = ""
 	}
 
 	doc, err := m.Discover(ctx, cfg.IssuerURL, cfg.InsecureSkipVerify)
@@ -512,6 +519,7 @@ func (m *OIDCManager) BeginFlow(ctx context.Context, defaultRedirectURI, purpose
 		CodeVerifier: verifier,
 		RedirectURI:  redirectURI,
 		Purpose:      purpose,
+		SessionID:    strings.TrimSpace(sessionID),
 		CreatedAt:    now,
 	}
 	m.mu.Unlock()
@@ -623,6 +631,7 @@ func (m *OIDCManager) CompleteFlow(ctx context.Context, cookieState, queryState,
 
 	identity := extractIdentityFromClaims(claims)
 	identity.Purpose = flow.Purpose
+	identity.SessionID = flow.SessionID
 
 	// Enrich from userinfo_endpoint when email/username/groups are missing from id_token
 	needGroups := len(splitAllowList(cfg.AllowedGroups)) > 0 && len(identity.Groups) == 0

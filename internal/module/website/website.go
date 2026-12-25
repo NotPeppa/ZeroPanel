@@ -1235,15 +1235,68 @@ func (m *Module) handleDeleteSite(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = m.ReapplyActiveConfig(r.Context())
 
-	if deleteRoot && site.RootDir != "" && strings.HasPrefix(site.RootDir, m.defaultSitesBaseDir()+string(os.PathSeparator)) {
-		_ = os.RemoveAll(site.RootDir)
+	rootDeleted := false
+	rootDeleteSkipped := ""
+	if deleteRoot && strings.TrimSpace(site.RootDir) != "" {
+		if reason := m.canSafelyDeleteSiteRoot(r.Context(), site.RootDir); reason != "" {
+			rootDeleteSkipped = reason
+		} else if rmErr := os.RemoveAll(filepath.Clean(site.RootDir)); rmErr != nil {
+			rootDeleteSkipped = "删除目录失败: " + rmErr.Error()
+		} else {
+			rootDeleted = true
+		}
 	}
 	if site.SiteUser != "" {
 		RecycleSiteUserIfUnused(r.Context(), m.plat, m.runner, m.store, site.SiteUser)
 	}
 
-	m.audit(r, "site.delete", site.Name, "success", "")
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+	auditDetail := ""
+	if deleteRoot {
+		auditDetail = fmt.Sprintf("delete_root=1 deleted=%v", rootDeleted)
+	}
+	m.audit(r, "site.delete", site.Name, "success", auditDetail)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":             true,
+		"root_deleted":        rootDeleted,
+		"root_delete_skipped": rootDeleteSkipped,
+	})
+}
+
+func (m *Module) canSafelyDeleteSiteRoot(ctx context.Context, rawDir string) string {
+	clean := filepath.Clean(strings.TrimSpace(rawDir))
+	if !filepath.IsAbs(clean) {
+		return "网站目录不是绝对路径，已跳过删除"
+	}
+	baseDir := filepath.Clean(m.defaultSitesBaseDir())
+	protected := map[string]bool{
+		"/": true, "/bin": true, "/boot": true, "/dev": true, "/etc": true,
+		"/home": true, "/lib": true, "/lib64": true, "/media": true, "/mnt": true,
+		"/opt": true, "/proc": true, "/root": true, "/run": true, "/sbin": true,
+		"/srv": true, "/sys": true, "/tmp": true, "/usr": true, "/var": true,
+		"/var/www": true, "/var/www/html": true, "/var/lib": true, "/var/log": true,
+		baseDir: true,
+	}
+	if protected[clean] {
+		return "目标路径属于受保护的系统目录，已跳过删除"
+	}
+	// Require at least 2 path segments (e.g. /www/site or /var/www/site) to avoid wiping top-level dirs.
+	parts := strings.Split(strings.Trim(clean, "/"), "/")
+	if len(parts) < 2 {
+		return "目标路径层级过浅，已跳过删除"
+	}
+	// Ensure no other remaining site shares the same root_dir.
+	if sites, err := m.store.ListSites(ctx); err == nil {
+		for _, other := range sites {
+			if strings.TrimSpace(other.RootDir) == "" {
+				continue
+			}
+			otherClean := filepath.Clean(strings.TrimSpace(other.RootDir))
+			if otherClean == clean || strings.HasPrefix(otherClean, clean+string(os.PathSeparator)) {
+				return fmt.Sprintf("目录正被其他站点「%s」使用，已跳过删除", other.Name)
+			}
+		}
+	}
+	return ""
 }
 
 func (m *Module) handleListSiteUsers(w http.ResponseWriter, r *http.Request) {

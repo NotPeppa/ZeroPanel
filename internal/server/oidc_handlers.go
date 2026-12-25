@@ -63,7 +63,18 @@ func (s *CoreServer) handleOIDCStart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	purpose := strings.TrimSpace(r.URL.Query().Get("purpose"))
-	authURL, state, err := s.oidc.BeginFlow(r.Context(), s.defaultOIDCCallbackURL(r), purpose, time.Now())
+	var boundSessionID string
+	if purpose == "reverify" {
+		// SameSite=Strict session cookies are sent on this first-party start request,
+		// but browsers omit them on the cross-site redirect back from the external IdP.
+		// Bind the verified session ID into the single-use server-side OIDC flow state here.
+		if sessCookie, cErr := r.Cookie(auth.SessionCookieName); cErr == nil && sessCookie.Value != "" {
+			if sess, sErr := s.opts.Store.GetSessionByTokenHash(r.Context(), security.SHA256Hex(sessCookie.Value)); sErr == nil {
+				boundSessionID = sess.ID
+			}
+		}
+	}
+	authURL, state, err := s.oidc.BeginFlowForSession(r.Context(), s.defaultOIDCCallbackURL(r), purpose, boundSessionID, time.Now())
 	if err != nil {
 		s.redirectOIDCLoginError(w, r, entry, err.Error())
 		return
@@ -134,13 +145,28 @@ func (s *CoreServer) handleOIDCCallback(w http.ResponseWriter, r *http.Request) 
 
 	// Step-up secondary verification mode (`purpose=reverify` opened from ReverifyModal popup)
 	if identity.Purpose == "reverify" {
-		if sessCookie, cErr := r.Cookie(auth.SessionCookieName); cErr == nil && sessCookie.Value != "" {
-			if sess, sErr := s.opts.Store.GetSessionByTokenHash(r.Context(), security.SHA256Hex(sessCookie.Value)); sErr == nil {
-				_ = s.opts.Store.UpdateSessionReverified(r.Context(), sess.ID, now)
-				_ = s.opts.Store.WriteAudit(r.Context(), sess.Username, clientIP, "auth.reverify", "panel", "success", "oidc:"+identity.DisplayLabel())
-				writeFirstPartyReverifyHTML(w, entry+"/")
-				return
+		targetSessID := strings.TrimSpace(identity.SessionID)
+		targetUsername := "admin"
+		if targetSessID != "" {
+			if sess, sErr := s.opts.Store.GetSessionByID(r.Context(), targetSessID); sErr == nil && sess != nil {
+				targetUsername = sess.Username
+			} else {
+				targetSessID = ""
 			}
+		}
+		if targetSessID == "" {
+			if sessCookie, cErr := r.Cookie(auth.SessionCookieName); cErr == nil && sessCookie.Value != "" {
+				if sess, sErr := s.opts.Store.GetSessionByTokenHash(r.Context(), security.SHA256Hex(sessCookie.Value)); sErr == nil {
+					targetSessID = sess.ID
+					targetUsername = sess.Username
+				}
+			}
+		}
+		if targetSessID != "" {
+			_ = s.opts.Store.UpdateSessionReverified(r.Context(), targetSessID, now)
+			_ = s.opts.Store.WriteAudit(r.Context(), targetUsername, clientIP, "auth.reverify", "panel", "success", "oidc:"+identity.DisplayLabel())
+			writeFirstPartyReverifyHTML(w)
+			return
 		}
 	}
 
@@ -206,15 +232,54 @@ func writeFirstPartyBounceHTML(w http.ResponseWriter, targetPath string) {
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=%s"><title>Signing in...</title></head><body><script>window.location.replace(%s);</script></body></html>`, escapedAttr, string(jsTargetBytes))
 }
 
-func writeFirstPartyReverifyHTML(w http.ResponseWriter, fallbackPath string) {
-	if fallbackPath == "" {
-		fallbackPath = "/"
-	}
-	jsTargetBytes, _ := json.Marshal(fallbackPath)
+func writeFirstPartyReverifyHTML(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Verified</title></head><body><script>if(window.opener){window.opener.postMessage({type:"zp:oidc-reverified"},window.location.origin);window.close();}else{window.location.replace(%s);}</script></body></html>`, string(jsTargetBytes))
+	_, _ = fmt.Fprint(w, `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>身份验证已通过</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#0f172a;color:#e2e8f0}
+  @media(prefers-color-scheme:light){body{background:#f8fafc;color:#0f172a}}
+  .card{padding:28px 32px;border-radius:14px;text-align:center;max-width:360px;background:rgba(148,163,184,.12);border:1px solid rgba(148,163,184,.25)}
+  h3{margin:0 0 8px;font-size:16px}
+  p{margin:0 0 16px;font-size:13px;opacity:.8;line-height:1.5}
+  button{padding:8px 18px;border-radius:8px;border:none;background:#10b981;color:#fff;font-size:13px;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="card">
+  <h3>身份二次验证已通过</h3>
+  <p>正在自动返回原页面并继续操作…<br>若此窗口未自动关闭，可直接点击下方按钮关闭。</p>
+  <button type="button" onclick="window.close()">关闭窗口</button>
+</div>
+<script>
+(function(){
+  var ts = String(Date.now());
+  try {
+    if (typeof BroadcastChannel !== "undefined") {
+      var bc = new BroadcastChannel("zp-oidc-reverify");
+      bc.postMessage({ type: "zp:oidc-reverified", ts: ts });
+      bc.close();
+    }
+  } catch (e) {}
+  try {
+    window.localStorage.setItem("zp_oidc_reverified_ts", ts);
+  } catch (e) {}
+  try {
+    if (window.opener && !window.opener.closed) {
+      window.opener.postMessage({ type: "zp:oidc-reverified", ts: ts }, window.location.origin);
+    }
+  } catch (e) {}
+  try { window.close(); } catch (e) {}
+  setTimeout(function(){ try { window.close(); } catch (e) {} }, 150);
+})();
+</script>
+</body>
+</html>`)
 }
 
 func (s *CoreServer) handleGetOIDCConfig(w http.ResponseWriter, r *http.Request) {

@@ -17,7 +17,10 @@ import {
 import { apiRequest, type ProcessItem, type PortItem } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 
+import { useConfirm } from '../confirm'
+
 const message = useMessage()
+const confirmDialog = useConfirm()
 const activeSubTab = ref<'procs' | 'ports'>('procs')
 
 // Processes state
@@ -198,7 +201,13 @@ async function fetchPorts() {
 
 async function killProcess(pid: number, name: string, signal: 'TERM' | 'KILL') {
   const actionLabel = signal === 'KILL' ? '强制杀死 (SIGKILL)' : '优雅结束 (SIGTERM)'
-  if (!window.confirm(`确认向进程 ${name} (PID ${pid}) 发送 ${actionLabel} 信号吗？`)) {
+  const ok = await confirmDialog({
+    title: '发送进程信号',
+    content: `确认向进程 ${name} (PID ${pid}) 发送 ${actionLabel} 信号吗？`,
+    positiveText: signal === 'KILL' ? '强制杀死' : '确认结束',
+    type: signal === 'KILL' ? 'error' : 'warning'
+  })
+  if (!ok) {
     return
   }
   try {

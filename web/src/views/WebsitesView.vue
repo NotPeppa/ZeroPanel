@@ -51,7 +51,10 @@ import PageHeader from '../components/PageHeader.vue'
 import ZpIcon, { type ZpIconName } from '../components/ZpIcon.vue'
 import PathPickerModal from '../components/PathPickerModal.vue'
 
+import { useConfirm } from '../confirm'
+
 const message = useMessage()
+const confirmDialog = useConfirm()
 
 // --- WebServer Engine State ---
 const activeEngine = ref<'nginx' | 'caddy'>('nginx')
@@ -1154,7 +1157,13 @@ async function submitInstallTarball() {
 
 async function removeManagedRuntime(row: RuntimeInventoryItem) {
   const actionLabel = row.source === 'custom' ? '解绑该自定义路径（不会删除磁盘上的原始目录）' : `卸载移除 ${row.label}`
-  if (!window.confirm(`确认${actionLabel}吗？`)) return
+  const ok = await confirmDialog({
+    title: row.source === 'custom' ? '解绑运行环境' : '卸载运行环境',
+    content: `确认${actionLabel}吗？`,
+    positiveText: row.source === 'custom' ? '确认解绑' : '确认卸载',
+    type: 'warning'
+  })
+  if (!ok) return
   try {
     await apiRequest(`/nodes/local/runtimes/${encodeURIComponent(row.id)}`, { method: 'DELETE' })
     message.success('已移除运行环境')
@@ -1573,10 +1582,68 @@ async function triggerBuildVenv(row: SiteItem) {
 }
 
 async function deleteSite(row: SiteItem) {
-  if (!window.confirm(`确认删除网站「${row.name}」吗？（默认保留网站目录下的文件）`)) return
+  const deleteRoot = ref(false)
+  const hasRootDir = Boolean((row.root_dir || '').trim())
+  const ok = await confirmDialog({
+    title: '删除网站',
+    content: () =>
+      h('div', { style: 'display: flex; flex-direction: column; gap: 12px; padding-top: 4px' }, [
+        h('div', null, `确认删除网站「${row.name}」吗？`),
+        hasRootDir
+          ? h(
+              'div',
+              {
+                style:
+                  'padding: 10px 12px; border-radius: 8px; border: 1px solid var(--zp-border); background: var(--zp-surface-subtle, rgba(148,163,184,0.08))'
+              },
+              [
+                h(
+                  NCheckbox,
+                  {
+                    checked: deleteRoot.value,
+                    'onUpdate:checked': (val: boolean) => {
+                      deleteRoot.value = val
+                    }
+                  },
+                  { default: () => '同时永久删除网站根目录文件' }
+                ),
+                h(
+                  'div',
+                  { style: 'margin-top: 6px; font-size: 12px; color: var(--zp-text-secondary); word-break: break-all' },
+                  [
+                    '目录路径：',
+                    h('code', null, row.root_dir)
+                  ]
+                ),
+                deleteRoot.value
+                  ? h(
+                      'div',
+                      { style: 'margin-top: 6px; font-size: 12px; color: var(--zp-rose)' },
+                      '警告：勾选后将永久清空该目录及其下所有文件，无法恢复。'
+                    )
+                  : null
+              ]
+            )
+          : null
+      ]),
+    positiveText: '确认删除',
+    type: 'error'
+  })
+  if (!ok) return
   try {
-    await apiRequest(`/nodes/local/sites/${row.id}`, { method: 'DELETE' })
-    message.success('网站已删除')
+    const q = deleteRoot.value ? '?delete_root=1' : ''
+    const res = await apiRequest<{
+      deleted: boolean
+      root_deleted?: boolean
+      root_delete_skipped?: string
+    }>(`/nodes/local/sites/${row.id}${q}`, { method: 'DELETE' })
+    if (deleteRoot.value && res?.root_delete_skipped) {
+      message.warning(`网站已删除，但根目录未清理：${res.root_delete_skipped}`)
+    } else if (deleteRoot.value && res?.root_deleted) {
+      message.success('网站及其根目录文件已删除')
+    } else {
+      message.success('网站已删除')
+    }
     loadSites()
   } catch (err: any) {
     message.error(err?.message || '删除网站失败')
@@ -1651,7 +1718,13 @@ async function renewCert(id: number) {
 }
 
 async function deleteCert(id: number) {
-  if (!window.confirm('确认删除该证书吗？')) return
+  const ok = await confirmDialog({
+    title: '删除 SSL 证书',
+    content: '确认删除该 SSL 证书吗？',
+    positiveText: '确认删除',
+    type: 'error'
+  })
+  if (!ok) return
   try {
     await apiRequest(`/nodes/local/certs/${id}`, { method: 'DELETE' })
     message.success('证书已删除')
@@ -1850,7 +1923,13 @@ async function createDNSAccount() {
 }
 
 async function deleteDNSAccount(id: number) {
-  if (!window.confirm('确认删除该 DNS 验证凭据吗？')) return
+  const ok = await confirmDialog({
+    title: '删除 DNS 验证凭据',
+    content: '确认删除该 DNS 验证凭据吗？',
+    positiveText: '确认删除',
+    type: 'error'
+  })
+  if (!ok) return
   try {
     await apiRequest(`/nodes/local/dns-accounts/${id}`, { method: 'DELETE' })
     message.success('已删除 DNS 账户')

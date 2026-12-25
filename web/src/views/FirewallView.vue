@@ -30,7 +30,10 @@ import {
 import PageHeader from '../components/PageHeader.vue'
 import ZpIcon from '../components/ZpIcon.vue'
 
+import { useConfirm } from '../confirm'
+
 const message = useMessage()
+const confirmDialog = useConfirm()
 
 // Firewall state
 const fwBackend = ref('none')
@@ -371,7 +374,13 @@ async function loadRepos() {
 }
 
 async function grantConsent(repo: RepoCatalogItem) {
-  if (!window.confirm(`确认信任并允许使用社区第三方仓库「${repo.name}」（维护者: ${repo.maintainer}）吗？`)) {
+  const ok = await confirmDialog({
+    title: '信任第三方软件仓库',
+    content: `确认信任并允许使用社区第三方仓库「${repo.name}」（维护者: ${repo.maintainer}）吗？`,
+    positiveText: '确认信任',
+    type: 'warning'
+  })
+  if (!ok) {
     return
   }
   try {

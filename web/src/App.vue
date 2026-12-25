@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { NConfigProvider, NGlobalStyle, NMessageProvider, darkTheme, zhCN, dateZhCN } from 'naive-ui'
+import { NConfigProvider, NDialogProvider, NGlobalStyle, NMessageProvider, darkTheme, zhCN, dateZhCN } from 'naive-ui'
 import {
   apiRequest,
   setCSRFToken,
@@ -146,7 +146,8 @@ onUnmounted(() => {
     :date-locale="dateZhCN"
   >
     <n-global-style />
-    <n-message-provider placement="top-right">
+    <n-dialog-provider>
+      <n-message-provider placement="top-right">
       <div v-if="bootChecking" class="boot-loader">
         <ZpLogo :size="44" />
         <div class="boot-spinner"></div>
@@ -178,7 +179,8 @@ onUnmounted(() => {
         :totp-enabled="currentUser?.totp_enabled"
         @resolved="onReverifyResolved"
       />
-    </n-message-provider>
+      </n-message-provider>
+    </n-dialog-provider>
   </n-config-provider>
 </template>
 

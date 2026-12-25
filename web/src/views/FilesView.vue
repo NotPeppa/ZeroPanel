@@ -27,7 +27,10 @@ import {
 import PageHeader from '../components/PageHeader.vue'
 import ZpIcon from '../components/ZpIcon.vue'
 
+import { useConfirm } from '../confirm'
+
 const message = useMessage()
+const confirmDialog = useConfirm()
 const currentPath = ref('/')
 const pathInput = ref('/')
 const searchQuery = ref('')
@@ -906,7 +909,13 @@ async function submitPermissions() {
 
 async function deletePaths(paths: string[]) {
   if (!paths.length) return
-  if (!window.confirm(`确认永久删除选中的 ${paths.length} 项文件/目录吗？`)) return
+  const ok = await confirmDialog({
+    title: '永久删除文件',
+    content: `确认永久删除选中的 ${paths.length} 项文件/目录吗？此操作不可恢复。`,
+    positiveText: '永久删除',
+    type: 'error'
+  })
+  if (!ok) return
   try {
     await apiRequest('/nodes/local/files/delete', {
       method: 'POST',
