@@ -990,6 +990,20 @@ func (m *Module) handleUpdateSite(w http.ResponseWriter, r *http.Request) {
 		updated.Enabled = *req.Enabled
 	}
 
+	// Keep Nginx RawWebConfig SSL directives in sync when the user switches/binds/unbinds
+	// a certificate in the site editor (e.g. adopted sites or sites with raw config overrides).
+	if rawTrim := strings.TrimSpace(updated.RawWebConfig); rawTrim != "" && !strings.HasPrefix(rawTrim, "{") {
+		if updated.CertID > 0 {
+			if certRec, cErr := m.store.GetCertificate(r.Context(), updated.CertID); cErr == nil && certRec != nil && certRec.CertPath != "" && certRec.KeyPath != "" {
+				if prevSite.CertID != updated.CertID || !nginx.RawConfigHasCertPaths(updated.RawWebConfig, certRec.CertPath, certRec.KeyPath) {
+					updated.RawWebConfig = nginx.RewriteRawConfigSSL(updated.RawWebConfig, certRec, updated.HTTP2Enabled)
+				}
+			}
+		} else if prevSite.CertID != 0 {
+			updated.RawWebConfig = nginx.RewriteRawConfigSSL(updated.RawWebConfig, nil, false)
+		}
+	}
+
 	if updated.RootDir != "" && (updated.SiteType == "static" || updated.SiteType == "php" || updated.SiteType == "java" || updated.SiteType == "python") {
 		_ = os.MkdirAll(updated.RootDir, 0o750)
 	}
