@@ -552,7 +552,7 @@ onUnmounted(() => {
     </n-card>
 
     <!-- Generate 15-minute Single-Use Join Token Modal (§15.2) -->
-    <n-modal v-model:show="showJoinModal" preset="card" title="添加受控子节点 · 生成一次性接入命令 (15 分钟有效)" style="max-width: 650px">
+    <n-modal v-model:show="showJoinModal" preset="card" title="添加受控子节点 · 生成一次性接入命令 (15 分钟有效)" style="max-width: 650px" :mask-closable="false">
       <n-space vertical :size="12">
         <n-alert type="info">
           接入令牌<strong>仅可使用一次</strong>且 15 分钟后自动作废。受控机器支持<strong>全新裸机免预装一键接入</strong>，自动关闭自身公网监听、无需开放任何入站端口，主动建立反向 <code>mTLS + yamux</code> 隧道。
@@ -633,7 +633,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Batch Upgrade Modal -->
-    <n-modal v-model:show="showBatchModal" preset="card" title="批量升级在线 Agent 节点" style="max-width: 520px">
+    <n-modal v-model:show="showBatchModal" preset="card" title="批量升级在线 Agent 节点" style="max-width: 520px" :mask-closable="false">
       <n-space vertical :size="12">
         <div style="font-size: 13px; opacity: 0.8">
           Master 下发升级通道后，各在线 Agent 将独立下载对应架构二进制、强制校验 SHA-256 与内置 Minisign 签名，并执行带 30s 健康检查失败自动回滚的升级流程。
@@ -673,6 +673,7 @@ onUnmounted(() => {
       preset="card"
       :title="`节点资源告警阈值 · ${thresholdNode?.name || thresholdNode?.id || ''}`"
       style="max-width: 560px"
+      :mask-closable="false"
     >
       <n-space vertical :size="14">
         <div class="zp-mode-grid" style="margin-bottom: 0">
@@ -826,6 +827,7 @@ onUnmounted(() => {
       preset="card"
       :title="`设置节点显示别名 · ${renameTarget?.id || ''}`"
       style="max-width: 440px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <n-input

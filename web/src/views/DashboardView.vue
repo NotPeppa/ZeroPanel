@@ -2121,7 +2121,7 @@ onUnmounted(() => {
       </n-layout-content>
     </n-layout>
 
-    <n-modal v-model:show="showAliasModal" preset="card" title="设置节点面板显示别名" style="max-width: 440px">
+    <n-modal v-model:show="showAliasModal" preset="card" title="设置节点面板显示别名" style="max-width: 440px" :mask-closable="false">
       <n-form @submit.prevent="submitNodeAlias(false)">
         <n-form-item label="面板显示别名（留空则显示系统原 Hostname）">
           <n-input
@@ -2147,8 +2147,8 @@ onUnmounted(() => {
       </n-form>
     </n-modal>
 
-    <n-drawer v-model:show="showNotifyDrawer" :width="410" placement="right">
-      <n-drawer-content title="最近告警与通知" closable>
+    <n-drawer v-model:show="showNotifyDrawer" :width="410" placement="right" :mask-closable="false">
+      <n-drawer-content title="最近告警与通知" closable :mask-closable="false">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px">
           <n-button size="tiny" type="primary" secondary @click="goNotifyCenter">
             渠道配置与告警规则

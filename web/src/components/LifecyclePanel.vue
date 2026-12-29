@@ -610,7 +610,7 @@ onUnmounted(() => {
         <n-button size="small" :disabled="!remote || listingRemote" @click="browseRemote">浏览远端备份</n-button>
         <small v-if="!remoteTargets.length">尚未配置异地存储；支持 S3、HTTPS WebDAV 和 FTPS。</small>
       </n-space>
-      <n-modal v-model:show="browsingRemote" preset="card" :title="'远端归档 · ' + remote.toUpperCase()" style="max-width: 760px">
+      <n-modal v-model:show="browsingRemote" preset="card" :title="'远端归档 · ' + remote.toUpperCase()" style="max-width: 760px" :mask-closable="false">
         <p>下载会校验 SHA-256 并导入本地，不会覆盖同名文件。需要恢复时，再从本地列表选择。</p>
         <div v-if="listingRemote">正在读取…</div>
         <div v-else-if="!remoteKeys.length">未找到 ZeroPanel 上传的归档。</div>
@@ -699,7 +699,7 @@ onUnmounted(() => {
     </n-card>
 
     <!-- Restore Confirmation Modal -->
-    <n-modal v-model:show="showRestoreModal" preset="card" title="从备份归档恢复面板" style="max-width: 520px">
+    <n-modal v-model:show="showRestoreModal" preset="card" title="从备份归档恢复面板" style="max-width: 520px" :mask-closable="false">
       <n-space vertical :size="12">
         <n-alert type="warning">
           恢复归档 <code>{{ restoreTarget?.name }}</code> 将替换当前 <code>panel.db</code>、<code>config.toml</code>、<code>secret.key</code> 与全部证书，并立即重新渲染 Web 服务器、PHP-FPM 隔离池及系统计划任务配置。
@@ -719,7 +719,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Uninstall Modal -->
-    <n-modal v-model:show="showUninstallModal" preset="card" title="卸载 ZeroPanel 面板" style="max-width: 620px">
+    <n-modal v-model:show="showUninstallModal" preset="card" title="卸载 ZeroPanel 面板" style="max-width: 620px" :mask-closable="false">
       <n-space vertical :size="12">
         <div>
           <div style="margin-bottom: 8px; font-size: 13px; font-weight: 600">1. 选择卸载范围：</div>
@@ -851,7 +851,7 @@ onUnmounted(() => {
     <n-modal
       v-model:show="showUpdateModal"
       preset="card"
-      :mask-closable="!applyingUpdate && !upgradePolling"
+      :mask-closable="false"
       :closable="!applyingUpdate && !upgradePolling"
       :title="checkResult?.has_update ? `发现新版本 v${checkResult.latest_version}` : `版本说明 v${checkResult?.latest_version || updateStatus?.current_version || ''}`"
       style="max-width: 600px"
@@ -936,7 +936,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Backup Task Progress Modal -->
-    <n-modal v-model:show="showTaskModal" preset="card" title="备份任务进度" style="max-width: 600px">
+    <n-modal v-model:show="showTaskModal" preset="card" title="备份任务进度" style="max-width: 600px" :mask-closable="false">
       <n-space vertical :size="10">
         <n-progress
           type="line"

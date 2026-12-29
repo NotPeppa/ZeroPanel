@@ -620,6 +620,7 @@ onUnmounted(() => {
       preset="card"
       :title="editingSnippetId ? '编辑快捷命令片段' : '新建快捷命令片段'"
       style="max-width: 520px; width: 92vw"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <div class="snip-form-field">

@@ -75,8 +75,15 @@ body {
 
 code,
 pre,
-.zp-mono {
+.zp-mono,
+.zp-mono input,
+.zp-mono textarea {
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Prevent descenders and underscores (_) from being clipped in single-line inputs on Windows/DPI scaling */
+.n-input .n-input__input-el {
+  line-height: normal !important;
 }
 
 p code,

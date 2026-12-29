@@ -3,6 +3,9 @@
 package website
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -12,6 +15,7 @@ import (
 
 	"github.com/NotPeppa/ZeroPanel/internal/config"
 	"github.com/NotPeppa/ZeroPanel/internal/store"
+	"github.com/NotPeppa/ZeroPanel/internal/system"
 	"github.com/NotPeppa/ZeroPanel/internal/system/platform"
 	"github.com/NotPeppa/ZeroPanel/internal/system/svc"
 )
@@ -164,5 +168,207 @@ func TestBuildAppServiceSpecAndSystemdOpenRCRendering(t *testing.T) {
 	}
 	if err := ValidateRawServiceUnit("[Service]\nUser=zp_app\nExecStart=/bin/true\n"); err != nil {
 		t.Fatalf("expected valid non-root unit accepted, got %v", err)
+	}
+}
+
+type fakePkgManager struct {
+	system.PkgManager
+	name      string
+	installed [][]string
+	failPkgs  map[string]error
+}
+
+func (f *fakePkgManager) Name() string { return f.name }
+
+func (f *fakePkgManager) Install(_ context.Context, pkgs []string, _ io.Writer) error {
+	cp := append([]string(nil), pkgs...)
+	f.installed = append(f.installed, cp)
+	if len(pkgs) > 0 && f.failPkgs != nil {
+		if err, ok := f.failPkgs[pkgs[0]]; ok {
+			return err
+		}
+	}
+	return nil
+}
+
+type fakePlatform struct {
+	system.Platform
+	pkg system.PkgManager
+}
+
+func (f *fakePlatform) Pkg() system.PkgManager { return f.pkg }
+
+func TestPythonVenvAutoInstallAndPreflightHelpers(t *testing.T) {
+	debianErr := `The virtual environment was not created successfully because ensurepip is not
+available.  On Debian/Ubuntu systems, you need to install the python3-venv
+package using the following command.
+
+    apt install python3.13-venv
+
+You may need to use sudo with that command.`
+
+	if !isMissingEnsurepipError(debianErr) {
+		t.Fatal("expected Debian ensurepip error to be detected")
+	}
+	if !isMissingEnsurepipError("No module named 'venv'") {
+		t.Fatal("expected missing venv module error to be detected")
+	}
+	if isMissingEnsurepipError("permission denied") {
+		t.Fatal("unexpected match for unrelated permission error")
+	}
+
+	pkgs := inferAptPythonVenvPackages(context.Background(), "", debianErr)
+	if len(pkgs) != 2 || pkgs[0] != "python3.13-venv" || pkgs[1] != "python3-venv" {
+		t.Fatalf("expected [python3.13-venv python3-venv], got %v", pkgs)
+	}
+
+	// Auto-install should try python3.13-venv first, then fall back to python3-venv if unavailable.
+	fp := &fakePkgManager{
+		name:     "apt",
+		failPkgs: map[string]error{"python3.13-venv": errors.New("not found")},
+	}
+	var logBuf bytes.Buffer
+	if !tryAutoInstallPythonVenv(context.Background(), &fakePlatform{pkg: fp}, "", debianErr, &logBuf) {
+		t.Fatalf("expected fallback install of python3-venv to succeed, log:\n%s", logBuf.String())
+	}
+	if len(fp.installed) != 2 || fp.installed[0][0] != "python3.13-venv" || fp.installed[1][0] != "python3-venv" {
+		t.Fatalf("unexpected install sequence: %+v", fp.installed)
+	}
+
+	// Non-apt package managers should be skipped cleanly.
+	dnf := &fakePkgManager{name: "dnf"}
+	if tryAutoInstallPythonVenv(context.Background(), &fakePlatform{pkg: dnf}, "", debianErr, &logBuf) {
+		t.Fatal("expected non-apt package manager to return false")
+	}
+
+	// IsPythonVenvReady must reject half-created .venv missing pip/pyvenv.cfg.
+	tmp := t.TempDir()
+	siteRoot := filepath.Join(tmp, "pyproj")
+	venvBin := filepath.Join(siteRoot, ".venv", "bin")
+	if err := os.MkdirAll(venvBin, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venvBin, "python"), []byte("#!/bin/sh\n"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if IsPythonVenvReady(siteRoot) {
+		t.Fatal("expected incomplete .venv (without pyvenv.cfg and pip) to report not ready")
+	}
+	if err := os.WriteFile(filepath.Join(siteRoot, ".venv", "pyvenv.cfg"), []byte("home = /usr/bin\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(venvBin, "pip"), []byte("#!/bin/sh\n"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if !IsPythonVenvReady(siteRoot) {
+		t.Fatal("expected complete .venv to report ready")
+	}
+
+	// checkDirTraversableForUser must detect a 0700 parent directory blocking another uid/gid.
+	// Use a 0755 base directory under /tmp so macOS's 0700 per-user $TMPDIR does not mask the test parent.
+	traverseBase, err := os.MkdirTemp("/tmp", "zp-traverse-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(traverseBase) })
+	if err := os.Chmod(traverseBase, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lockedParent := filepath.Join(traverseBase, "root-like")
+	childDir := filepath.Join(lockedParent, "apps", "demo")
+	if err := os.MkdirAll(childDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(lockedParent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(lockedParent, 0o755)
+
+	otherUID := uint32(os.Getuid()) + 12345
+	otherGID := uint32(os.Getgid()) + 12345
+	if err := checkDirTraversableForUser("zp_demo", otherUID, otherGID, childDir); err == nil {
+		t.Fatal("expected checkDirTraversableForUser to reject 0700 parent directory")
+	} else if !strings.Contains(err.Error(), lockedParent) {
+		t.Fatalf("expected error to name blocking parent %s, got: %v", lockedParent, err)
+	}
+	if err := os.Chmod(lockedParent, 0o711); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDirTraversableForUser("zp_demo", otherUID, otherGID, childDir); err != nil {
+		t.Fatalf("expected 0711 parent directory to be traversable, got: %v", err)
+	}
+}
+
+func TestPythonSrcLayoutPYTHONPATHAndPipPackageValidation(t *testing.T) {
+	tmp := t.TempDir()
+	cfg, _ := config.Default()
+	cfg.Paths.DataDir = filepath.Join(tmp, "data")
+	cfg.Paths.LogDir = filepath.Join(tmp, "log")
+	plat := platform.Detect(slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	// 1. src-layout project should automatically receive PYTHONPATH=<root>/src unless user overrides it.
+	srcRoot := filepath.Join(tmp, "photon-wxpush")
+	srcDir := filepath.Join(srcRoot, "src")
+	if err := os.MkdirAll(srcDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	pySite := store.Site{
+		ID:         12,
+		Name:       "wxpush",
+		SiteType:   "python",
+		RootDir:    srcRoot,
+		SiteUser:   "zp_wxpush",
+		AppPort:    8012,
+		AppRuntime: "uvicorn",
+		AppEntry:   "wxpush:app",
+	}
+	_, envContent, err := BuildAppServiceSpec(plat, cfg, pySite)
+	if err != nil {
+		t.Fatalf("BuildAppServiceSpec failed: %v", err)
+	}
+	if !strings.Contains(envContent, "PYTHONPATH="+srcDir) {
+		t.Fatalf("expected auto PYTHONPATH=%s in env, got:\n%s", srcDir, envContent)
+	}
+
+	// Custom PYTHONPATH must take precedence over auto-detected src/.
+	pySite.AppEnv = "PYTHONPATH=/custom/lib"
+	_, customEnv, err := BuildAppServiceSpec(plat, cfg, pySite)
+	if err != nil {
+		t.Fatalf("BuildAppServiceSpec(custom PYTHONPATH) failed: %v", err)
+	}
+	if !strings.Contains(customEnv, "PYTHONPATH=/custom/lib") || strings.Contains(customEnv, "PYTHONPATH="+srcDir) {
+		t.Fatalf("expected custom PYTHONPATH to override default, got:\n%s", customEnv)
+	}
+
+	// 2. hasLocalPythonProjectManifest detects pyproject.toml and setup.py.
+	if hasLocalPythonProjectManifest(srcRoot) {
+		t.Fatal("expected false before pyproject.toml/setup.py exists")
+	}
+	if err := os.WriteFile(filepath.Join(srcRoot, "pyproject.toml"), []byte("[project]\nname='wxpush'\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if !hasLocalPythonProjectManifest(srcRoot) {
+		t.Fatal("expected true when pyproject.toml exists")
+	}
+
+	// 3. ParseSafePipPackages accepts valid specs and rejects flags/URLs/shell metacharacters.
+	pkgs, err := ParseSafePipPackages("wxpush, requests>=2.31,<3\nuvicorn[standard]==0.30.0 wxpush")
+	if err != nil {
+		t.Fatalf("ParseSafePipPackages valid failed: %v", err)
+	}
+	if len(pkgs) != 3 || pkgs[0] != "wxpush" || pkgs[1] != "requests>=2.31,<3" || pkgs[2] != "uvicorn[standard]==0.30.0" {
+		t.Fatalf("unexpected parsed packages: %v", pkgs)
+	}
+	for _, bad := range []string{
+		"",
+		"-r /etc/passwd",
+		"--index-url=http://evil",
+		"git+https://github.com/a/b.git",
+		"wxpush; id",
+		"../localpkg",
+	} {
+		if _, err := ParseSafePipPackages(bad); err == nil {
+			t.Fatalf("expected ParseSafePipPackages to reject %q", bad)
+		}
 	}
 }

@@ -38,7 +38,7 @@ async function run(action:'install'|'save'|'remove') {
 </script>
 <template>
   <n-button size="small" @click="show=true;load(target)">配置远端存储</n-button>
-  <n-modal v-model:show="show" preset="card" title="远端备份存储" style="max-width:560px" :closable="!busy" :mask-closable="!busy" :close-on-esc="!busy" @after-leave="form.secret=''">
+  <n-modal v-model:show="show" preset="card" title="远端备份存储" style="max-width:560px" :closable="!busy" :mask-closable="false" :close-on-esc="!busy" @after-leave="form.secret=''">
     <n-space v-if="!props.installed" vertical>
       首次使用需要从当前系统软件源安装 rclone。
       <n-button :loading="busy" @click="run('install')">安装传输工具</n-button>

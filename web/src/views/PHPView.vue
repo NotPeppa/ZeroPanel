@@ -481,6 +481,7 @@ onUnmounted(() => {
       preset="card"
       title="启用第三方社区软件仓库确认 (L3 信任分级)"
       style="max-width: 560px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <n-alert type="warning" title="首次启用 L3 社区软件源需管理员显式确认">
@@ -522,6 +523,7 @@ onUnmounted(() => {
       preset="card"
       :title="`PHP ${activeExtRow?.version || ''} 常用扩展管理`"
       style="max-width: 620px"
+      :mask-closable="false"
     >
       <div style="margin-bottom: 12px; font-size: 12px; opacity: 0.75">
         所有扩展均通过发行版预编译二进制包安装（拒绝高内存开销的源码编译），安装或移除后将自动热重载对应版本的 PHP-FPM。
@@ -559,6 +561,7 @@ onUnmounted(() => {
       preset="card"
       :title="`PHP ${iniVer} 配置调优 (Drop-in 覆盖)`"
       style="max-width: 580px"
+      :mask-closable="false"
     >
       <div style="margin-bottom: 12px; font-size: 12px; opacity: 0.75">
         配置写入路径：<code>{{ iniDropInPath }}</code>
@@ -580,7 +583,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Async Task Progress & Output Modal -->
-    <n-modal v-model:show="showTaskModal" preset="card" title="后台软件包任务输出" style="max-width: 640px">
+    <n-modal v-model:show="showTaskModal" preset="card" title="后台软件包任务输出" style="max-width: 640px" :mask-closable="false">
       <n-space vertical :size="10">
         <div style="display: flex; justify-content: space-between; align-items: center">
           <span>任务 ID：<code>{{ watchedTask?.id }}</code></span>

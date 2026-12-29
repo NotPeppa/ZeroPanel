@@ -1717,7 +1717,7 @@ onUnmounted(() => {
     </n-card>
 
     <!-- Create Container Modal -->
-    <n-modal v-model:show="showCreateContainerModal" preset="card" title="创建并启动容器" style="max-width: 600px">
+    <n-modal v-model:show="showCreateContainerModal" preset="card" title="创建并启动容器" style="max-width: 600px" :mask-closable="false">
       <n-form label-placement="left" label-width="115" @submit.prevent="submitCreateContainer">
         <n-form-item label="容器名称">
           <n-input v-model:value="cName" placeholder="选填，如 my-redis（留空由 Docker 自动命名）" />
@@ -1793,6 +1793,7 @@ onUnmounted(() => {
       preset="card"
       :title="`删除容器 — ${removeTargetContainer?.name || ''}`"
       style="max-width: 460px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <div>确认删除容器 <code>{{ removeTargetContainer?.name }}</code> ({{ removeTargetContainer?.short_id }})？</div>
@@ -1817,6 +1818,7 @@ onUnmounted(() => {
       preset="card"
       :title="`容器标准输出日志 — ${logsTarget?.name || ''}`"
       style="max-width: 760px"
+      :mask-closable="false"
     >
       <div class="zp-toolbar" style="margin-bottom: 10px">
         <n-space align="center">
@@ -1846,6 +1848,7 @@ onUnmounted(() => {
       preset="card"
       :title="`容器即时资源占用 — ${statsTarget?.name || ''}`"
       style="max-width: 480px"
+      :mask-closable="false"
     >
       <div v-if="currentStats" style="display: flex; flex-direction: column; gap: 14px">
         <div>
@@ -1884,6 +1887,7 @@ onUnmounted(() => {
       :title="`容器交互终端 (docker exec) — ${execTarget?.name || ''}`"
       style="max-width: 860px"
       @after-leave="cleanupExecTerminal"
+      :mask-closable="false"
     >
       <div class="zp-toolbar" style="margin-bottom: 10px">
         <n-space align="center">
@@ -1916,6 +1920,7 @@ onUnmounted(() => {
       preset="card"
       :title="composeEditID === null ? '新建 Docker Compose 编排项目' : `编辑 Compose 项目 — ${composeName}`"
       style="max-width: 720px"
+      :mask-closable="false"
     >
       <n-form label-placement="top" @submit.prevent="submitComposeForm">
         <n-alert
@@ -1967,7 +1972,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Create Network Modal -->
-    <n-modal v-model:show="showCreateNetworkModal" preset="card" title="新建自定义 Docker 网络" style="max-width: 480px">
+    <n-modal v-model:show="showCreateNetworkModal" preset="card" title="新建自定义 Docker 网络" style="max-width: 480px" :mask-closable="false">
       <n-form label-placement="left" label-width="110" @submit.prevent="submitCreateNetwork">
         <n-form-item label="网络名称">
           <n-input v-model:value="netName" placeholder="如 app_internal_net" />
@@ -1995,7 +2000,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Create Volume Modal -->
-    <n-modal v-model:show="showCreateVolumeModal" preset="card" title="新建持久化存储卷" style="max-width: 440px">
+    <n-modal v-model:show="showCreateVolumeModal" preset="card" title="新建持久化存储卷" style="max-width: 440px" :mask-closable="false">
       <n-form label-placement="left" label-width="105" @submit.prevent="submitCreateVolume">
         <n-form-item label="存储卷名称">
           <n-input v-model:value="volName" placeholder="如 pg_prod_data" />
@@ -2016,6 +2021,7 @@ onUnmounted(() => {
       preset="card"
       title="Docker 守护进程与镜像加速配置 (daemon.json)"
       style="max-width: 560px"
+      :mask-closable="false"
     >
       <n-form label-placement="left" label-width="145" @submit.prevent="submitDaemonConfig">
         <n-form-item label="镜像加速源地址">
@@ -2055,7 +2061,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Import External Compose Modal -->
-    <n-modal v-model:show="showImportComposeModal" preset="card" title="导入服务器已有 Compose 编排" style="max-width: 560px">
+    <n-modal v-model:show="showImportComposeModal" preset="card" title="导入服务器已有 Compose 编排" style="max-width: 560px" :mask-closable="false">
       <n-form label-placement="top" @submit.prevent="submitImportCompose">
         <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
           支持选择已有项目目录或 <code>docker-compose.yml</code> / <code>compose.yaml</code> 文件进行原位纳管，会自动读取同目录的 <code>.env</code>，不移动原文件、不重启现有容器。
@@ -2094,7 +2100,7 @@ onUnmounted(() => {
     />
 
     <!-- Async Task Progress Modal -->
-    <n-modal v-model:show="showTaskModal" preset="card" title="Docker 异步任务输出" style="max-width: 640px">
+    <n-modal v-model:show="showTaskModal" preset="card" title="Docker 异步任务输出" style="max-width: 640px" :mask-closable="false">
       <n-space vertical :size="10">
         <n-progress
           type="line"

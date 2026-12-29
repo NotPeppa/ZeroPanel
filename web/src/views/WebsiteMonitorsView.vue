@@ -277,6 +277,7 @@ onUnmounted(() => {
       preset="card"
       :title="detailRound ? '本轮节点详情' : '最新节点详情'"
       style="width: min(600px, calc(100vw - 32px))"
+      :mask-closable="false"
       @update:show="(show) => { if (!show) closeDetails() }"
     >
       <template v-if="detailMonitor">
@@ -316,7 +317,7 @@ onUnmounted(() => {
       preset="card"
       :title="editingId === null ? '添加网站监控' : '编辑网站监控'"
       :closable="!saving"
-      :mask-closable="!saving"
+      :mask-closable="false"
       :close-on-esc="!saving"
       style="width: min(480px, 94vw)"
     >

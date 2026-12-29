@@ -577,6 +577,7 @@ onMounted(() => {
       preset="card"
       title="选择要安装或启用的系统防火墙"
       style="max-width: 640px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <n-alert type="info">
@@ -647,6 +648,7 @@ onMounted(() => {
       preset="card"
       :title="`当前底层内核规则集 (${fwBackend})`"
       style="max-width: 780px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">

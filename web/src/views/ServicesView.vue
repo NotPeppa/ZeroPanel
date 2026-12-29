@@ -192,7 +192,7 @@ onMounted(() => {
         :max-height="580"
       />
 
-      <n-modal v-model:show="showLogsModal" preset="card" :title="`服务运行日志: ${logServiceName}`" style="max-width: 860px">
+      <n-modal v-model:show="showLogsModal" preset="card" :title="`服务运行日志: ${logServiceName}`" style="max-width: 860px" :mask-closable="false">
         <pre class="zp-log-viewer" style="max-height: 480px">{{ loadingLogs ? '正在读取日志...' : logContent }}</pre>
         <n-space justify="end" style="margin-top: 12px">
           <n-button size="small" @click="openLogs(logServiceName)" :loading="loadingLogs">刷新日志</n-button>

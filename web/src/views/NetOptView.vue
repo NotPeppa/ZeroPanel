@@ -534,6 +534,7 @@ onMounted(() => {
       preset="card"
       title="生成的持久化 sysctl 配置文件预览"
       style="max-width: 620px; width: 94vw"
+      :mask-closable="false"
     >
       <n-space vertical :size="10">
         <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--zp-text-secondary)">

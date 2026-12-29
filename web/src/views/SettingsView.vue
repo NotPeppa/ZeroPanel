@@ -1057,7 +1057,7 @@ onMounted(() => {
       </n-tab-pane>
     </n-tabs>
 
-    <n-modal v-model:show="recoveryCodesModal" preset="card" title="请妥善保存一次性恢复码" style="max-width: 460px">
+    <n-modal v-model:show="recoveryCodesModal" preset="card" title="请妥善保存一次性恢复码" style="max-width: 460px" :mask-closable="false">
       <n-alert type="warning" style="margin-bottom: 12px">
         以下 8 个恢复码<strong>仅显示这一次</strong>！当手机丢失无法获取动态验证码时，每个恢复码可替代一次验证码登录。
       </n-alert>
@@ -1068,14 +1068,14 @@ onMounted(() => {
       </n-space>
     </n-modal>
 
-    <n-modal v-model:show="showCreatedKeyModal" preset="card" title="密钥已签发（明文仅展示这一次）" style="max-width: 680px">
+    <n-modal v-model:show="showCreatedKeyModal" preset="card" title="密钥已签发（明文仅展示这一次）" style="max-width: 680px" :mask-closable="false">
       <n-alert type="warning" style="margin-bottom: 12px">
         服务端仅存储该密钥的 SHA-256 哈希，关闭窗口后将无法再次查看完整明文。权限档位：<strong>{{ createdKeyScope }}</strong>，所有 AI 调用均独立记入面板审计日志。
       </n-alert>
 
       <div style="margin-bottom: 6px; font-size: 12.5px; font-weight: 600">API Key 明文：</div>
       <n-space style="margin-bottom: 14px" align="center">
-        <n-input :value="createdPlainKey" readonly style="width: 480px; max-width: 100%" />
+        <n-input :value="createdPlainKey" readonly class="zp-mono" style="width: 480px; max-width: 100%" />
         <n-button secondary @click="copyText(createdPlainKey)">复制密钥</n-button>
       </n-space>
 

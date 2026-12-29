@@ -127,53 +127,145 @@ func rewriteRawConfigAttachCert(lines []string, certPath, keyPath string, http2E
 		return patched
 	}
 
-	// Neither directive existed yet (e.g. adopted HTTP-only raw config now enabling HTTPS).
-	// Inject listen 443 ssl + certificate directives into the first server block.
+	// Neither directive existed yet (e.g. adopted HTTP-only raw config or detached multi-server config).
+	// Pick the primary server block (skipping HTTP->HTTPS 301 redirect blocks) to inject 443 ssl + cert paths.
+	blocks := findServerBlocks(out)
+	if len(blocks) == 0 {
+		return out
+	}
+	target := pickPrimarySSLServerBlock(out, blocks)
+
 	hasListen443 := false
 	hasHTTP2 := false
-	for _, line := range out {
-		trimmed := strings.TrimSpace(line)
+	for i := target.start; i <= target.end && i < len(out); i++ {
+		trimmed := strings.TrimSpace(out[i])
 		if strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if reListen443Any.MatchString(line) {
+		if reListen443Any.MatchString(out[i]) {
 			hasListen443 = true
 		}
-		if reHTTP2Line.MatchString(line) {
+		if reHTTP2Line.MatchString(out[i]) {
 			hasHTTP2 = true
 		}
 	}
 
 	patched := make([]string, 0, len(out)+5)
-	injected := false
-	for _, line := range out {
+	for i, line := range out {
 		patched = append(patched, line)
-		if !injected && !strings.HasPrefix(strings.TrimSpace(line), "#") {
-			if m := reServerOpenLine.FindStringSubmatch(line); m != nil {
-				indent := m[1] + "    "
-				if !hasListen443 {
-					patched = append(patched, indent+"listen 443 ssl;")
-					if http2Enabled && !hasHTTP2 {
-						patched = append(patched, indent+"http2 on;")
-					}
+		if i == target.start {
+			indent := target.indent + "    "
+			if !hasListen443 {
+				patched = append(patched, indent+"listen 443 ssl;")
+				if http2Enabled && !hasHTTP2 {
+					patched = append(patched, indent+"http2 on;")
 				}
-				patched = append(patched,
-					fmt.Sprintf("%sssl_certificate     %s;", indent, certPath),
-					fmt.Sprintf("%sssl_certificate_key %s;", indent, keyPath),
-				)
-				injected = true
 			}
+			patched = append(patched,
+				fmt.Sprintf("%sssl_certificate     %s;", indent, certPath),
+				fmt.Sprintf("%sssl_certificate_key %s;", indent, keyPath),
+			)
 		}
 	}
 	return patched
 }
 
+type serverBlockSpan struct {
+	start  int
+	end    int
+	indent string
+}
+
+func findServerBlocks(lines []string) []serverBlockSpan {
+	var blocks []serverBlockSpan
+	inServer := false
+	depth := 0
+	var cur serverBlockSpan
+
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !inServer {
+			if m := reServerOpenLine.FindStringSubmatch(line); m != nil {
+				inServer = true
+				cur = serverBlockSpan{start: i, end: i, indent: m[1]}
+				depth = strings.Count(line, "{") - strings.Count(line, "}")
+				if depth <= 0 {
+					blocks = append(blocks, cur)
+					inServer = false
+				}
+			}
+			continue
+		}
+		depth += strings.Count(line, "{") - strings.Count(line, "}")
+		if depth <= 0 {
+			cur.end = i
+			blocks = append(blocks, cur)
+			inServer = false
+		}
+	}
+	if inServer {
+		cur.end = len(lines) - 1
+		blocks = append(blocks, cur)
+	}
+	return blocks
+}
+
+func isRedirectOnlyServerBlock(lines []string, blk serverBlockSpan) bool {
+	hasHTTPSRedirect := false
+	hasBackendOrContent := false
+	for i := blk.start; i <= blk.end && i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.Contains(lower, "return 301 https://") || strings.Contains(lower, "return 308 https://") {
+			hasHTTPSRedirect = true
+		}
+		if strings.HasPrefix(lower, "proxy_pass ") ||
+			strings.HasPrefix(lower, "fastcgi_pass ") ||
+			strings.HasPrefix(lower, "uwsgi_pass ") ||
+			strings.HasPrefix(lower, "ssl_protocols ") ||
+			strings.HasPrefix(lower, "http2 ") {
+			hasBackendOrContent = true
+		}
+	}
+	return hasHTTPSRedirect && !hasBackendOrContent
+}
+
+func pickPrimarySSLServerBlock(lines []string, blocks []serverBlockSpan) serverBlockSpan {
+	for _, blk := range blocks {
+		if !isRedirectOnlyServerBlock(lines, blk) {
+			return blk
+		}
+	}
+	return blocks[0]
+}
+
 func rewriteRawConfigDetachCert(lines []string) []string {
 	out := make([]string, 0, len(lines))
-	removedSSLListen := false
-	hasAnyListen := false
+	blocks := findServerBlocks(lines)
 
-	for _, line := range lines {
+	// Track per-block whether a 443 ssl listen line was removed and whether any listen remains.
+	blockOfLine := make([]int, len(lines))
+	for i := range blockOfLine {
+		blockOfLine[i] = -1
+	}
+	for bi, blk := range blocks {
+		for i := blk.start; i <= blk.end && i < len(lines); i++ {
+			blockOfLine[i] = bi
+		}
+	}
+
+	removedSSLListen := make([]bool, len(blocks))
+	hasAnyListen := make([]bool, len(blocks))
+	keptBlockStart := make(map[int]int) // output line index -> block index
+
+	for i, line := range lines {
+		bi := blockOfLine[i]
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "#") {
 			out = append(out, line)
@@ -183,29 +275,37 @@ func rewriteRawConfigDetachCert(lines []string) []string {
 			continue
 		}
 		if reListen443SSL.MatchString(line) {
-			removedSSLListen = true
+			if bi >= 0 {
+				removedSSLListen[bi] = true
+			}
 			continue
 		}
-		if reListenAny.MatchString(line) {
-			hasAnyListen = true
+		if reListenAny.MatchString(line) && bi >= 0 {
+			hasAnyListen[bi] = true
+		}
+		if bi >= 0 && i == blocks[bi].start {
+			keptBlockStart[len(out)] = bi
 		}
 		out = append(out, line)
 	}
 
-	if removedSSLListen && !hasAnyListen {
-		patched := make([]string, 0, len(out)+1)
-		injected := false
-		for _, line := range out {
-			patched = append(patched, line)
-			if !injected && !strings.HasPrefix(strings.TrimSpace(line), "#") {
-				if m := reServerOpenLine.FindStringSubmatch(line); m != nil {
-					patched = append(patched, m[1]+"    listen 80;")
-					injected = true
-				}
-			}
+	needsListen80 := false
+	for bi := range blocks {
+		if removedSSLListen[bi] && !hasAnyListen[bi] {
+			needsListen80 = true
+			break
 		}
-		return patched
+	}
+	if !needsListen80 {
+		return out
 	}
 
-	return out
+	patched := make([]string, 0, len(out)+len(blocks))
+	for idx, line := range out {
+		patched = append(patched, line)
+		if bi, ok := keptBlockStart[idx]; ok && removedSSLListen[bi] && !hasAnyListen[bi] {
+			patched = append(patched, blocks[bi].indent+"    listen 80;")
+		}
+	}
+	return patched
 }

@@ -196,6 +196,7 @@ watch(
     preset="card"
     :title="props.title"
     style="max-width: 680px"
+    :mask-closable="false"
     @update:show="(v) => emit('update:show', v)"
   >
     <div class="picker-body">

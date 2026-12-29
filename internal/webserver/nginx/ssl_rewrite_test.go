@@ -101,3 +101,64 @@ func TestRewriteRawConfigSSL_DetachAddsListen80WhenOnly443Existed(t *testing.T) 
 		t.Fatalf("expected fallback listen 80; when 443 ssl was the only listener, got:\n%s", detached)
 	}
 }
+
+func TestRewriteRawConfigSSL_MultiServerSkips301RedirectBlock(t *testing.T) {
+	rawMulti := `server {
+    listen 80;
+    server_name ush.ukeau.com;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/zeropanel/acme-webroot;
+        default_type "text/plain";
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    ssl_certificate     /var/lib/zeropanel/certs/1/fullchain.pem;
+    ssl_certificate_key /var/lib/zeropanel/certs/1/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    server_name ush.ukeau.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:8642;
+    }
+}
+`
+	// Detach then re-attach a new certificate: must inject into the 2nd (proxy_pass) server block, NOT the 1st 301 block.
+	detached := RewriteRawConfigSSL(rawMulti, nil, false)
+	newCert := &store.Certificate{
+		CertPath: "/var/lib/zeropanel/certs/2/fullchain.pem",
+		KeyPath:  "/var/lib/zeropanel/certs/2/privkey.pem",
+	}
+	reattached := RewriteRawConfigSSL(detached, newCert, true)
+
+	parts := strings.Split(reattached, "server {")
+	if len(parts) != 3 {
+		t.Fatalf("expected 2 server blocks, got:\n%s", reattached)
+	}
+	redirectBlock := parts[1]
+	proxyBlock := parts[2]
+
+	if strings.Contains(redirectBlock, "443") || strings.Contains(redirectBlock, "ssl_certificate") {
+		t.Fatalf("301 redirect block must NOT receive 443/ssl_certificate, got:\n%s", redirectBlock)
+	}
+	for _, want := range []string{
+		"listen 443 ssl;",
+		"ssl_certificate     /var/lib/zeropanel/certs/2/fullchain.pem;",
+		"ssl_certificate_key /var/lib/zeropanel/certs/2/privkey.pem;",
+		"proxy_pass http://127.0.0.1:8642;",
+	} {
+		if !strings.Contains(proxyBlock, want) {
+			t.Fatalf("expected %q in proxy server block, got:\n%s", want, proxyBlock)
+		}
+	}
+	if err := ValidateRawNginxConfig(reattached); err != nil {
+		t.Fatalf("reattached multi-server config failed validation: %v", err)
+	}
+}

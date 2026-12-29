@@ -290,6 +290,25 @@ const appLogPath = ref('')
 const appLogContent = ref('')
 const loadingAppLogs = ref(false)
 const controllingApp = ref(false)
+const pipInstallInput = ref('')
+const installingPip = ref(false)
+
+const detectedMissingPythonModules = computed<string[]>(() => {
+  if (activeAppSite.value?.site_type !== 'python' || !appLogContent.value) return []
+  const found: string[] = []
+  const seen = new Set<string>()
+  const re = /ModuleNotFoundError:\s*No module named ['"]([A-Za-z0-9_.-]+)['"]/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(appLogContent.value)) !== null) {
+    const topPkg = (m[1] || '').split('.')[0].trim()
+    if (topPkg && !seen.has(topPkg)) {
+      seen.add(topPkg)
+      found.push(topPkg)
+      if (found.length >= 5) break
+    }
+  }
+  return found
+})
 
 // --- Site Permissions Preview & Fix Modal (§9.3.1) ---
 const showPermModal = ref(false)
@@ -1532,6 +1551,7 @@ async function saveSiteDirectConfig() {
 
 async function openAppLogs(row: SiteItem) {
   activeAppSite.value = row
+  pipInstallInput.value = ''
   showAppLogsModal.value = true
   await refreshAppLogs()
 }
@@ -1578,6 +1598,43 @@ async function triggerBuildVenv(row: SiteItem) {
     watchTask(res.task_id, () => loadSites())
   } catch (err: any) {
     message.error(err?.message || '提交虚拟环境构建任务失败')
+  }
+}
+
+function appendMissingModuleToPip(modName: string) {
+  const cur = pipInstallInput.value.trim()
+  const parts = cur ? cur.split(/\s+/) : []
+  if (!parts.includes(modName)) {
+    parts.push(modName)
+    pipInstallInput.value = parts.join(' ')
+  }
+}
+
+async function installPythonPackages() {
+  if (!activeAppSite.value) return
+  const pkgs = pipInstallInput.value.trim()
+  if (!pkgs) {
+    message.warning('请输入要安装的 Python 包名（如 wxpush 或 requests>=2.31）')
+    return
+  }
+  installingPip.value = true
+  try {
+    const res = await apiRequest<{ task_id: string }>(
+      `/nodes/local/sites/${activeAppSite.value.id}/python/packages`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ packages: pkgs })
+      }
+    )
+    pipInstallInput.value = ''
+    watchTask(res.task_id, () => {
+      loadSites()
+      refreshAppLogs()
+    })
+  } catch (err: any) {
+    message.error(err?.message || '提交依赖安装任务失败')
+  } finally {
+    installingPip.value = false
   }
 }
 
@@ -2606,7 +2663,7 @@ onUnmounted(() => {
     </n-card>
 
     <!-- Add DNS Account Modal -->
-    <n-modal v-model:show="showDNSModal" preset="card" title="添加 DNS API 验证凭据" style="max-width: 500px">
+    <n-modal v-model:show="showDNSModal" preset="card" title="添加 DNS API 验证凭据" style="max-width: 500px" :mask-closable="false">
       <n-form label-placement="left" label-width="105" @submit.prevent="createDNSAccount">
         <n-form-item label="凭据备注名">
           <n-input v-model:value="dnsName" placeholder="如：主域名 Cloudflare" />
@@ -2649,6 +2706,7 @@ onUnmounted(() => {
       preset="card"
       :title="siteModalTitle"
       style="max-width: 680px"
+      :mask-closable="false"
     >
       <n-form label-placement="left" label-width="112" @submit.prevent="submitSite">
         <!-- Visual Architecture Selector -->
@@ -2945,6 +3003,7 @@ onUnmounted(() => {
       preset="card"
       :title="runtimeMgrLang === 'java' ? 'JDK 多版本动态管理 (自动扫描 · 在线拉取 · 自定义路径)' : 'Python 多解释器版本管理 (自动扫描 · 系统源 · 自定义路径)'"
       style="max-width: 820px"
+      :mask-closable="false"
     >
       <n-space vertical size="medium">
         <div>
@@ -3108,6 +3167,7 @@ onUnmounted(() => {
       preset="card"
       :title="`选择 ${webVerTargetEngine === 'nginx' ? 'Nginx' : 'Caddy'} 安装版本`"
       style="max-width: 560px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <n-select
@@ -3140,6 +3200,7 @@ onUnmounted(() => {
       preset="card"
       :title="`站点配置编辑与预览 — ${previewSiteName} (${previewEngine.toUpperCase()})`"
       style="max-width: 840px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <n-alert v-if="rawConfigError" type="error" title="配置校验未通过（已拦截并保持旧配置正常运行）">
@@ -3282,6 +3343,7 @@ onUnmounted(() => {
       preset="card"
       :title="`应用守护服务与运行日志 — ${activeAppSite?.name || ''} (${appLogUnit})`"
       style="max-width: 780px"
+      :mask-closable="false"
     >
       <n-space vertical size="small">
         <n-space justify="space-between" align="center" wrap>
@@ -3301,6 +3363,50 @@ onUnmounted(() => {
             <n-button size="tiny" :loading="loadingAppLogs" @click="refreshAppLogs">刷新日志</n-button>
           </n-space>
         </n-space>
+        <div
+          v-if="activeAppSite?.site_type === 'python'"
+          style="padding: 10px 12px; border-radius: 8px; border: 1px solid var(--zp-border); background: var(--zp-surface-subtle, rgba(148,163,184,0.06))"
+        >
+          <n-space vertical :size="8">
+            <n-space align="center" :wrap="false">
+              <n-input
+                v-model:value="pipInstallInput"
+                size="small"
+                placeholder="在 .venv 中安装依赖包（空格分隔，如 wxpush requests>=2.31）"
+                @keyup.enter="installPythonPackages"
+              />
+              <n-button
+                size="small"
+                type="primary"
+                secondary
+                :loading="installingPip"
+                @click="installPythonPackages"
+              >
+                pip 安装
+              </n-button>
+              <n-button
+                size="small"
+                quaternary
+                @click="activeAppSite && triggerBuildVenv(activeAppSite)"
+              >
+                重建 .venv
+              </n-button>
+            </n-space>
+            <div v-if="detectedMissingPythonModules.length > 0" style="font-size: 12px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap">
+              <span style="opacity: 0.78">日志检测到缺失模块（点击填入，若是本地 src/ 包请点“重建 .venv”）：</span>
+              <n-tag
+                v-for="mod in detectedMissingPythonModules"
+                :key="mod"
+                size="small"
+                type="warning"
+                style="cursor: pointer"
+                @click="appendMissingModuleToPip(mod)"
+              >
+                + {{ mod }}
+              </n-tag>
+            </div>
+          </n-space>
+        </div>
         <pre class="zp-log-viewer" style="max-height: 420px">{{ appLogContent }}</pre>
       </n-space>
     </n-modal>
@@ -3311,6 +3417,7 @@ onUnmounted(() => {
       preset="card"
       :title="`网站目录权限预览与修复 — ${permSite?.name || ''}`"
       style="max-width: 580px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <n-alert type="info">
@@ -3359,7 +3466,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- ACME Request Modal -->
-    <n-modal v-model:show="showACMEModal" preset="card" title="申请 ACME 免费 SSL 证书 (Let's Encrypt)" style="max-width: 540px">
+    <n-modal v-model:show="showACMEModal" preset="card" title="申请 ACME 免费 SSL 证书 (Let's Encrypt)" style="max-width: 540px" :mask-closable="false">
       <n-form label-placement="left" label-width="105" @submit.prevent="submitACME">
         <n-form-item label="申请域名">
           <n-input v-model:value="acmeDomainsText" type="textarea" :rows="2" placeholder="如 example.com www.example.com 或 *.example.com" />
@@ -3401,7 +3508,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Import Custom Cert Modal -->
-    <n-modal v-model:show="showImportCertModal" preset="card" title="导入自定义 PEM 证书" style="max-width: 560px">
+    <n-modal v-model:show="showImportCertModal" preset="card" title="导入自定义 PEM 证书" style="max-width: 560px" :mask-closable="false">
       <n-form label-placement="left" label-width="95" @submit.prevent="submitImportCert">
         <n-form-item label="备注名称">
           <n-input v-model:value="importCertName" placeholder="选填，留空自动提取主域名" />
@@ -3420,7 +3527,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Self-Signed Cert Modal -->
-    <n-modal v-model:show="showSelfSignedModal" preset="card" title="生成多域名自签测试证书" style="max-width: 460px">
+    <n-modal v-model:show="showSelfSignedModal" preset="card" title="生成多域名自签测试证书" style="max-width: 460px" :mask-closable="false">
       <n-form @submit.prevent="submitSelfSigned">
         <n-form-item label="域名列表">
           <n-input v-model:value="selfSignedDomains" placeholder="如 app.local *.app.local" />
@@ -3438,6 +3545,7 @@ onUnmounted(() => {
       preset="card"
       :title="`更新证书内容：${updateCertTarget?.name || ''}`"
       style="max-width: 580px"
+      :mask-closable="false"
     >
       <n-form label-placement="left" label-width="105" @submit.prevent="submitUpdateCertContent">
         <n-alert type="info" style="margin-bottom: 12px">
@@ -3476,6 +3584,7 @@ onUnmounted(() => {
       preset="card"
       :title="`分发 SSL 证书到子节点：${syncCertTarget?.name || ''}`"
       style="max-width: 640px"
+      :mask-closable="false"
     >
       <n-space vertical size="medium">
         <n-alert type="info">
@@ -3596,6 +3705,7 @@ onUnmounted(() => {
       preset="card"
       :title="`本机存量 ${externalModalEngineLabel} 配置（原位编辑 & 一键纳管）`"
       style="max-width: 980px"
+      :mask-closable="false"
     >
       <n-space vertical size="medium">
         <n-alert v-if="externalModalEngine === 'nginx'" type="info">
@@ -3731,7 +3841,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Switch Web Engine Pre-check Confirmation Modal -->
-    <n-modal v-model:show="showSwitchEngineModal" preset="card" :title="`切换 Web 网关引擎为 ${switchTargetName}`" style="max-width: 540px">
+    <n-modal v-model:show="showSwitchEngineModal" preset="card" :title="`切换 Web 网关引擎为 ${switchTargetName}`" style="max-width: 540px" :mask-closable="false">
       <n-space vertical size="medium">
         <n-alert type="info">
           切换流程将先在隔离环境对当前 <strong>{{ sites.length }}</strong> 个站点与 <strong>{{ certs.length }}</strong> 张证书执行 <strong>{{ switchTargetName }}</strong> 配置语法预检；预检通过后再交接 <code>80/443</code> 端口并设为开机自启（后台 PHP-FPM / Java / Python 应用进程保持运行不中断，异常自动拉起原引擎回滚）。
@@ -3762,7 +3872,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Async Task Progress Modal -->
-    <n-modal v-model:show="showTaskModal" preset="card" title="异步任务执行进度" style="max-width: 680px">
+    <n-modal v-model:show="showTaskModal" preset="card" title="异步任务执行进度" style="max-width: 680px" :mask-closable="false">
       <n-space vertical size="medium">
         <n-progress
           type="line"

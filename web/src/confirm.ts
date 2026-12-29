@@ -32,11 +32,11 @@ export function confirmWithDialog(dialog: DialogApi, opts: ConfirmOptions): Prom
       content: opts.content,
       positiveText: opts.positiveText || '确认',
       negativeText: opts.negativeText || '取消',
+      maskClosable: false,
       autoFocus: false,
       onPositiveClick: () => done(true),
       onNegativeClick: () => done(false),
-      onClose: () => done(false),
-      onMaskClick: () => done(false)
+      onClose: () => done(false)
     })
   })
 }

@@ -1101,7 +1101,7 @@ onMounted(() => {
     </n-space>
 
     <!-- Create Modal -->
-    <n-modal v-model:show="showCreateModal" preset="card" :title="createKind === 'dir' ? '新建目录' : '新建空白文件'" style="max-width: 400px">
+    <n-modal v-model:show="showCreateModal" preset="card" :title="createKind === 'dir' ? '新建目录' : '新建空白文件'" style="max-width: 400px" :mask-closable="false">
       <n-form @submit.prevent="submitCreate">
         <n-form-item label="名称">
           <n-input v-model:value="createName" placeholder="输入文件或目录名" autofocus />
@@ -1114,7 +1114,7 @@ onMounted(() => {
     </n-modal>
 
     <!-- Rename Modal -->
-    <n-modal v-model:show="showRenameModal" preset="card" title="重命名" style="max-width: 400px">
+    <n-modal v-model:show="showRenameModal" preset="card" title="重命名" style="max-width: 400px" :mask-closable="false">
       <n-form @submit.prevent="submitRename">
         <n-form-item label="新名称">
           <n-input v-model:value="renameNewName" autofocus />
@@ -1133,6 +1133,7 @@ onMounted(() => {
       :title="`编辑文件: ${editorPath}`"
       :close-on-esc="!showFindBar"
       style="max-width: 920px; width: 94vw"
+      :mask-closable="false"
     >
       <div class="zp-editor-shell" @keydown="handleEditorKeydown">
         <!-- Find & Replace Bar -->
@@ -1314,7 +1315,7 @@ onMounted(() => {
     </n-modal>
 
     <!-- Chmod / Chown Modal -->
-    <n-modal v-model:show="showPermModal" preset="card" title="修改权限与属主" style="max-width: 440px">
+    <n-modal v-model:show="showPermModal" preset="card" title="修改权限与属主" style="max-width: 440px" :mask-closable="false">
       <n-form label-placement="left" label-width="95" @submit.prevent="submitPermissions">
         <n-form-item label="八进制权限">
           <n-input v-model:value="permMode" placeholder="如 0755 或 0644" />
@@ -1336,7 +1337,7 @@ onMounted(() => {
     </n-modal>
 
     <!-- Compress Modal -->
-    <n-modal v-model:show="showCompressModal" preset="card" title="创建压缩归档" style="max-width: 440px">
+    <n-modal v-model:show="showCompressModal" preset="card" title="创建压缩归档" style="max-width: 440px" :mask-closable="false">
       <n-form label-placement="left" label-width="90" @submit.prevent="submitCompress">
         <n-form-item label="压缩格式">
           <n-select

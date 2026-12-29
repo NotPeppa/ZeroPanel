@@ -719,6 +719,7 @@ onUnmounted(() => {
       preset="card"
       :title="editingAppMode === 'install' ? `安装 ${activeApp?.name || ''}` : `调整 ${activeApp?.name || ''} 配置`"
       style="max-width: 580px"
+      :mask-closable="false"
     >
       <n-form label-placement="left" label-width="145" @submit.prevent="submitAppForm">
         <n-form-item v-for="p in activeApp?.params || []" :key="p.key" :label="p.label || p.key">
@@ -761,7 +762,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Create Database Modal -->
-    <n-modal v-model:show="showCreateDBModal" preset="card" title="新建数据库" style="max-width: 540px">
+    <n-modal v-model:show="showCreateDBModal" preset="card" title="新建数据库" style="max-width: 540px" :mask-closable="false">
       <n-form label-placement="left" label-width="120" @submit.prevent="submitCreateDB">
         <n-form-item label="数据库引擎">
           <n-select
@@ -820,7 +821,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Create Standalone User Modal -->
-    <n-modal v-model:show="showCreateUserModal" preset="card" title="新建数据库账号" style="max-width: 520px">
+    <n-modal v-model:show="showCreateUserModal" preset="card" title="新建数据库账号" style="max-width: 520px" :mask-closable="false">
       <n-form label-placement="left" label-width="115" @submit.prevent="submitCreateUser">
         <n-form-item label="数据库引擎">
           <n-select
@@ -870,6 +871,7 @@ onUnmounted(() => {
       preset="card"
       :title="`SQL 备份与恢复 — ${backupTargetDB?.name || ''}`"
       style="max-width: 600px"
+      :mask-closable="false"
     >
       <n-space justify="space-between" style="margin-bottom: 12px">
         <n-button size="small" type="primary" @click="triggerDBBackup">立即导出 .sql.gz 备份</n-button>
@@ -901,7 +903,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Reveal Credentials Modal -->
-    <n-modal v-model:show="showSecretsModal" preset="card" :title="revealedAppTitle" style="max-width: 480px">
+    <n-modal v-model:show="showSecretsModal" preset="card" :title="revealedAppTitle" style="max-width: 480px" :mask-closable="false">
       <div v-for="(val, k) in revealedSecrets" :key="k" style="margin-bottom: 10px">
         <div style="font-size: 12px; opacity: 0.7; margin-bottom: 4px">{{ k }}</div>
         <n-input :value="val" readonly />
@@ -912,7 +914,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Uninstall App Modal -->
-    <n-modal v-model:show="showUninstallAppModal" preset="card" :title="`卸载 ${uninstallTargetApp?.name || ''}`" style="max-width: 460px">
+    <n-modal v-model:show="showUninstallAppModal" preset="card" :title="`卸载 ${uninstallTargetApp?.name || ''}`" style="max-width: 460px" :mask-closable="false">
       <n-space vertical :size="12">
         <div>确认卸载 {{ uninstallTargetApp?.name }} 服务及软件包？</div>
         <n-space align="center">
@@ -927,7 +929,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Import Custom YAML Recipe Modal -->
-    <n-modal v-model:show="showImportRecipeModal" preset="card" title="导入自定义 YAML 应用配方" style="max-width: 640px">
+    <n-modal v-model:show="showImportRecipeModal" preset="card" title="导入自定义 YAML 应用配方" style="max-width: 640px" :mask-closable="false">
       <n-form @submit.prevent="submitImportRecipe">
         <n-form-item label="配方 YAML 定义">
           <n-input
@@ -955,7 +957,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Async Task Progress Modal -->
-    <n-modal v-model:show="showTaskModal" preset="card" title="异步安装 / 备份任务输出" style="max-width: 640px">
+    <n-modal v-model:show="showTaskModal" preset="card" title="异步安装 / 备份任务输出" style="max-width: 640px" :mask-closable="false">
       <n-space vertical :size="10">
         <n-progress
           type="line"

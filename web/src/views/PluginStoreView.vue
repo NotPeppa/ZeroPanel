@@ -1298,6 +1298,7 @@ onUnmounted(() => {
       preset="card"
       :title="`选择 ${targetWebEngine === 'nginx' ? 'Nginx' : 'Caddy'} 安装版本`"
       style="max-width: 620px"
+      :mask-closable="false"
     >
       <n-space vertical :size="10">
         <div
@@ -1355,7 +1356,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- PHP Multi-Version Install / Uninstall Modal -->
-    <n-modal v-model:show="showPHPModal" preset="card" title="PHP 多版本运行时选装 (7.4 – 8.4)" style="max-width: 620px">
+    <n-modal v-model:show="showPHPModal" preset="card" title="PHP 多版本运行时选装 (7.4 – 8.4)" style="max-width: 620px" :mask-closable="false">
       <n-space vertical :size="10">
         <n-alert v-if="phpData?.alpine_notice" type="info">
           Alpine Linux 使用官方 community 仓库原生的并存包，仅支持当前发行版仓库提供的 PHP 版本。
@@ -1404,6 +1405,7 @@ onUnmounted(() => {
       preset="card"
       :title="runtimeLang === 'java' ? 'Java 运行时 (JDK / JRE) 安装与管理' : 'Python 运行时安装与管理'"
       style="max-width: 640px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <div v-if="runtimeLang === 'java'" style="padding: 12px; border-radius: 9px; background: var(--zp-bg-elevated); border: 1px solid var(--zp-border)">
@@ -1494,7 +1496,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Docker Install Modal -->
-    <n-modal v-model:show="showDockerInstallModal" preset="card" title="安装 Docker Engine 与 Compose" style="max-width: 540px">
+    <n-modal v-model:show="showDockerInstallModal" preset="card" title="安装 Docker Engine 与 Compose" style="max-width: 540px" :mask-closable="false">
       <n-space vertical :size="12">
         <div>
           <div style="font-size: 12px; margin-bottom: 4px">选择安装软件源：</div>
@@ -1529,6 +1531,7 @@ onUnmounted(() => {
       preset="card"
       :title="editingAppMode === 'install' ? `安装 ${activeApp?.name || ''}` : `参数配置 · ${activeApp?.name || ''}`"
       style="max-width: 540px"
+      :mask-closable="false"
     >
       <n-form v-if="activeApp" label-placement="left" label-width="140" size="small">
         <n-form-item v-for="param in activeApp.params" :key="param.key" :label="param.label || param.key">
@@ -1557,7 +1560,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Recipe Secrets Modal -->
-    <n-modal v-model:show="showSecretsModal" preset="card" :title="revealedAppTitle" style="max-width: 460px">
+    <n-modal v-model:show="showSecretsModal" preset="card" :title="revealedAppTitle" style="max-width: 460px" :mask-closable="false">
       <n-space vertical :size="8">
         <div
           v-for="(val, key) in revealedSecrets"
@@ -1576,6 +1579,7 @@ onUnmounted(() => {
       preset="card"
       :title="`卸载 ${uninstallTargetApp?.name || ''}`"
       style="max-width: 460px"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <div>确认停止并卸载 <strong>{{ uninstallTargetApp?.name }}</strong> 软件包与服务吗？</div>
@@ -1591,7 +1595,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Import Custom YAML Plugin Recipe Modal -->
-    <n-modal v-model:show="showImportRecipeModal" preset="card" title="导入自定义 YAML 插件配方" style="max-width: 600px">
+    <n-modal v-model:show="showImportRecipeModal" preset="card" title="导入自定义 YAML 插件配方" style="max-width: 600px" :mask-closable="false">
       <n-space vertical :size="12">
         <div>
           <div style="font-size: 12px; margin-bottom: 4px">插件配方 YAML 定义：</div>
@@ -1609,7 +1613,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- L3 Community Repository Consent Modal -->
-    <n-modal v-model:show="showConsentModal" preset="card" title="第三方社区软件源信任授权 (L3)" style="max-width: 500px">
+    <n-modal v-model:show="showConsentModal" preset="card" title="第三方社区软件源信任授权 (L3)" style="max-width: 500px" :mask-closable="false">
       <n-space v-if="consentRepo" vertical :size="12">
         <n-alert type="warning">
           安装此插件需要启用 L3 社区软件源 <strong>{{ consentRepo.name }}</strong>（维护方：{{ consentRepo.maintainer }}）。面板将强制校验其固定 GPG 指纹。
@@ -1626,7 +1630,7 @@ onUnmounted(() => {
     </n-modal>
 
     <!-- Real-time Async Task Progress Modal -->
-    <n-modal v-model:show="showTaskModal" preset="card" title="插件安装 / 卸载实时进度" style="max-width: 660px">
+    <n-modal v-model:show="showTaskModal" preset="card" title="插件安装 / 卸载实时进度" style="max-width: 660px" :mask-closable="false">
       <n-space v-if="watchedTask" vertical :size="12">
         <n-progress
           type="line"

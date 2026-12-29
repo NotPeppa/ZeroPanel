@@ -442,6 +442,7 @@ onMounted(() => {
       preset="card"
       :title="editingUser ? `编辑 FTP 账号 · ${editingUser.username}` : '新建 FTP 账号'"
       style="max-width: 540px"
+      :mask-closable="false"
     >
       <n-form label-placement="left" label-width="115" size="small" @submit.prevent="submitUserForm">
         <n-form-item label="FTP 用户名">
@@ -500,7 +501,7 @@ onMounted(() => {
     />
 
     <!-- Reveal Password Modal -->
-    <n-modal v-model:show="showRevealModal" preset="card" title="FTP 账号登录凭据" style="max-width: 440px">
+    <n-modal v-model:show="showRevealModal" preset="card" title="FTP 账号登录凭据" style="max-width: 440px" :mask-closable="false">
       <n-space vertical :size="10">
         <div style="display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-radius: 8px; background: var(--zp-bg-elevated)">
           <span style="font-size: 12.5px; color: var(--zp-text-secondary)">用户名</span>

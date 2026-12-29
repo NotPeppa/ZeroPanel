@@ -266,6 +266,7 @@ onMounted(() => {
       preset="card"
       :title="editingID ? '编辑计划任务' : '新建计划任务'"
       style="max-width: 560px"
+      :mask-closable="false"
     >
       <n-form label-placement="left" label-width="105" @submit.prevent="submitJob">
         <n-form-item label="任务名称">
@@ -304,7 +305,7 @@ onMounted(() => {
     </n-modal>
 
     <!-- Execution Runs Modal -->
-    <n-modal v-model:show="showRunsModal" preset="card" :title="`执行记录: ${runsJobName}`" style="max-width: 780px">
+    <n-modal v-model:show="showRunsModal" preset="card" :title="`执行记录: ${runsJobName}`" style="max-width: 780px" :mask-closable="false">
       <div v-if="loadingRuns" style="padding: 20px; text-align: center">加载中...</div>
       <div v-else-if="!runs.length" style="padding: 20px; text-align: center; opacity: 0.65">暂无执行记录</div>
       <div v-else style="max-height: 500px; overflow: auto">

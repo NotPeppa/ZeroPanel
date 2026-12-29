@@ -1463,6 +1463,7 @@ onUnmounted(() => {
       preset="card"
       title="粘贴外部融合怪 (goecs / ecs.sh) 报告智能解读"
       style="max-width: 680px; width: 94vw"
+      :mask-closable="false"
     >
       <n-space vertical :size="12">
         <n-alert type="info">

@@ -1852,6 +1852,7 @@ onMounted(() => {
       preset="card"
       :title="editingId ? '编辑通知推送渠道' : '新增通知推送渠道'"
       :style="{ maxWidth: editingId ? '620px' : '810px', width: '94vw' }"
+      :mask-closable="false"
     >
       <form class="ch-workbench" :class="{ 'is-edit': Boolean(editingId) }" @submit.prevent="submitChannel">
         <!-- Left Channel Rail -->

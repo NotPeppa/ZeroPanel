@@ -169,6 +169,7 @@ func (m *Module) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/nodes/{node}/sites/{id}/app/{action}", m.handleSiteAppAction)
 	mux.HandleFunc("GET /api/v1/nodes/{node}/sites/{id}/app/logs", m.handleSiteAppLogs)
 	mux.HandleFunc("POST /api/v1/nodes/{node}/sites/{id}/python/venv", m.handleBuildPythonVenv)
+	mux.HandleFunc("POST /api/v1/nodes/{node}/sites/{id}/python/packages", m.handleInstallPythonPackages)
 	mux.HandleFunc("DELETE /api/v1/nodes/{node}/sites/{id}", m.handleDeleteSite)
 }
 
@@ -1549,9 +1550,7 @@ func (m *Module) handleSiteAppAction(w http.ResponseWriter, r *http.Request) {
 		st, _ := m.plat.Service().Status(unitName)
 		venvReady := false
 		if site.SiteType == "python" {
-			if _, vErr := os.Stat(filepath.Join(site.RootDir, ".venv", "bin", "python")); vErr == nil {
-				venvReady = true
-			}
+			venvReady = IsPythonVenvReady(site.RootDir)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"unit":       unitName,
@@ -1644,6 +1643,52 @@ func (m *Module) handleBuildPythonVenv(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": taskID})
+}
+
+func (m *Module) handleInstallPythonPackages(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_ID", "无效网站 ID")
+		return
+	}
+	site, err := m.store.GetSite(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "SITE_NOT_FOUND", "网站不存在")
+		return
+	}
+	if site.SiteType != "python" {
+		writeErr(w, http.StatusBadRequest, "NOT_PYTHON_SITE", "仅 Python 网站支持安装虚拟环境依赖包")
+		return
+	}
+	var req struct {
+		Packages string `json:"packages"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_JSON", "无效 JSON 请求体")
+		return
+	}
+	pkgs, err := ParseSafePipPackages(req.Packages)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "INVALID_PACKAGES", err.Error())
+		return
+	}
+	actor, ip := m.actorIP(r)
+	tRec, err := m.tasks.Submit(r.Context(), fmt.Sprintf("site.python.pip.%d", site.ID), "pkg", actor, func(ctx context.Context, logOut io.Writer, setProgress func(int)) error {
+		setProgress(15)
+		activeEng, _ := m.store.GetActiveWebServer(ctx)
+		if err := InstallPythonPackages(ctx, m.runner, m.plat, m.store, *site, activeEng, pkgs, logOut); err != nil {
+			_ = m.store.WriteAudit(ctx, actor, ip, "site.python.pip", site.Name, "failed", err.Error())
+			return err
+		}
+		setProgress(90)
+		_ = m.store.WriteAudit(ctx, actor, ip, "site.python.pip", site.Name, "success", strings.Join(pkgs, " "))
+		return nil
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "TASK_SUBMIT_FAILED", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"task_id": tRec.ID, "packages": pkgs})
 }
 
 func (m *Module) submitPythonVenvTask(r *http.Request, site store.Site) (string, error) {
